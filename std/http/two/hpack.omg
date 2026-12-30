@@ -1,0 +1,352 @@
+;;;omg
+
+# std/http/two/hpack.omg: the headers of HTTP/2, packed and unpacked (HPACK, RFC 7541). A part
+# of std/http and std/fetch, not promised to anybody.
+#
+# Both sides keep a table of the headers that were sent last, and say only the number of one that
+# comes again. So each side has one Packer and one Unpacker for the whole connection, all blocks
+# have to go through them in order, and after a block that is wrong the connection is of no use.
+
+import "../text.omg" as text
+import "../utf8.omg" as utf8
+import "huffman.omg" as huffman
+
+alloc TABLE := 4096             # bytes of a table, when nobody says something else
+
+# What a header may be used for.
+alloc GOOD := 0
+alloc PSEUDO := 1               # ":path" and the others that begin so
+alloc BLANK := 2                # good, but there were blanks around its value, which are gone
+alloc BAD := 3                  # not allowed in HTTP/2
+
+alloc _STATIC := [
+    ":authority", ":method=GET", ":method=POST", ":path=/", ":path=/index.html", ":scheme=http", ":scheme=https",
+    ":status=200", ":status=204", ":status=206", ":status=304", ":status=400", ":status=404", ":status=500",
+    "accept-charset", "accept-encoding=gzip, deflate", "accept-language", "accept-ranges", "accept", "access-control-allow-origin",
+    "age", "allow", "authorization", "cache-control", "content-disposition", "content-encoding", "content-language",
+    "content-length", "content-location", "content-range", "content-type", "cookie", "date", "etag", "expect", "expires",
+    "from", "host", "if-match", "if-modified-since", "if-none-match", "if-range", "if-unmodified-since", "last-modified",
+    "link", "location", "max-forwards", "proxy-authenticate", "proxy-authorization", "range", "referer", "refresh",
+    "retry-after", "server", "set-cookie", "strict-transport-security", "transfer-encoding", "user-agent", "vary", "via",
+    "www-authenticate"
+]
+alloc _FIXED := 61
+
+alloc _entries := []            # the same as entries, once somebody needed them
+alloc _places := {}             # and where a name, or "name=value", stands in it
+
+# These say something about one connection, and in HTTP/2 other things say it (RFC 9113, 8.2.2).
+alloc _OF_ONE_CONNECTION := {"connection": 1, "keep-alive": 1, "proxy-connection": 1, "transfer-encoding": 1, "upgrade": 1}
+
+# Headers that are seldom the same twice: they would push useful ones out of the table.
+alloc _CHANGING := {":path": 1, "age": 1, "content-length": 1, "content-range": 1, "etag": 1, "if-modified-since": 1, "if-none-match": 1, "last-modified": 1, "location": 1, "set-cookie": 1}
+
+# --- entries ------------------------------------------------------------------------------------
+
+# An entry is [name, value, its size in a table, what it may be used for, the bytes of the name if they
+# are no ASCII].
+proc _entry(name: Bytes, value: Bytes): List {
+    alloc size := length(name) + length(value) + 32
+    alloc kind := GOOD
+    alloc ascii_only := true
+    alloc token := text.TOKEN
+    alloc n := length(name)
+    if n == 0 { kind := BAD }
+    for i, c in name {
+        if not token[c] or c >= 65 and c <= 90 {
+            if i == 0 and c == 58 and n > 1 { kind := PSEUDO } else {
+                kind := BAD
+                if c > 127 { ascii_only := false }
+            }
+        }
+    }
+    alloc plain_name := ascii_only
+    alloc named := ascii_only ? bytes_to_string(name) : utf8.either(name)
+    ascii_only := true
+    alloc to := length(value)
+    for c in value {
+        if c < 32 and c != 9 or c == 127 { kind := BAD }
+        if c > 127 { ascii_only := false }
+    }
+    alloc from := 0
+    if to > 0 and (value[0] == 32 or value[0] == 9 or value[to - 1] == 32 or value[to - 1] == 9) {
+        loop from < to and (value[from] == 32 or value[from] == 9) { from += 1 }
+        loop to > from and (value[to - 1] == 32 or value[to - 1] == 9) { to -= 1 }
+        value := value[from:to]
+        if kind == GOOD { kind := BLANK } elif kind == PSEUDO { kind := BAD }
+    }
+    alloc said := ascii_only ? bytes_to_string(value) : utf8.either(value)
+    if has_key(_OF_ONE_CONNECTION, named) or named == "te" and text.lower(said) != "trailers" { kind := BAD }
+    return [named, said, size, kind, plain_name ? none : name]
+}
+
+proc _make() {
+    alloc all := []
+    alloc places := {}
+    for i, line in _STATIC {
+        alloc eq := str_find(line, "=")
+        alloc name := eq < 0 ? line : line[:eq]
+        append(all, _entry(string_bytes(name), string_bytes(eq < 0 ? "" : line[eq + 1:])))
+        if not has_key(places, name) { places[name] := i + 1 }
+        if eq > 0 { places[line] := i + 1 }
+    }
+    _places := places
+    _entries := all
+    return none
+}
+
+# --- unpacking ----------------------------------------------------------------------------------
+
+proc _wrong(what: String) { raise("ValueError", f"hpack: {what}") }
+
+# The headers that the other side sends.
+class Unpacker {
+    # At most `most` bytes of headers are kept of a block, counted as the RFC counts them, with 32
+    # for each. The table never gets larger than TABLE, because we never allow it.
+    proc init(most: Int) {
+        self.most := most
+        self.too_many := false          # were there more in the last block?
+        self._table := []               # the oldest entry first, from _gone on
+        self._gone := 0
+        self._size := 0
+        self._limit := TABLE
+        self._b := to_bytes([])
+        self._p := 0
+    }
+
+    # The entries of a block. ValueError when it cannot be read.
+    proc block(b: Bytes): List {
+        if length(_entries) == 0 { _make() }
+        self._b := b
+        self._p := 0
+        self.too_many := false
+        alloc out := []
+        alloc left: Int := self.most
+        alloc changes := 0
+        alloc n := length(b)
+        loop self._p < n {
+            alloc c := b[self._p]
+            alloc e := none
+            if c >= 0x80 {
+                e := self._at(self._number(127))
+            } elif c >= 0x40 {
+                e := self._literal(63)
+                self._add(e)
+            } elif c >= 0x20 {
+                changes += 1
+                if length(out) > 0 or self.too_many or changes > 2 { _wrong("the size of the table changes in the middle") }
+                alloc size := self._number(31)
+                if size > TABLE { _wrong("the table becomes larger than we allow") }
+                self._limit := size
+                self._shrink(size)
+                continue
+            } else {
+                e := self._literal(15)
+            }
+            left -= e[2]
+            if left < 0 { self.too_many := true } else { append(out, e) }
+        }
+        self._b := to_bytes([])
+        return out
+    }
+
+    # A number whose first bits are those of `mask` in the next byte.
+    proc _number(mask: Int): Int {
+        alloc b: Bytes := self._b
+        alloc n := length(b)
+        alloc p: Int := self._p
+        alloc value := b[p] & mask
+        p += 1
+        if value == mask {
+            alloc shift := 0
+            loop true {
+                if p == n { _wrong("a number ends in the middle") }
+                # Nothing here is ever as large as 2^28.
+                if shift > 21 { _wrong("a number is too large") }
+                alloc c := b[p]
+                p += 1
+                value += (c & 127) << shift
+                shift += 7
+                if c < 128 { break }
+            }
+        }
+        self._p := p
+        return value
+    }
+
+    proc _text(): Bytes {
+        alloc b: Bytes := self._b
+        if self._p == length(b) { _wrong("a header ends in the middle") }
+        alloc packed := b[self._p] >= 128
+        alloc size := self._number(127)
+        alloc from: Int := self._p
+        if size > length(b) - from { _wrong("a text is longer than its block") }
+        self._p := from + size
+        if not packed { return b[from:from + size] }
+        alloc out := huffman.read(b, from, from + size)
+        if out == none { _wrong("a text is not in the code it should be in") }
+        return out
+    }
+
+    proc _literal(mask: Int): List {
+        alloc index := self._number(mask)
+        if index == 0 {
+            alloc name := self._text()
+            return _entry(name, self._text())
+        }
+        alloc e := self._at(index)
+        return _entry(e[4] == none ? string_bytes(e[0]) : e[4], self._text())
+    }
+
+    proc _at(index: Int): List {
+        if index == 0 { _wrong("there is no entry 0") }
+        if index <= _FIXED { return _entries[index - 1] }
+        alloc at := length(self._table) + _FIXED - index
+        if at < self._gone { _wrong(f"there is no entry {index}") }
+        return self._table[at]
+    }
+
+    proc _add(e: List) {
+        # One that is larger than the table empties it, and is no mistake.
+        self._shrink(self._limit - e[2])
+        if e[2] > self._limit { return none }
+        append(self._table, e)
+        self._size += e[2]
+        return none
+    }
+
+    proc _shrink(most: Int) {
+        alloc t: List := self._table
+        alloc gone: Int := self._gone
+        alloc size: Int := self._size
+        loop size > most and gone < length(t) {
+            size -= t[gone][2]
+            t[gone] := none
+            gone += 1
+        }
+        if gone > 64 and gone * 2 > length(t) {
+            self._table := t[gone:]
+            gone := 0
+        }
+        self._gone := gone
+        self._size := size
+        return none
+    }
+}
+
+# --- packing ------------------------------------------------------------------------------------
+
+proc _put_number(out: Bytes, first: Int, mask: Int, n: Int) {
+    if n < mask {
+        append(out, first | n)
+        return none
+    }
+    append(out, first | mask)
+    n -= mask
+    loop n >= 128 {
+        append(out, n & 127 | 128)
+        n := n >> 7
+    }
+    append(out, n)
+    return none
+}
+
+proc _put_text(out: Bytes, s: String) {
+    alloc b := string_bytes(s)
+    alloc n := length(b)
+    alloc short := huffman.size_of(b)
+    if short < n {
+        _put_number(out, 128, 127, short)
+        return huffman.write(out, b)
+    }
+    _put_number(out, 0, 127, n)
+    for c in b { append(out, c) }
+    return none
+}
+
+# May this stand in a table? What is secret and short could be guessed by somebody who can put
+# headers beside it and sees how long the blocks become (RFC 7541, 7.1).
+proc _is_secret(name: String, value: String): Bool {
+    return name == "authorization" or name == "proxy-authorization" or (name == "cookie" or name == "set-cookie") and length(value) < 20
+}
+
+# The headers that we send.
+class Packer {
+    proc init() {
+        self._where := {}               # "name=value" -> the number of its entry, counted from the first one ever
+        self._sizes := []               # of the entries in the table, the oldest first, and what they are
+        self._names := []
+        self._gone := 0                 # so many have left the table
+        self._size := 0
+        self._limit := TABLE
+        self._lowest := -1              # sizes that the other side has asked for since the last block
+        self._next := -1
+    }
+
+    # The other side allows a table of so many bytes. We never use more than TABLE.
+    proc resize(size: Int) {
+        if size > TABLE { size := TABLE }
+        if self._next < 0 and size == self._limit { return none }
+        if self._lowest < 0 or size < self._lowest { self._lowest := size }
+        self._next := size
+        return none
+    }
+
+    # Puts headers, a list of [name, value] with names in small letters, in one block.
+    proc block(pairs: List): Bytes {
+        if length(_entries) == 0 { _make() }
+        alloc out := to_bytes([])
+        if self._next >= 0 {
+            for size in self._lowest < self._next ? [self._lowest, self._next] : [self._next] {
+                _put_number(out, 32, 31, size)
+                self._limit := size
+                self._shrink(size)
+            }
+            self._lowest := -1
+            self._next := -1
+        }
+        for [name, value] in pairs {
+            alloc key := name + "=" + value
+            if has_key(_places, key) {
+                _put_number(out, 128, 127, _places[key])
+                continue
+            }
+            if has_key(self._where, key) {
+                _put_number(out, 128, 127, _FIXED + self._gone + length(self._sizes) - self._where[key])
+                continue
+            }
+            alloc index: Int := has_key(_places, name) ? _places[name] : 0
+            if _is_secret(name, value) {
+                _put_number(out, 16, 15, index)
+            } elif has_key(_CHANGING, name) or length(key) * 2 > self._limit {
+                _put_number(out, 0, 15, index)
+            } else {
+                _put_number(out, 64, 63, index)
+                self._add(key, length(string_bytes(key)) + 31)
+            }
+            if index == 0 { _put_text(out, name) }
+            _put_text(out, value)
+        }
+        return out
+    }
+
+    proc _add(key: String, size: Int) {
+        self._shrink(self._limit - size)
+        if size > self._limit { return none }
+        self._where[key] := self._gone + length(self._sizes)
+        append(self._sizes, size)
+        append(self._names, key)
+        self._size += size
+        return none
+    }
+
+    # At most some sixty entries are in it, so taking the first out of the list costs nothing.
+    proc _shrink(most: Int) {
+        loop self._size > most and length(self._sizes) > 0 {
+            self._size -= list_pop(self._sizes, 0)
+            dict_delete(self._where, list_pop(self._names, 0))
+            self._gone += 1
+        }
+        return none
+    }
+}

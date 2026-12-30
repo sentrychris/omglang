@@ -1,0 +1,147 @@
+;;;omg
+
+# Two engines of std/http/two talk to each other in memory: in pieces of any size, with small windows, and
+# while somebody on the way damages what they say. Nothing may raise an error.
+#
+#     engines.omg [ROUNDS [SEED]]      # the last line is "engines: N of N right"
+
+import "std/http/two/engine.omg" as engine
+import "std/random" as random
+
+alloc rounds := length(args) > 1 ? int(args[1]) : 300
+alloc rng := random.Source(length(args) > 2 ? int(args[2]) : 7)
+alloc [right, all] := [0, 0]
+proc check(name, ok, more := "") {
+    all += 1
+    if ok { right += 1 } else { emit f"wrong: {name} {more}" }
+}
+
+proc bytes_of(n) {
+    alloc b := bytes_repeat(0, n)
+    alloc x := rng.between(0, 255)
+    for i in 0..n { b[i] := (x + i * 7 + (i >> 8)) & 255 }
+    return b
+}
+proc header(i) { return ["x-" + rng.between(0, 30), bytes_to_string(bytes_repeat(97 + i % 26, rng.between(0, 60))) + rng.between(0, 5)] }
+
+class Side {
+    proc init(is_client, options) {
+        self.e := engine.Engine(is_client, options)
+        self.way := to_bytes([])        # what it has sent and the other one has not got yet
+        self.streams := []
+    }
+}
+
+# What a server does here: it sends back what came, with the headers.
+proc serve(e) {
+    for [what, s] in e.news() {
+        if what == "more" { e.allow(s, 100_000) }
+        if what == "end" and s.open {
+            e.head(s, [[":status", "200"], *s.fields], s.size == 0)
+            s.owner := [e.whole(s), 0]
+            s.parts := []
+            s.held := 0
+            if s.size > 0 { e.wants(s) } else { e.free(s) }
+        }
+        if what == "reset" { e.free(s) }
+    }
+    loop e.waiting < 50_000 {
+        alloc s := e.turn()
+        if s == none { break }
+        alloc [b, at] := s.owner
+        alloc n := e.room_for(s)
+        n := rng.between(1, n > 20_000 ? 20_000 : n)
+        if at + n > length(b) { n := length(b) - at }
+        s.owner[1] := at + n
+        e.data(s, b[at:at + n], at + n == length(b))
+        if at + n == length(b) { e.enough(s) e.free(s) }
+    }
+}
+
+# One connection with some requests. `harm` is called with what is on the way.
+proc talk(name, count, harm := none) {
+    alloc small := rng.between(0, 1) == 0
+    alloc client := Side(true, {max_header_bytes: 20_000, window: small ? rng.between(1, 3000) : 100_000, window_all: 200_000})
+    alloc server := Side(false, {max_header_bytes: 20_000, max_streams: 20, max_body_bytes: 100_000, window: small ? rng.between(1, 3000) : 70_000, window_all: 200_000})
+    alloc jobs := []
+    for i in 0..count { append(jobs, {fields: [header(i) for _ in 0..rng.between(0, 12)], body: bytes_of(rng.between(0, 2) == 0 ? 0 : rng.between(1, small ? 3000 : 60_000)), sent: 0, s: none, got: to_bytes([]), ended: false}) }
+    alloc steps := 0
+    alloc quiet := 0
+    loop quiet < 3 {
+        steps += 1
+        if steps > 200_000 { return check(f"{name} comes to an end", false) }
+        alloc busy := false
+        alloc e: engine.Engine := client.e
+        for job in jobs {
+            if job.s == none {
+                if not e.can_open() { break }
+                job.s := e.open([[":method", "POST"], [":scheme", "http"], [":authority", "a"], [":path", "/x"], *job.fields], length(job.body) == 0)
+                job.s.owner := job
+                busy := true
+                break
+            }
+            alloc n := e.room_for(job.s)
+            if n > 0 and job.sent < length(job.body) {
+                if n > length(job.body) - job.sent { n := length(job.body) - job.sent }
+                e.data(job.s, job.body[job.sent:job.sent + n], job.sent + n == length(job.body))
+                job.sent += n
+                busy := true
+            }
+        }
+        for [what, s] in e.news() {
+            loop s.held > 0 { s.owner.got += e.read(s, 5000) }
+            if what == "end" { s.owner.ended := true }
+        }
+        serve(server.e)
+        for [from, to] in [[client, server], [server, client]] {
+            alloc more: Bytes := from.e.take()
+            if length(more) > 0 {
+                if harm != none { more := harm(more) }
+                from.way += more
+            }
+            if length(from.way) == 0 { continue }
+            alloc n := rng.between(0, 3) == 0 ? rng.between(1, 20) : rng.between(1, 40_000)
+            to.e.feed(from.way[:n])
+            from.way := from.way[n:]
+            busy := true
+        }
+        quiet := busy ? 0 : quiet + 1
+    }
+    if harm != none { return check(name, true) }
+    alloc good := 0
+    for job in jobs { if job.ended and job.got == job.body and job.s.status == 200 and job.s.fields == [f for f in job.fields] { good += 1 } }
+    check(name, good == count and not client.e.over and not server.e.over and server.e.busy == 0, [good, count, client.e.wrong, server.e.wrong, server.e.busy])
+}
+
+for i in 0..rounds // 10 { talk(f"talk {i}", rng.between(1, 40)) }
+for i in 0..rounds {
+    talk(f"damaged talk {i}", rng.between(1, 10), proc(b) {
+        alloc way := rng.between(0, 30)
+        if way == 0 and length(b) > 0 { b[rng.between(0, length(b) - 1)] := rng.between(0, 255) }
+        if way == 1 { return b[:rng.between(0, length(b))] }
+        if way == 2 { return b + b }
+        if way == 3 and length(b) > 9 { b[rng.between(0, 8)] ^= 1 << rng.between(0, 7) }
+        return b
+    })
+}
+# Frames of any kind, on both sides.
+for i in 0..rounds {
+    for is_client in [false, true] {
+        alloc e := engine.Engine(is_client, {max_header_bytes: 5000, max_streams: 5, max_body_bytes: 50_000, window: 1000, window_all: 100_000})
+        alloc kept := []
+        if is_client { for _ in 0..5 { append(kept, e.open([[":method", "GET"], [":path", "/"]], rng.between(0, 1) == 0)) } } else { e.feed(string_bytes(engine.PREFACE)) }
+        e.feed(to_bytes([0, 0, 0, 4, 0, 0, 0, 0, 0]))
+        for _ in 0..60 {
+            alloc n := rng.between(0, 9) == 0 ? rng.between(0, 3000) : rng.between(0, 12)
+            alloc b := to_bytes([0, n >> 8, n & 255, rng.between(0, 10), rng.between(0, 3) == 0 ? rng.between(0, 255) : 5, 0, 0, 0, rng.between(0, 12)])
+            for _ in 0..n { append(b, rng.between(0, 2) == 0 ? 0x80 + rng.between(1, 61) : rng.between(0, 255)) }
+            e.feed(b)
+            if is_client {
+                for [_, s] in e.news() { loop s.held > 0 { e.read(s, 100) } }
+            } else { serve(e) }
+            e.take()
+        }
+    }
+}
+check("frames of any kind", true)
+emit f"engines: {right} of {all} right"

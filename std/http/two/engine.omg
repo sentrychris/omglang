@@ -1,0 +1,933 @@
+;;;omg
+
+# std/http/two/engine.omg: one connection of HTTP/2 (RFC 9113), for either side. A part of std/http
+# and std/fetch, not promised to anybody.
+#
+# It knows no network. `feed` takes the bytes that came, `news` tells what has happened, and `take`
+# gives the bytes to send:
+#
+#     e.feed(bytes)
+#     for [what, s] in e.news() { ... }
+#     write(e.take())
+#
+# | `what` | what has happened to the stream `s` |
+# | --- | --- |
+# | `"head"` | A server: a new request, with all of its headers. A client: the headers of the answer, `s.status` |
+# | `"body"` | there is more in `s.parts` |
+# | `"more"` | A server: half of what may come of the body is here, and `allow` lets more of it come |
+# | `"end"` | the other side has said all |
+# | `"large"` | A server: the body is longer than `max_body_bytes`, and nothing more of it is kept |
+# | `"reset"` | it is over before that, and `s.code` says why |
+#
+# Whoever got a "head" as a server calls `free(s)` when all work for it is done, also after a "reset":
+# until then it counts as one of the streams that a client may have at a time. Otherwise somebody
+# could ask, take it back and ask again, and have us work on any number at once.
+#
+# When `over` is true the connection is of no use any more, `wrong` says why, and what `take`
+# gives tells the other side. Nothing in here raises an error for what the other side does.
+#
+# What costs the other side little and us much has a price (`_cost`): who does nothing else for long
+# is thrown out. All limits that the well-known attacks need are in this file, but for one: who does
+# not take what we send must not be read from either, and that is the work of whoever has the socket.
+
+import "hpack.omg" as hpack
+
+alloc NO_ERROR := 0
+alloc PROTOCOL := 1
+alloc INTERNAL := 2
+alloc FLOW := 3
+alloc TIMEOUT := 4
+alloc CLOSED := 5
+alloc SIZE := 6
+alloc REFUSED := 7
+alloc CANCEL := 8
+alloc COMPRESSION := 9
+alloc CALM := 11
+alloc HTTP_1_1 := 13
+
+alloc _NAMES := [
+    "nothing is wrong", "it broke the protocol", "an error inside", "it did not keep to the window", "it did not answer the settings", "the stream was closed", "a frame of a wrong size",
+    "refused", "cancelled", "broken headers", "no connection", "too much for nothing", "the security is not good enough", "it wants HTTP/1.1"
+]
+
+alloc _DATA := 0
+alloc _HEADERS := 1
+alloc _PRIORITY := 2
+alloc _RESET := 3
+alloc _SETTINGS := 4
+alloc _PROMISE := 5
+alloc _PING := 6
+alloc _GOAWAY := 7
+alloc _WINDOW := 8
+alloc _CONTINUATION := 9
+alloc _URGENCY := 16            # PRIORITY_UPDATE of RFC 9218
+
+alloc _LAST := 1                # flags: END_STREAM, ACK,
+alloc _WHOLE := 4               # END_HEADERS,
+alloc _PADDED := 8
+alloc _RANKED := 32             # and PRIORITY
+
+# What a client says first of all, before its first frame.
+alloc PREFACE := "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+alloc FRAME := 16_384           # bytes of the largest frame that we take, and that we send
+alloc _USUAL := 65_535          # every window at the beginning
+alloc _MOST := 0x7fffffff       # and the largest that there can be
+
+# Prices. An account begins with _PURSE, and gets _WAGE back in a second, up to _PURSE. So somebody
+# can take back 200 requests at once and as many again each second, besides all those that
+# are answered.
+alloc _PURSE := 10_000
+alloc _WAGE := 10_000
+alloc _FOR_RESET := 50          # a request that is taken back, or that we had to refuse
+alloc _FOR_PIECE := 20          # headers in crumbs
+alloc _FOR_FRAME := 5           # a frame that brings nothing, and may want an answer
+alloc _FOR_NOTE := 1            # one that costs next to nothing
+
+alloc _HUNG := 200              # so many streams that we have ended ourselves are remembered
+
+proc name_of(code: Int): String { return code < length(_NAMES) ? _NAMES[code] : f"error {code}" }
+
+# One request and its answer.
+class Stream {
+    proc init(id: Int, room: Int, credit: Int) {
+        self.id := id
+        self.fields := []               # the headers of the other side, [[name, value], ...] without those that begin with ":"
+        self.method := ""               # those, of a request
+        self.scheme := ""
+        self.path := ""
+        self.authority := ""
+        self.status := 0                # and of an answer
+        self.headed := false            # have they come?
+        self.too_large := false         # there were more headers than we take
+        self.trailers := []             # what came behind the body
+        self.expected := -1             # how long the body is, if that was said
+        self.parts := []                # what has come of the body and nobody has taken yet,
+        self.held := 0                  # how much that is,
+        self.from := 0                  # where it begins in the first of them,
+        self.size := 0                  # and how much has come in all
+        self.limit := credit            # how much may come in all, as far as we have said
+        self.large := false             # that was more than we take
+        self.asked := false             # has there been a "more"?
+        self.ended := false             # the other side has said all
+        self.done := false              # and we have
+        self.open := true
+        self.code := 0                  # why it was ended, for a "reset"
+        self.by_us := false             # did we end it?
+        self.room := room               # how much we may send
+        self.credit := credit           # how much we let the other side send
+        self.interim := 0
+        self.bodyless := false          # a client: nothing follows, whatever the headers say
+        self.urgency := 3               # RFC 9218: 0 comes first, 7 last
+        self.in_turns := true           # does it share the line with others that are as urgent?
+        self.row := -1                  # where it waits for its turn
+        self.owner := none              # for whoever uses the engine
+        self.counted := false
+    }
+}
+
+class Engine {
+    # `options`:
+    #
+    # - `max_header_bytes`: of one request or answer
+    # - `max_streams`: how many a client may have at a time
+    # - `max_body_bytes`: how long the body of a request may be
+    # - `window`: how much may come of one body before somebody asks for more with `allow`
+    # - `window_all`: the same for all bodies together. This one opens again by itself
+    proc init(is_client: Bool, options: Dict) {
+        self.is_client := is_client
+        self.max_header_bytes := options.max_header_bytes
+        self.max_streams := is_client ? 0 : options.max_streams
+        self.max_body_bytes := is_client ? -1 : options.max_body_bytes
+        self.window := options.window
+        self.window_all := options.window_all
+        self.streams := {}              # those that are open, by their numbers
+        self.busy := 0                  # a server: how many have not been given back with free()
+        self.last := 0                  # the newest stream of the other side
+        self.next := 1                  # a client: the number of our next one
+        self.over := false
+        self.wrong := ""
+        self.code := 0
+        self.leaving := false           # the other side takes no new streams
+        self.stops := false             # we do not either
+        self.answered := false          # a client: have the settings of the server come?
+        self.heard := 0                 # when something came last
+        self.pongs := 0                 # answers to our pings
+
+        # What the other side has said about itself.
+        self.their_streams := _MOST
+        self.their_frame := FRAME
+        self.their_window := _USUAL
+        self.their_headers := _MOST
+
+        self.room := _USUAL             # how much we may send, over all streams
+        self._credit := _USUAL          # and it
+        self._agreed := false           # it has said that it knows our settings
+        self._early := 0                # bytes of bodies that came before that
+        self._in := to_bytes([])        # the beginning of a frame
+        self._begun := is_client        # a server: has the first line come?
+        self._first := true             # is the next frame the first one?
+        self._out := []
+        self.waiting := 0               # bytes in _out
+        self._news := []
+        self._block := none             # headers that come in several frames: [stream, flags, parts, bytes]
+        self._hung := {}
+        self._purse := _PURSE
+        self._paid := clock_ms()
+        self._rows := [[] for _ in 0..16]
+        self._unpacker := hpack.Unpacker(self.max_header_bytes)
+        self._packer := hpack.Packer()
+
+        if is_client {
+            append(self._out, string_bytes(PREFACE))
+            self.waiting := length(PREFACE)
+        }
+        alloc said := [[6, self.max_header_bytes], [4, self.window]]
+        if is_client { append(said, [2, 0]) } else {
+            append(said, [3, self.max_streams])
+            append(said, [9, 1])        # we do not use the old way to say what is urgent
+        }
+        alloc b := to_bytes([])
+        for [key, value] in said {
+            append(b, 0)
+            append(b, key)
+            for shift in [24, 16, 8, 0] { append(b, value >> shift & 255) }
+        }
+        self._frame(_SETTINGS, 0, 0, b)
+        if self.window_all > _USUAL { self._widen(0, self.window_all - _USUAL) }
+    }
+
+    # --- what goes out --------------------------------------------------------------------------
+
+    # What is to be sent, all of it.
+    proc take(): Bytes {
+        alloc parts: List := self._out
+        if length(parts) == 0 { return to_bytes([]) }
+        alloc out := parts[0]
+        if length(parts) > 1 {
+            out := bytes_repeat(0, self.waiting)
+            alloc at := 0
+            for part in parts {
+                bytes_copy(part, 0, out, at, length(part))
+                at += length(part)
+            }
+        }
+        self._out := []
+        self.waiting := 0
+        return out
+    }
+
+    # What has happened since somebody asked last.
+    proc news(): List {
+        alloc out := self._news
+        if length(out) > 0 { self._news := [] }
+        return out
+    }
+
+    proc _frame(type: Int, flags: Int, id: Int, b: Bytes) {
+        alloc n := length(b)
+        alloc f := bytes_repeat(0, 9 + n)
+        f[0] := n >> 16 & 255
+        f[1] := n >> 8 & 255
+        f[2] := n & 255
+        f[3] := type
+        f[4] := flags
+        f[5] := id >> 24 & 255
+        f[6] := id >> 16 & 255
+        f[7] := id >> 8 & 255
+        f[8] := id & 255
+        bytes_copy(b, 0, f, 9, n)
+        append(self._out, f)
+        self.waiting += 9 + n
+        return none
+    }
+
+    proc _number(type: Int, id: Int, n: Int) { return self._frame(type, 0, id, to_bytes([n >> 24 & 255, n >> 16 & 255, n >> 8 & 255, n & 255])) }
+
+    # The other side may send so many bytes more, of a stream or (0) of all.
+    proc _widen(id: Int, by: Int) {
+        if id == 0 { self._credit += by }
+        return self._number(_WINDOW, id, by)
+    }
+
+    # Headers that we send: a list of [name, value] with names in small letters, those with ":"
+    # first. With `last` nothing follows them.
+    proc head(s: Stream, pairs: List, last: Bool) {
+        alloc b := self._packer.block(pairs)
+        alloc most: Int := self.their_frame
+        alloc flags := last ? _LAST : 0
+        if length(b) <= most {
+            self._frame(_HEADERS, flags | _WHOLE, s.id, b)
+        } else {
+            self._frame(_HEADERS, flags, s.id, b[:most])
+            alloc at := most
+            loop at < length(b) {
+                alloc to := at + most < length(b) ? at + most : length(b)
+                self._frame(_CONTINUATION, to == length(b) ? _WHOLE : 0, s.id, b[at:to])
+                at := to
+            }
+        }
+        if last { self._we_end(s) }
+        return none
+    }
+
+    # A client: a new stream with these headers. Ask `can_open` first.
+    proc open(pairs: List, last: Bool): Stream {
+        alloc s := Stream(self.next, self.their_window, self._first_credit())
+        self.next += 2
+        self.streams[s.id] := s
+        self.head(s, pairs, last)
+        return s
+    }
+
+    # (100 is what nearly every server allows, until it has said something)
+    proc can_open(): Bool { return not self.over and not self.leaving and length(self.streams) < (self.answered ? self.their_streams : 100) and self.next < _MOST }
+
+    # What may come of a new stream. Until the other side says that it knows our settings, it goes by the
+    # usual window (RFC 9113, 6.9.3).
+    proc _first_credit(): Int { return self._agreed or self.window > _USUAL ? self.window : _USUAL }
+
+    # How many bytes of a body can go out now.
+    proc room_for(s: Stream): Int {
+        if not s.open or s.done { return 0 }
+        alloc n := s.room < self.room ? s.room : self.room
+        return n < 0 ? 0 : n
+    }
+
+    # The next bytes of a body, not more than `room_for` says.
+    proc data(s: Stream, b: Bytes, last: Bool) {
+        alloc n := length(b)
+        s.room -= n
+        self.room -= n
+        alloc most: Int := self.their_frame
+        alloc at := 0
+        loop n - at > most {
+            self._frame(_DATA, 0, s.id, b[at:at + most])
+            at += most
+        }
+        self._frame(_DATA, last ? _LAST : 0, s.id, at == 0 ? b : b[at:])
+        # Who takes it has to say that there is room again. But not for each byte.
+        if n >= 256 or last or s.room > 0 { self._earn(3) }
+        if last { self._we_end(s) }
+        return none
+    }
+
+    # Ends a stream before its time.
+    proc reset(s: Stream, code: Int) {
+        if not s.open { return none }
+        s.code := code
+        s.by_us := true
+        self._number(_RESET, s.id, code)
+        self._hang(s.id)
+        return self._close(s)
+    }
+
+    # We take no new streams any more. The first call says so and lets those pass that are on their way;
+    # once `pongs` has gone up they are here, and the second call (`now`) says which was the last.
+    proc leave(now: Bool) {
+        if self.over or self.stops { return none }
+        self._goaway(now ? self.last : _MOST, NO_ERROR, "")
+        if now {
+            self.stops := true
+        } else {
+            self._frame(_PING, 0, 0, string_bytes("omg-last"))
+        }
+        return none
+    }
+
+    proc ping() { return self._frame(_PING, 0, 0, string_bytes("omg-ping")) }
+
+    proc _goaway(last: Int, code: Int, why: String) {
+        alloc b := to_bytes([])
+        for n in [last, code] { for shift in [24, 16, 8, 0] { append(b, n >> shift & 255) } }
+        for c in string_bytes(why) { append(b, c) }
+        return self._frame(_GOAWAY, 0, 0, b)
+    }
+
+    proc _we_end(s: Stream) {
+        s.done := true
+        if s.ended { return self._close(s) }
+        return none
+    }
+
+    proc _close(s: Stream) {
+        s.open := false
+        dict_delete(self.streams, s.id)
+        self.enough(s)
+        return none
+    }
+
+    # Lets the other side send of this body until it has sent `n` bytes more.
+    proc allow(s: Stream, n: Int) {
+        if s.size + n > s.limit { s.limit := s.size + n }
+        if not s.open or s.ended or n <= s.credit { return none }
+        self._widen(s.id, n - s.credit)
+        s.credit := n
+        return none
+    }
+
+    # A server has done all it does for this one.
+    proc free(s: Stream) {
+        if not s.counted { return none }
+        s.counted := false
+        self.busy -= 1
+        if s.ended and s.done { self._earn(_FOR_RESET) }
+        return none
+    }
+
+    # --- whose turn it is ------------------------------------------------------------------------
+
+    # Streams that have something to send stand in a row: for each urgency one row of those that go one after the
+    # other, the oldest first, and one of those that take turns.
+
+    # This stream has something to send.
+    proc wants(s: Stream) {
+        if s.row >= 0 or not s.open { return none }
+        s.row := s.urgency * 2 + (s.in_turns ? 1 : 0)
+        alloc row: List := self._rows[s.row]
+        append(row, s)
+        if s.in_turns { return none }
+        alloc i := length(row) - 1
+        loop i > 0 and row[i - 1].id > s.id {
+            row[i] := row[i - 1]
+            i -= 1
+        }
+        row[i] := s
+        return none
+    }
+
+    # The one to send for now, or none when there is nothing to send, or no room. When it has nothing
+    # more, say `enough`.
+    proc turn(): Stream? {
+        if self.room <= 0 { return none }
+        for r, row in self._rows {
+            for i, s in row {
+                if s.room <= 0 { continue }
+                if r & 1 == 1 { append(row, list_pop(row, i)) }
+                return s
+            }
+        }
+        return none
+    }
+
+    proc enough(s: Stream) {
+        if s.row < 0 { return none }
+        alloc row: List := self._rows[s.row]
+        # Who has just had a turn stands at the end.
+        alloc i := length(row) - 1
+        loop row[i].id != s.id { i -= 1 }
+        list_pop(row, i)
+        s.row := -1
+        return none
+    }
+
+    # "u=1, i" of the header `priority`, and of a frame that says it anew.
+    proc rank(s: Stream, value: String) {
+        alloc stands := s.row >= 0
+        self.enough(s)
+        s.in_turns := false
+        for part in _split(value) {
+            if length(part) == 3 and part[:2] == "u=" and part[2] >= "0" and part[2] <= "7" { s.urgency := int(part[2]) }
+            if part == "i" or part == "i=?1" { s.in_turns := true }
+        }
+        if stands { self.wants(s) }
+        return none
+    }
+
+    # --- when something is wrong ------------------------------------------------------------------
+
+    # The connection is over.
+    proc fail(code: Int, why: String) {
+        if self.over { return none }
+        self.over := true
+        self.code := code
+        self.wrong := why
+        self._goaway(self.last, code, why)
+        return none
+    }
+
+    # One stream is over.
+    proc _fail_one(id: Int, code: Int) {
+        if has_key(self.streams, id) {
+            alloc s: Stream := self.streams[id]
+            self.reset(s, code)
+            append(self._news, ["reset", s])
+        } else {
+            self._number(_RESET, id, code)
+            self._hang(id)
+        }
+        return self._cost(_FOR_RESET)
+    }
+
+    # What still comes for a stream that we have ended was sent before the other side knew.
+    proc _hang(id: Int) {
+        self._hung[id] := 1
+        if length(self._hung) > _HUNG { for old in self._hung { dict_delete(self._hung, old) break } }
+        return none
+    }
+
+    proc _cost(price: Int) {
+        self._purse -= price
+        if self._purse >= 0 { return none }
+        alloc now := clock_ms()
+        self._purse += (now - self._paid) * _WAGE // 1000
+        if self._purse > _PURSE { self._purse := _PURSE }
+        self._paid := now
+        if self._purse < 0 { self.fail(CALM, "too many frames that do nothing") }
+        return none
+    }
+
+    proc _earn(n: Int) {
+        self._purse += n
+        if self._purse > _PURSE { self._purse := _PURSE }
+        return none
+    }
+
+    # --- what comes in ----------------------------------------------------------------------------
+
+    proc feed(data: Bytes) {
+        if self.over or length(data) == 0 { return none }
+        alloc b: Bytes := length(self._in) == 0 ? data : self._in + data
+        alloc n := length(b)
+        alloc p := 0
+        if not self._begun {
+            alloc first := string_bytes(PREFACE)
+            for i in 0..(n < length(first) ? n : length(first)) {
+                if b[i] != first[i] { return self.fail(PROTOCOL, "this does not begin as HTTP/2 does") }
+            }
+            if n < length(first) {
+                self._in := b
+                return none
+            }
+            self._begun := true
+            p := length(first)
+        }
+        loop n - p >= 9 {
+            alloc size := b[p] << 16 | b[p + 1] << 8 | b[p + 2]
+            alloc type := b[p + 3]
+            alloc flags := b[p + 4]
+            alloc id := (b[p + 5] & 127) << 24 | b[p + 6] << 16 | b[p + 7] << 8 | b[p + 8]
+            if self._first {
+                if type != _SETTINGS or (flags & _LAST) != 0 { return self.fail(PROTOCOL, "the first frame has to be the settings") }
+                self._first := false
+            }
+            if size > FRAME { return self.fail(SIZE, "a frame is too large") }
+            if self._block != none and (type != _CONTINUATION or id != self._block[0]) { return self.fail(PROTOCOL, "something came in the middle of headers") }
+            if n - p < 9 + size { break }
+            p += 9
+            self._take_frame(type, flags, id, b, p, p + size)
+            if self.over { return none }
+            p += size
+        }
+        self._in := p == 0 ? b : b[p:]
+        return none
+    }
+
+    proc _take_frame(type: Int, flags: Int, id: Int, b: Bytes, from: Int, to: Int) {
+        if type == _DATA { return self._take_data(flags, id, b, from, to) }
+        if type == _WINDOW { return self._take_window(id, b, from, to) }
+        if type == _HEADERS { return self._take_headers(flags, id, b, from, to) }
+        if type == _CONTINUATION { return self._take_continuation(flags, id, b, from, to) }
+        alloc size := to - from
+        if type == _RESET {
+            if size != 4 { return self.fail(SIZE, "RST_STREAM of a wrong size") }
+            if id == 0 or self._is_idle(id) { return self.fail(PROTOCOL, "RST_STREAM for a stream that never was") }
+            if has_key(self.streams, id) {
+                alloc s: Stream := self.streams[id]
+                s.code := _four(b, from)
+                self._close(s)
+                append(self._news, ["reset", s])
+                # An answer that is there already and is not wanted costs nobody anything.
+                if not self.is_client { self._cost(_FOR_RESET) }
+                return none
+            }
+            return self._cost(_FOR_NOTE)
+        }
+        if type == _SETTINGS { return self._take_settings(flags, id, b, from, to) }
+        if type == _PING {
+            if id != 0 { return self.fail(PROTOCOL, "PING for a stream") }
+            if size != 8 { return self.fail(SIZE, "PING of a wrong size") }
+            if (flags & _LAST) != 0 {
+                self.pongs += 1
+                return self._cost(_FOR_NOTE)
+            }
+            self._frame(_PING, _LAST, 0, b[from:to])
+            return self._cost(_FOR_FRAME)
+        }
+        if type == _GOAWAY {
+            if id != 0 { return self.fail(PROTOCOL, "GOAWAY for a stream") }
+            if size < 8 { return self.fail(SIZE, "GOAWAY of a wrong size") }
+            self.leaving := true
+            self.code := _four(b, from + 4)
+            if self.is_client {
+                # Nobody has looked at those that came later.
+                alloc last := _four(b, from) & _MOST
+                for later in [s for _, s in self.streams if s.id > last] {
+                    later.code := REFUSED
+                    self._close(later)
+                    append(self._news, ["reset", later])
+                }
+            }
+            return self._cost(_FOR_FRAME)
+        }
+        if type == _PRIORITY {
+            if id == 0 { return self.fail(PROTOCOL, "PRIORITY for no stream") }
+            if size != 5 { return self._fail_one(id, SIZE) }
+            if (_four(b, from) & _MOST) == id { return self._fail_one(id, PROTOCOL) }
+            return self._cost(_FOR_NOTE)
+        }
+        if type == _PROMISE { return self.fail(PROTOCOL, "PUSH_PROMISE, which nobody wanted") }
+        if type == _URGENCY and not self.is_client {
+            if id != 0 or size < 4 { return self.fail(PROTOCOL, "PRIORITY_UPDATE that is none") }
+            alloc of := _four(b, from) & _MOST
+            if has_key(self.streams, of) { self.rank(self.streams[of], _plain(b[from + 4:to])) }
+        }
+        # What we do not know is to be passed over.
+        return self._cost(_FOR_NOTE)
+    }
+
+    # Has nobody opened this stream yet?
+    proc _is_idle(id: Int): Bool { return self.is_client ? id >= self.next or id % 2 == 0 : id > self.last or id % 2 == 0 }
+
+    proc _take_settings(flags: Int, id: Int, b: Bytes, from: Int, to: Int) {
+        if id != 0 { return self.fail(PROTOCOL, "SETTINGS for a stream") }
+        if (flags & _LAST) != 0 {
+            if to != from { return self.fail(SIZE, "SETTINGS of a wrong size") }
+            if not self._agreed {
+                self._agreed := true
+                # From here on it goes by our window, also for the streams that are there.
+                if self.window < _USUAL {
+                    for _, s in self.streams {
+                        s.credit -= _USUAL - self.window
+                        self.allow(s, s.limit - s.size)
+                    }
+                }
+            }
+            return self._cost(_FOR_NOTE)
+        }
+        if (to - from) % 6 != 0 { return self.fail(SIZE, "SETTINGS of a wrong size") }
+        alloc window: Int := self.their_window
+        for i in 0..(to - from) // 6 {
+            alloc p := from + 6 * i
+            alloc key := b[p] << 8 | b[p + 1]
+            alloc value := _four(b, p + 2)
+            if key == 1 {
+                self._packer.resize(value)
+            } elif key == 2 {
+                if value > (self.is_client ? 0 : 1) { return self.fail(PROTOCOL, "ENABLE_PUSH with a wrong value") }
+            } elif key == 3 {
+                self.their_streams := value
+            } elif key == 4 {
+                if value > _MOST { return self.fail(FLOW, "a window that is too large") }
+                window := value
+            } elif key == 5 {
+                if value < 16_384 or value > 16_777_215 { return self.fail(PROTOCOL, "MAX_FRAME_SIZE with a wrong value") }
+                self.their_frame := value > FRAME ? FRAME : value
+            } elif key == 6 {
+                self.their_headers := value
+            }
+        }
+        if window != self.their_window {
+            alloc more := window - self.their_window
+            self.their_window := window
+            for _, s in self.streams {
+                s.room += more
+                if s.room > _MOST { return self.fail(FLOW, "a window became too large") }
+            }
+        }
+        self.answered := true
+        self._frame(_SETTINGS, _LAST, 0, to_bytes([]))
+        return self._cost(_FOR_FRAME + (to - from) // 60)
+    }
+
+    proc _take_window(id: Int, b: Bytes, from: Int, to: Int) {
+        if to - from != 4 { return self.fail(SIZE, "WINDOW_UPDATE of a wrong size") }
+        alloc more := _four(b, from) & _MOST
+        if id == 0 {
+            if more == 0 { return self.fail(PROTOCOL, "WINDOW_UPDATE by nothing") }
+            self.room += more
+            if self.room > _MOST { return self.fail(FLOW, "the window became too large") }
+        } elif has_key(self.streams, id) {
+            alloc s: Stream := self.streams[id]
+            if more == 0 { return self._fail_one(id, PROTOCOL) }
+            s.room += more
+            if s.room > _MOST { return self._fail_one(id, FLOW) }
+        } elif self._is_idle(id) {
+            return self.fail(PROTOCOL, "WINDOW_UPDATE for a stream that never was")
+        }
+        return self._cost(_FOR_NOTE)
+    }
+
+    proc _take_data(flags: Int, id: Int, b: Bytes, from: Int, to: Int) {
+        if id == 0 or self._is_idle(id) { return self.fail(PROTOCOL, "DATA for a stream that never was") }
+        alloc size := to - from
+        # All of a frame counts, for whichever stream it is.
+        self._credit -= size
+        if self._credit < 0 { return self.fail(FLOW, "more than the window allows") }
+        if not self._agreed {
+            self._early += size
+            if self._early > self.window_all { return self.fail(TIMEOUT, "the settings were never answered") }
+        }
+        if self._credit < self.window_all // 2 { self._widen(0, self.window_all - self._credit) }
+        if (flags & _PADDED) != 0 {
+            if size == 0 or b[from] >= size { return self.fail(PROTOCOL, "more filling than there is room") }
+            to -= b[from]
+            from += 1
+        }
+        if not has_key(self.streams, id) {
+            if has_key(self._hung, id) { return self._cost(_FOR_NOTE) }
+            return self._fail_one(id, CLOSED)
+        }
+        alloc s: Stream := self.streams[id]
+        if s.ended { return self._fail_one(id, CLOSED) }
+        if self.is_client and not s.headed { return self._fail_one(id, PROTOCOL) }
+        s.credit -= size
+        if s.credit < 0 { return self._fail_one(id, FLOW) }
+        alloc last := (flags & _LAST) != 0
+        alloc n := to - from
+        s.size += n
+        if s.expected >= 0 and (s.size > s.expected or last and s.size != s.expected) or n > 0 and s.bodyless { return self._fail_one(id, PROTOCOL) }
+        # What is only filling is room that the other side has lost: it gets that back.
+        if n < size and not last {
+            self._widen(id, size - n)
+            s.credit += size - n
+        }
+        if self.max_body_bytes >= 0 and s.size > self.max_body_bytes {
+            if not s.large {
+                s.large := true
+                s.parts := []
+                s.held := 0
+                append(self._news, ["large", s])
+            }
+        } elif n > 0 {
+            append(s.parts, b[from:to])
+            s.held += n
+            if self.is_client {
+                append(self._news, ["body", s])
+            } elif not last and not s.asked and s.size >= self.window // 2 {
+                s.asked := true
+                append(self._news, ["more", s])
+            }
+        }
+        if last { return self._they_end(s) }
+        return n == 0 ? self._cost(_FOR_FRAME) : none
+    }
+
+    proc _they_end(s: Stream) {
+        s.ended := true
+        append(self._news, ["end", s])
+        if s.done { self._close(s) }
+        return none
+    }
+
+    proc _take_headers(flags: Int, id: Int, b: Bytes, from: Int, to: Int) {
+        if id == 0 or id % 2 == 0 or self.is_client and self._is_idle(id) { return self.fail(PROTOCOL, "HEADERS for a stream that cannot be") }
+        if (flags & _PADDED) != 0 {
+            if from == to or b[from] >= to - from { return self.fail(PROTOCOL, "more filling than there is room") }
+            to -= b[from]
+            from += 1
+        }
+        alloc on_itself := false
+        if (flags & _RANKED) != 0 {
+            if to - from < 5 { return self.fail(SIZE, "HEADERS of a wrong size") }
+            on_itself := (_four(b, from) & _MOST) == id
+            from += 5
+        }
+        if (flags & _WHOLE) != 0 { return self._take_block(id, flags, on_itself, b[from:to]) }
+        self._block := [id, flags, on_itself, [b[from:to]], to - from]
+        return none
+    }
+
+    proc _take_continuation(flags: Int, id: Int, b: Bytes, from: Int, to: Int) {
+        alloc block := self._block
+        if block == none { return self.fail(PROTOCOL, "CONTINUATION of nothing") }
+        append(block[3], b[from:to])
+        block[4] += to - from
+        # Nobody can go on after a part that was left out, so there is no other way than to end it.
+        if block[4] > 2 * self.max_header_bytes + FRAME { return self.fail(CALM, "headers without an end") }
+        self._cost(to - from < 1024 ? _FOR_PIECE : _FOR_NOTE)
+        if self.over or (flags & _WHOLE) == 0 { return none }
+        self._block := none
+        alloc all := bytes_repeat(0, block[4])
+        alloc at := 0
+        for part in block[3] {
+            bytes_copy(part, 0, all, at, length(part))
+            at += length(part)
+        }
+        return self._take_block(id, block[1], block[2], all)
+    }
+
+    # Is somebody in the middle of sending headers?
+    proc in_headers(): Bool { return self._block != none }
+
+    # All headers of a request or an answer, or what stands behind a body.
+    proc _take_block(id: Int, flags: Int, on_itself: Bool, b: Bytes) {
+        alloc entries: List := []
+        # Whatever becomes of the stream, the table has to follow.
+        try { entries := self._unpacker.block(b) } except e: ValueError { return self.fail(COMPRESSION, e[length("ValueError: "):]) }
+        alloc last := (flags & _LAST) != 0
+        alloc s := has_key(self.streams, id) ? self.streams[id] : none
+        if s != none and s.headed {
+            if s.ended { return self.fail(CLOSED, "HEADERS for a stream that was closed") }
+            if not last { return self._fail_one(id, PROTOCOL) }
+            for e in entries {
+                if e[3] == hpack.BAD or e[3] == hpack.PSEUDO { return self._fail_one(id, PROTOCOL) }
+                append(s.trailers, [e[0], e[1]])
+            }
+            if s.expected >= 0 and s.size != s.expected { return self._fail_one(id, PROTOCOL) }
+            return self._they_end(s)
+        }
+        if self.is_client {
+            if s == none { return self._cost(_FOR_NOTE) }
+            return self._answer(s, entries, last)
+        }
+
+        if id <= self.last {
+            if has_key(self._hung, id) { return self._cost(_FOR_NOTE) }
+            return self.fail(PROTOCOL, "HEADERS for a stream that was closed")
+        }
+        # After the last call nobody looks at new ones, and the other side knows that.
+        if self.stops { return self._cost(_FOR_NOTE) }
+        self.last := id
+        if on_itself { return self._fail_one(id, PROTOCOL) }
+        if self.busy >= self.max_streams { return self._fail_one(id, REFUSED) }
+        s := Stream(id, self.their_window, self._first_credit())
+        s.limit := self.window
+        s.too_large := self._unpacker.too_many
+        s.headed := true
+        # (when there were too many the last ones are missing)
+        if not self._request(s, entries) and not s.too_large or last and s.expected > 0 { return self._fail_one(id, PROTOCOL) }
+        self.streams[id] := s
+        s.counted := true
+        self.busy += 1
+        append(self._news, ["head", s])
+        if last { return self._they_end(s) }
+        return none
+    }
+
+    # Are these the headers of a request (RFC 9113, 8.3.1)?
+    proc _request(s: Stream, entries: List): Bool {
+        alloc seen := {}
+        for e in entries {
+            alloc [name, value, _, kind, _] := e
+            if kind == hpack.PSEUDO {
+                # They stand in front of the others, and each comes once.
+                if length(s.fields) > 0 or has_key(seen, name) { return false }
+                seen[name] := 1
+                if name == ":method" { s.method := value } elif name == ":path" { s.path := value } elif name == ":scheme" { s.scheme := value } elif name == ":authority" { s.authority := value } else { return false }
+                continue
+            }
+            if kind != hpack.GOOD { return false }
+            if name == "content-length" and not self._length(s, value) { return false }
+            if name == "priority" { self.rank(s, value) }
+            append(s.fields, [name, value])
+        }
+        if s.method == "CONNECT" { return s.authority != "" and not has_key(seen, ":path") and not has_key(seen, ":scheme") }
+        return s.method != "" and s.path != "" and s.scheme != ""
+    }
+
+    proc _length(s: Stream, value: String): Bool {
+        alloc n := 0
+        for c in string_bytes(value) {
+            if c < 48 or c > 57 or n > 1 << 50 { return false }
+            n := n * 10 + c - 48
+        }
+        if value == "" or s.expected >= 0 and s.expected != n { return false }
+        s.expected := n
+        return true
+    }
+
+    # The headers of an answer, or of an interim one.
+    proc _answer(s: Stream, entries: List, last: Bool) {
+        if self._unpacker.too_many {
+            s.too_large := true
+            return self._fail_one(s.id, CANCEL)
+        }
+        alloc status := 0
+        alloc fields := []
+        for e in entries {
+            alloc [name: String, value: String, _, kind: Int, _] := e
+            if kind == hpack.BAD { return self._fail_one(s.id, PROTOCOL) }
+            if kind == hpack.PSEUDO {
+                alloc v := string_bytes(value)
+                if name != ":status" or status != 0 or length(fields) > 0 or length(v) != 3 { return self._fail_one(s.id, PROTOCOL) }
+                for c in v {
+                    if c < 48 or c > 57 { return self._fail_one(s.id, PROTOCOL) }
+                    status := status * 10 + c - 48
+                }
+                continue
+            }
+            append(fields, [name, value])
+        }
+        # 101 is for HTTP/1.1 only.
+        if status < 100 or status == 101 { return self._fail_one(s.id, PROTOCOL) }
+        if status < 200 {
+            s.interim += 1
+            if last or s.interim > 20 { return self._fail_one(s.id, PROTOCOL) }
+            return self._cost(_FOR_FRAME)
+        }
+        for [name, value] in fields { if name == "content-length" and not self._length(s, value) { return self._fail_one(s.id, PROTOCOL) } }
+        s.status := status
+        s.fields := fields
+        s.headed := true
+        if status == 204 or status == 304 { s.bodyless := true }
+        if s.bodyless { s.expected := -1 }
+        if last and s.expected > 0 { return self._fail_one(s.id, PROTOCOL) }
+        append(self._news, ["head", s])
+        if last { return self._they_end(s) }
+        return none
+    }
+
+    # The next bytes of a body that came, at most so many. The other side may send as many again.
+    proc read(s: Stream, most: Int): Bytes {
+        if s.held == 0 { return to_bytes([]) }
+        alloc b: Bytes := s.parts[0]
+        alloc from: Int := s.from
+        if length(b) - from <= most {
+            list_pop(s.parts, 0)
+            s.from := 0
+            if from > 0 { b := b[from:] }
+        } else {
+            s.from := from + most
+            b := b[from:from + most]
+        }
+        s.held -= length(b)
+        if self.window - s.held - s.credit >= self.window // 2 { self.allow(s, self.window - s.held) }
+        return b
+    }
+
+    # All that has come of a body and nobody has taken.
+    proc whole(s: Stream): Bytes {
+        if length(s.parts) == 1 and s.from == 0 { return s.parts[0] }
+        alloc out := bytes_repeat(0, s.held)
+        alloc at := 0
+        for part in s.parts {
+            bytes_copy(part, s.from, out, at, length(part) - s.from)
+            at += length(part) - s.from
+            s.from := 0
+        }
+        return out
+    }
+}
+
+proc _four(b: Bytes, p: Int): Int { return b[p] << 24 | b[p + 1] << 16 | b[p + 2] << 8 | b[p + 3] }
+
+proc _plain(b: Bytes): String {
+    for i, c in b { if c < 32 or c > 126 { b[i] := 32 } }
+    return bytes_to_string(b)
+}
+
+# "u=1, i" as ["u=1", "i"].
+proc _split(value: String): [String] {
+    alloc out := []
+    alloc word := ""
+    for c in value {
+        if c == "," {
+            append(out, word)
+            word := ""
+        } elif c != " " and c != "\t" { word += c }
+        if length(out) > 8 or length(word) > 40 { break }
+    }
+    append(out, word)
+    return out
+}
