@@ -22,8 +22,8 @@ assert_eq "a window remembers its last 50 places, and goes as far as a script sa
 #10 10 50" "$(br_page --proxy "http://127.0.0.1:$BR_PORT" "$(br_says one.test "<script>for (let i = 0; i < 60; i++) history.pushState(i, '', '#' + i);
 console.log(history.length); onpopstate = e => console.log(location.hash, e.state, history.length); history.go(-50); history.go(-49)</script>")")"
 
-# --- what a page takes itself. Only Linux and OMG OS say how much a program has.
-if [ -r /proc/self/statm ]; then
+# --- what a page takes itself. Only Linux and OMG OS say how much a program has. (Git Bash on Windows has a /proc of its own.)
+if [ -z "$OMG_WINDOWS" ] && [ -r /proc/self/statm ]; then
     # (without the page's own script)
     br_greedy() { "$BR_W/browser" --console --memory "$1" --wait 6000 --dump "$REPO_ROOT/tests/browser/pages/greedy.html#$2" 2>&1 | sed '/^const what/,/^<\/script>/d; s/<style>.*<\/style>//'; }
     br_c=$(br_greedy 400 scripts)

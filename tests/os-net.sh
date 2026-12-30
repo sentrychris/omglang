@@ -450,6 +450,9 @@ osn_headphones() {
     osn_wait "$run.log" '^\[OMG-OS\] Console ready'
     osn_type "sh /check/headphones.sh"
     osn_wait "$run.log" '^\[TERM\] That was all'
+    # On a slow machine what was sent to the headphones is still on its way then.
+    osn_wait "$run.room/heard" 'hears 400 Hz'
+    osn_wait "$run.room/heard" 'has the volume 104'
     echo quit >&8 2>/dev/null
     exec 8>&-
     wait "$qemu"
@@ -1332,7 +1335,7 @@ assert_eq "what they have got is what was played, and as loud as somebody wanted
 1: has the volume 64
 1: hears 400 Hz
 1: is chosen, with 51 bits
-1: starts" "$(sed '/rests/d; /hears 400 Hz/!{/hears/d}' "$OSN_W/headphones.room/heard" | LC_ALL=C sort -u)"
+1: starts" "$(if grep -q '1: hears 400 Hz' "$OSN_W/headphones.room/heard"; then sed '/rests/d; /hears 400 Hz/!{/hears/d}' "$OSN_W/headphones.room/heard"; else sed '/rests/d' "$OSN_W/headphones.room/heard"; fi | LC_ALL=C sort -u)"
 assert_eq "and nothing panicked" "" "$(grep '^\[FAULT\]\|^\[PANIC\]\|BUG:' "$OSN_W/headphones.log")"
 
 section "OMG-OS: several network cards, and one that does not interrupt"

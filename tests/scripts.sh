@@ -266,7 +266,9 @@ assert_eq "it is shown, and what a program says is no such line" "1 tests/slip.s
 # Slow ones, all at the same time. `slowly` says something each second for ten.
 mkdir "$TMPDIR_TEST/still-1" "$TMPDIR_TEST/still-2" "$TMPDIR_TEST/still-3"
 (TMPDIR_TEST="$TMPDIR_TEST/still-1"; OMG_TEST_STILL=7 OMG_TEST_TELL=2 OMG_TEST_JOBS=2 side_counts slowly hangs > "$TMPDIR_TEST/said") &
-(TMPDIR_TEST="$TMPDIR_TEST/still-2"; OMG_TEST_STILL=7 side_counts below > "$TMPDIR_TEST/said") &
+side_still=7
+[ -z "$OMG_WINDOWS" ] || side_still=30       # programs begin slowly there: the one below needs more than a second to be the first
+(TMPDIR_TEST="$TMPDIR_TEST/still-2"; OMG_TEST_STILL=$side_still side_counts below > "$TMPDIR_TEST/said") &
 (TMPDIR_TEST="$TMPDIR_TEST/still-3"; OMG_TEST_STILL=8 side_counts aside > "$TMPDIR_TEST/said") &
 wait
 assert_eq "one that stands still is ended, but not one that is slow" \
@@ -274,7 +276,7 @@ assert_eq "one that stands still is ended, but not one that is slow" \
 assert_eq "meanwhile it says which ones are at work" "(at work after N minutes: slowly, hangs)" \
     "$(sed -n 's/after [0-9]* minutes/after N minutes/; s/^ *\((at work .*\)/\1/p' "$TMPDIR_TEST/still-1/side.out" | head -n 1)"
 assert_eq "the one that stands still is named, not the one that it is in" \
-    '3 tests, 2 passed, 1 failed\n  - hangs was ended after 6 seconds without a check' "$(cat "$TMPDIR_TEST/still-2/said")"
+    "3 tests, 2 passed, 1 failed\n  - hangs was ended after $((side_still * 9 / 10)) seconds without a check" "$(cat "$TMPDIR_TEST/still-2/said")"
 assert_eq "one that waits for what is below it does not stand still" "12 tests, 12 passed, 0 failed" "$(cat "$TMPDIR_TEST/still-3/said")"
 
 section "A command that has to come to an end (within in tests/lib.sh)"

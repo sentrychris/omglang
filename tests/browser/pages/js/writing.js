@@ -54,7 +54,7 @@ function lines(host) {
       for (let i = 0; i <= n.data.length; i++) {
         if (i < n.data.length && !pre && / |\n/.test(n.data[i])) { mark(n, i); if (!line || space) continue; line.text.push({ c: ' ', l, w: 1 }); space = true; continue }
         mark(n, i); if (i === n.data.length) break
-        start(); line.text.push({ c: n.data[i].replace('\u00a0', ' ').replace('\n', '~'), l }); space = false
+        start(); line.text.push({ c: n.data[i].replace('\u00a0', ' ').replace(/\n/g, '~'), l }); space = false
       }
       return
     }
