@@ -1,0 +1,586 @@
+;;;omg
+
+# std/http/two/serving.omg: a server's side of a connection that speaks HTTP/2. A part of std/http,
+# not promised to anybody.
+#
+# The loop (std/http/loop.omg) has one Connection for each socket. When its client speaks HTTP/2, that one has a
+# Carrier in `two`, and each request on it gets a Connection of its own: `under` is the one with the
+# socket, `stream` what the engine knows of it. From there on the loop treats it like any other, and where that ends
+# at a socket it comes here: `head` in place of the first lines of an answer, `pump` in place of
+# writing, `cut` in place of closing.
+#
+# Nothing is written from here. Whatever has something to say calls `touch`, and the loop comes round with
+# `refill` when the socket can take more. So the answers of a whole turn go out in one piece, and headers are packed in
+# the order in which they are sent, as HPACK needs it.
+
+import "std/tasks" as tasks
+import "../forms.omg" as forms
+import "../reading.omg" as reading
+import "../text.omg" as text
+import "engine.omg" as engine
+
+# What a Connection is doing, as in loop.omg, which cannot be imported from here.
+alloc BODY := 1
+alloc WAITING := 3
+alloc SENDING := 4
+alloc STREAM := 5
+alloc CLOSED := 7
+
+alloc FAILED := engine.INTERNAL     # why an answer ends before its time, if nothing else is said
+
+alloc _FIRST := 16_384              # so much of a body may come before we have looked at the request,
+alloc _TOGETHER := 1_048_576        # so much of all bodies in one round trip,
+alloc _BODIES := 2                  # and so many of the largest size are on their way at a time
+alloc _HEAVY := 4_194_304           # with so much of answers in memory that the client has not taken, no other handler begins
+
+alloc _PIECE := 16_384              # what one request may send until it is the turn of another
+alloc _ROUND := 65_536              # what is packed at once; a socket seldom takes more
+alloc _UNSENT := 65_536             # with so many bytes of our own frames waiting, nothing more is read
+alloc _LAST_CALL_MS := 1000         # how long requests may be on their way after we have said good-bye
+alloc _FIRST_MS := 500              # for a first request, once the server is about to stop
+
+alloc _NOTHING := to_bytes([])
+
+# In HTTP/2 nobody says these, because they are about one connection of HTTP/1.1.
+alloc _OF_ONE_CONNECTION := {"connection": 1, "keep-alive": 1, "proxy-connection": 1, "transfer-encoding": 1, "upgrade": 1}
+alloc _names := {}
+
+# The name of a header in small letters, "" for one that is left out.
+proc _small(name: String): String {
+    if has_key(_names, name) { return _names[name] }
+    alloc low := text.lower(name)
+    # A program has few of them. One that makes them up must not fill the memory.
+    if length(_names) > 500 { _names := {} }
+    _names[name] := has_key(_OF_ONE_CONNECTION, low) ? "" : low
+    return _names[name]
+}
+
+# The request that a stream has brought, as reading.parse_head gives it.
+proc _request(s: engine.Stream): Dict {
+    if s.too_large { return reading.bad(431, "the request headers are too large") }
+    if length(s.method) > 32 or not text.is_token(s.method) { return reading.bad(400, "malformed method") }
+    alloc target := string_bytes(s.path)
+    if length(target) == 0 or target[0] != 47 and s.path != "*" { return reading.bad(400, "malformed request target") }
+    alloc req := reading.parse_target(target, 0, length(target))
+    if has_key(req, "error") { return req }
+    alloc headers := {}
+    alloc count := 0
+    for [name, value] in s.fields {
+        # Browsers send each cookie by itself, which packs better.
+        if name != "cookie" { count += 1 }
+        if count > 100 { return reading.bad(431, "too many headers") }
+        if not has_key(headers, name) {
+            headers[name] := value
+        } elif name == "host" {
+            return reading.bad(400, "the header host came twice")
+        } elif name != "content-length" {
+            # (the engine has seen to it that both say the same)
+            headers[name] += (name == "cookie" ? "; " : ", ") + value
+        }
+    }
+    alloc host := s.authority
+    if has_key(headers, "host") {
+        # Somebody between them and us may go by the other one.
+        if host != "" and headers.host != host { return reading.bad(400, "the header host is not the :authority") }
+        host := headers.host
+    }
+    if host == "" { return reading.bad(400, "missing host header") }
+    if not reading.is_place(host) { return reading.bad(400, "malformed host header") }
+    headers.host := host
+    req.host := host
+    req.method := s.method
+    req.version := "2"
+    req.headers := headers
+    req.params := {}
+    req.query := forms.parse_query(req.query_string)
+    req.body := _NOTHING
+    req.keep_alive := true
+    return req
+}
+
+# Does somebody begin with HTTP/2 without having asked? `end` is where the first headers end.
+proc is_two(b: Bytes, end: Int): Bool { return end == 18 and bytes_to_string(b[:18]) == engine.PREFACE[:18] }
+
+class Carrier {
+    # `loop_` is the server, `c` its connection with the socket.
+    proc init(loop_, c) {
+        alloc o := loop_.o
+        self.e := engine.Engine(false, {
+            max_header_bytes: o.max_header_bytes, max_streams: o.max_open_requests_per_connection,
+            max_body_bytes: o.max_body_bytes, window: _FIRST, window_all: _TOGETHER
+        })
+        self._loop := loop_
+        self._c := c
+        self._all := {}             # the requests that are not done with, by their serial numbers
+        self._open := 0             # how many of them are still wanted
+        self._begun := 0            # how many there have been
+        self._heads := []           # those whose headers are to be sent
+        self._lines := []           # for the log
+        self._dirty := false        # does the loop know that there is something to send?
+        self._over := false
+        # How much of bodies we let come:
+        self._most := _BODIES * o.max_body_bytes
+        self._given := 0
+        self._row := []             # who waits for more: [connection, bytes]
+        # And of answers that nobody takes:
+        self._held := 0
+        self._later := []           # the requests whose handlers have to wait for that
+        # What is up at which time, 0: nothing.
+        self._idle_by := loop_.now + (loop_.draining ? _FIRST_MS : o.idle_timeout_ms)
+        self._head_by := 0          # the end of headers that have begun
+        self._write_by := 0         # some of what is waiting has gone out
+        self._leave_by := 0         # the last ones are here that did not know that we leave
+        self._leaving := false
+        self._pongs := 0
+        self._sent_at := loop_.now  # when the last piece of a body went out
+        c.started := 0
+        c.since := loop_.now
+        c.deadline := self._idle_by
+        self.touch()
+        if loop_.draining { self.leave() }
+    }
+
+    # The request with this number, if it is still there.
+    proc at(serial: Int) { return has_key(self._all, serial) ? self._all[serial] : none }
+
+    # There is something to send.
+    proc touch() {
+        if self._dirty { return none }
+        self._dirty := true
+        append(self._loop.dirty, self._c)
+        self._loop._ring()
+        return none
+    }
+
+    # The loop wakes up at the deadline of the connection: it has to be the first of all.
+    proc _until(moment: Int) {
+        alloc c := self._c
+        if moment > 0 and (c.deadline == 0 or moment < c.deadline) { c.deadline := moment }
+        return none
+    }
+
+    # --- what comes in ----------------------------------------------------------------------------
+
+    proc came(data: Bytes) {
+        alloc e := self.e
+        e.feed(data)
+        for [what, s] in e.news() {
+            # (without tasks a handler has run by now, and may have ended the server)
+            if self._over { return none }
+            if what == "head" {
+                self._begin(s)
+            } elif what == "end" {
+                self._whole(s)
+            } elif what == "reset" {
+                self.cut(s.owner, engine.CANCEL)
+            } elif s.owner.state == BODY {
+                # When it was said how long the body is, all is settled by now.
+                if what == "more" and s.expected < 0 { self._ask(s.owner, e.max_body_bytes + 1) }
+                if what == "large" { self._loop._fail(s.owner, 413, f"the body may be {e.max_body_bytes} bytes at most") }
+            }
+        }
+        if not e.in_headers() {
+            self._head_by := 0
+        } elif self._head_by == 0 {
+            self._head_by := self._loop.now + self._loop.o.header_timeout_ms
+            self._until(self._head_by)
+        }
+        self._last_call()
+        self.touch()
+        return none
+    }
+
+    # A new request, with all its headers.
+    proc _begin(s: engine.Stream) {
+        alloc l := self._loop
+        alloc c := self._c
+        alloc sc := l._another(c)
+        sc.under := c
+        sc.stream := s
+        s.owner := sc
+        l.serial += 1
+        sc.serial := l.serial
+        sc.started := l.now
+        sc.state := BODY
+        sc.need := 0
+        self._all[sc.serial] := sc
+        self._open += 1
+        if self._open == 1 { c.started := l.now }
+        self._begun += 1
+        if self._begun >= l.o.max_requests_per_connection { self.leave() }
+
+        alloc req := _request(s)
+        if has_key(req, "error") { return l._fail(sc, req.error, req.why) }
+        req.serial := sc.serial
+        req.conn := c.h
+        req.peer := c.peer
+        req.secure := c.tls != none
+        if c.tls != none { req.tls := c.tls.info }
+        sc.req := req
+        if l.o.hosts != none and not l._is_ours(req.host) { return l._fail(sc, 421, "this server does not go by that name") }
+        alloc most: Int := l.o.max_body_bytes
+        if s.expected > most { return l._fail(sc, 413, f"the body may be {most} bytes at most") }
+        if has_key(req.headers, "expect") and req.headers.expect != "" {
+            if text.lower(req.headers.expect) != "100-continue" { return l._fail(sc, 417, "") }
+            if not s.ended { self.e.head(s, [[":status", "100"]], false) }
+        }
+        sc.deadline := l.now + l.o.body_timeout_ms
+        self._until(sc.deadline)
+        # When nobody has said how long it is, there will be a "more".
+        return s.expected > _FIRST and not s.ended ? self._ask(sc, s.expected) : none
+    }
+
+    # This body is longer than what may come of each.
+    proc _ask(sc, size: Int) {
+        append(self._row, [sc, size])
+        return self._let_come()
+    }
+
+    # Lets more of the bodies come, the oldest first, as long as there is room for them. Then their time
+    # begins anew.
+    proc _let_come() {
+        loop length(self._row) > 0 {
+            alloc [sc, size: Int] := self._row[0]
+            if sc.state == BODY {
+                if self._given > 0 and self._given + size > self._most { return none }
+                self._given += size
+                sc.need := size
+                self.e.allow(sc.stream, size - sc.stream.size)
+                sc.deadline := self._loop.now + self._loop.o.body_timeout_ms
+                self._until(sc.deadline)
+                self.touch()
+            }
+            list_pop(self._row, 0)
+        }
+        return none
+    }
+
+    # All of a request is here.
+    proc _whole(s: engine.Stream) {
+        alloc sc := s.owner
+        # It has been refused already, or was too large.
+        if sc.state != BODY { return none }
+        if s.held > 0 {
+            sc.req.body := self.e.whole(s)
+            s.parts := []
+            s.held := 0
+        }
+        self._loop._dispatch(sc)
+        return self._until(sc.deadline)
+    }
+
+    # --- answers ------------------------------------------------------------------------------------
+
+    # The headers of an answer, `fields` as the loop has them. They are packed when they go out, and not
+    # before.
+    proc head(sc, status: Int, fields: List) {
+        alloc l := self._loop
+        alloc pairs := [[":status", f"{status}"]]
+        if l.o.server_name != "" { append(pairs, ["server", l.o.server_name]) }
+        append(pairs, ["date", l.date_http])
+        alloc i := 0
+        loop i < length(fields) {
+            alloc name := _small(fields[i])
+            alloc value := fields[i + 1]
+            if value != "" and (value[0] <= " " or value[length(value) - 1] <= " ") { value := text.trim(value) }
+            if name != "" { append(pairs, [name, value]) }
+            i += 2
+        }
+        sc.head := pairs
+        return none
+    }
+
+    # This one has something to send.
+    proc pump(sc): Bool {
+        if sc.head != none {
+            append(self._heads, sc)
+        } elif sc.state == SENDING or sc.out_i < length(sc.out) { self.e.wants(sc.stream) }
+        self._weigh(sc)
+        self._until(sc.deadline)
+        self.touch()
+        return true
+    }
+
+    # How much of this answer is in memory now?
+    proc _weigh(sc) {
+        alloc n: Int := (sc.source == none ? 0 : length(sc.source)) - sc.out_off
+        for i in sc.out_i..length(sc.out) { n += sc.out[i][1] }
+        self._held += n - sc.weight
+        sc.weight := n
+        return none
+    }
+
+    # Is there nothing more of its answer than what has been taken out?
+    proc _is_all(sc): Bool {
+        if sc.state != SENDING or sc.left > 0 { return false }
+        for item in sc.out[sc.out_i:] { if item[1] > 0 { return false } }
+        return true
+    }
+
+    # The next bytes for the network, behind those that the connection has. false: there are none, or the
+    # client has to say first that it has room for them.
+    proc refill(): Bool {
+        alloc e := self.e
+        if length(self._heads) > 0 {
+            alloc heads := self._heads
+            self._heads := []
+            for sc in heads {
+                if sc.head == none or not sc.stream.open { continue }
+                alloc last := self._is_all(sc)
+                e.head(sc.stream, sc.head, last)
+                sc.head := none
+                if last { self._answered(sc) } else { e.wants(sc.stream) }
+            }
+        }
+        loop e.waiting < _ROUND {
+            alloc s := e.turn()
+            if s == none { break }
+            self._put(s.owner, s)
+        }
+        if e.waiting == 0 { return false }
+        alloc b := e.take()
+        append(self._c.out, [b, length(b)])
+        return true
+    }
+
+    # One piece of an answer.
+    proc _put(sc, s: engine.Stream) {
+        alloc e := self.e
+        alloc most := e.room_for(s)
+        if most > _PIECE { most := _PIECE }
+        alloc piece := none
+        loop piece == none {
+            if sc.out_i >= length(sc.out) {
+                if length(sc.out) > 0 { sc.out := [] }
+                sc.out_i := 0
+                try { if not self._loop._refill(sc) { break } } except _ { return self.cut(sc, engine.INTERNAL) }
+                continue
+            }
+            alloc item: List := sc.out[sc.out_i]
+            alloc [from: Int, size: Int] := [sc.out_off, item[1]]
+            if size > 0 {
+                if type_of(item[0]) == 4 { item[0] := string_bytes(item[0]) }
+                if from == 0 and size <= most { piece := item[0] } else { piece := item[0][from:size - from > most ? from + most : size] }
+                from += length(piece)
+            }
+            if from >= size {
+                sc.out_i += 1
+                sc.out_off := 0
+            } else { sc.out_off := from }
+        }
+        alloc last := self._is_all(sc)
+        if piece != none or last {
+            e.data(s, piece == none ? _NOTHING : piece, last)
+            self._sent_at := self._loop.now
+            sc.deadline := self._loop.now + self._loop.o.write_timeout_ms
+        }
+        if last { return self._answered(sc) }
+        if sc.state == STREAM and sc.out_i >= length(sc.out) {
+            # More comes when the program has more.
+            e.enough(s)
+            sc.deadline := 0
+        }
+        self._weigh(sc)
+        return self._tell(sc)
+    }
+
+    # All of an answer is on its way.
+    proc _answered(sc) {
+        # The rest of the request is not needed.
+        self.e.reset(sc.stream, engine.NO_ERROR)
+        alloc line := self._loop._log_line(sc)
+        if line != "" { append(self._lines, line) }
+        self._loop.requests += 1
+        self._c.served += 1
+        if sc.close_after { self.leave() }
+        return self._finished(sc)
+    }
+
+    # Ends a request, whatever it is doing.
+    proc cut(sc, code: Int) {
+        if sc.state == CLOSED { return none }
+        self.e.reset(sc.stream, code)
+        alloc task := sc.task
+        self._finished(sc)
+        if task != none { task.cancel() }
+        self._tell(sc)
+        return self.touch()
+    }
+
+    proc _finished(sc) {
+        sc.state := CLOSED
+        sc.deadline := 0
+        sc.task := none
+        sc.out := []
+        self._held -= sc.weight
+        self._loop._let_go(sc)
+        self._open -= 1
+        if self._open == 0 {
+            alloc now: Int := self._loop.now
+            self._c.started := 0
+            self._c.since := now
+            self._idle_by := now + self._loop.o.idle_timeout_ms
+            self._until(self._idle_by)
+        }
+        if not sc.working { self._free(sc) }
+        return none
+    }
+
+    # Runs the handler of a request. The client may ask for one more only when this has really ended,
+    # whatever has become of the request.
+    proc work(sc, run: Proc) {
+        # Somebody may ask for a hundred large answers and take none of them.
+        if self._held > _HEAVY {
+            sc.task := none
+            append(self._later, sc)
+            return none
+        }
+        sc.working := true
+        try { run() } finally {
+            sc.working := false
+            if sc.state == CLOSED { self._free(sc) }
+        }
+    }
+
+    # Those that had to wait, once there is room for their answers.
+    proc _go_on() {
+        alloc some := self._later
+        self._later := []
+        for sc in some { if sc.state == WAITING { self._loop._dispatch(sc) } }
+        return none
+    }
+
+    proc _free(sc) {
+        if not dict_delete(self._all, sc.serial) { return none }
+        self.e.free(sc.stream)
+        self._given -= sc.need
+        return self._let_come()
+    }
+
+    # --- somebody who writes an answer in pieces -----------------------------------------------------
+
+    # Waits until something of an answer has gone out, or it is over.
+    proc wait_for(sc) {
+        alloc bell := tasks.Channel(1)
+        sc.bell := bell
+        bell.receive()
+        return none
+    }
+
+    proc _tell(sc) {
+        alloc bell := sc.bell
+        if bell == none { return none }
+        sc.bell := none
+        bell.send(true)
+        return none
+    }
+
+    # --- the end ------------------------------------------------------------------------------------
+
+    # No new requests, please. Those that are on their way are still answered.
+    proc leave() {
+        if self._leaving or self.e.over { return none }
+        self._leaving := true
+        self._pongs := self.e.pongs
+        self.e.leave(false)
+        self._leave_by := self._loop.now + _LAST_CALL_MS
+        self._until(self._leave_by)
+        return self.touch()
+    }
+
+    # The client has heard it, or does not say so for too long.
+    proc _last_call() {
+        if self._leave_by == 0 or self.e.pongs == self._pongs and self._loop.now < self._leave_by { return none }
+        self._leave_by := 0
+        self.e.leave(true)
+        return self.touch()
+    }
+
+    # The loop has written what it could. `drained`: that was all, `moved`: something.
+    proc pumped(drained: Bool, moved: Bool): Bool {
+        alloc c := self._c
+        alloc e := self.e
+        self._dirty := false
+        if drained {
+            self._write_by := 0
+        } elif moved or self._write_by == 0 {
+            self._write_by := self._loop.now + self._loop.o.write_timeout_ms
+            self._until(self._write_by)
+        }
+        # Who does not take the answers to its pings cannot send more of them.
+        c.want_read := e.waiting < _UNSENT
+        if length(self._later) > 0 and self._held <= _HEAVY { self._go_on() }
+        if drained and (e.over or e.stops and self._open == 0) { self._end() }
+        # Last: a proc of the program that writes the log can wait, and others go on meanwhile.
+        if length(self._lines) > 0 {
+            alloc lines := self._lines
+            self._lines := []
+            for line in lines { self._loop.log(line) }
+        }
+        return c.state != CLOSED
+    }
+
+    # All is said. Closing at once could cost the client what it has not read yet.
+    proc _end() {
+        alloc c := self._c
+        if self.e.wrong != "" { self._loop.note(f"HTTP/2 with {c.peer}: {self.e.wrong}") }
+        self._loop._good_bye(c)
+        self.gone()
+        c.two := none
+        return self._loop._drop(c)
+    }
+
+    # What there is still to say when the connection is closed without a warning.
+    proc last_words(): Bytes {
+        self.e.leave(true)
+        return self.e.take()
+    }
+
+    # The connection is no more.
+    proc gone() {
+        if self._over { return none }
+        self._over := true
+        for _, sc in {**self._all} {
+            if sc.state == CLOSED { continue }
+            sc.state := CLOSED
+            self._loop._let_go(sc)
+            alloc task := sc.task
+            sc.task := none
+            if task != none { task.cancel() }
+            self._tell(sc)
+        }
+        return none
+    }
+
+    # Somebody's time is up.
+    proc look() {
+        alloc l := self._loop
+        alloc c := self._c
+        alloc now: Int := l.now
+        c.deadline := 0
+        if self._write_by > 0 and self._write_by <= now { return l.close(c) }
+        if self._head_by > 0 and self._head_by <= now {
+            self._head_by := 0
+            self.e.fail(engine.CALM, "the request headers took too long")
+            self.touch()
+        }
+        if self._open == 0 and self._idle_by <= now { self.leave() }
+        self._last_call()
+        for _, sc in {**self._all} {
+            if sc.deadline == 0 or sc.deadline > now { continue }
+            if sc.state == BODY and sc.need == 0 and sc.stream.credit <= 0 {
+                # It is we who let it wait.
+                sc.deadline := 0
+            } elif sc.state != SENDING and sc.state != STREAM {
+                l._expire(sc)
+            } elif sc.stream.room > 0 and now - self._sent_at < l.o.write_timeout_ms {
+                # It is not the client that holds this one up, but others whose turn it was.
+                sc.deadline := now + l.o.write_timeout_ms
+            } else { self.cut(sc, engine.CANCEL) }
+            if self._over { return none }
+        }
+        for _, sc in self._all { self._until(sc.deadline) }
+        for moment in [self._write_by, self._head_by, self._leave_by, self._open == 0 and not self._leaving ? self._idle_by : 0] { self._until(moment) }
+        return none
+    }
+}

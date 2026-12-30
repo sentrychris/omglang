@@ -1,6 +1,6 @@
 # 09 — The web server
 
-[`std/http`](std/http.md) is an HTTP/1.1 server written in OMG. A program imports it, says which
+[`std/http`](std/http.md) is a server for HTTP/1.1 and HTTP/2 written in OMG. A program imports it, says which
 proc answers for which path, and calls `listen()`. It is one process with one loop: a client that is
 slow holds up nobody else, a handler that waits for something neither, and a thousand open
 connections take a few megabytes. The same code runs on Linux, macOS and Windows, interpreted or built.
@@ -19,6 +19,7 @@ A first program that uses it, step by step, is in [the guide](guide/README.md).
 - [Answering later](#answering-later)
 - [Before and after the routes](#before-and-after-the-routes)
 - [HTTPS](#https)
+- [HTTP/2](#http2)
 - [Packed answers](#packed-answers)
 - [On the open internet](#on-the-open-internet)
 - [Stopping](#stopping)
@@ -489,6 +490,25 @@ server stays on `127.0.0.1`.
 with plain HTTP gets a 400 that says so. A server that also wants to send people from
 port 80 to 443 is a second one, whose only route is a redirect.
 
+## HTTP/2
+
+<!-- omg: part -->
+```omg
+alloc app := http.server({port: 443, tls: tls.server({cert: "fullchain.pem", key: "privkey.pem"}), http2: true})
+```
+
+A visitor who can talk HTTP/2 does so then, which both sides find out while the connection begins, and all
+others get HTTP/1.1. Handlers, limits and the log stay as they are; `req.version` is `"2"`. With HTTP/2 a browser
+sends all requests of a page over one connection at the same time, and a small one does not wait for a large one in front of it. Up to 100 may
+be open on a connection (`max_open_requests_per_connection`).
+
+Without TLS there is no such moment to find out. `http2: "plain"` also takes those who begin with HTTP/2 without
+asking: a proxy that is told to, another service with `fetch.get(url, {http2: "plain"})`, or
+`curl --http2-prior-knowledge`. The same port goes on talking HTTP/1.1. Browsers talk HTTP/2 by HTTPS only.
+
+If the option is left out, a server talks HTTP/1.1 only. A later version of OMG will change that, so say
+`http2: false` if yours has to.
+
 ## Packed answers
 
 <!-- file: packed.omg -->
@@ -539,6 +559,7 @@ These limits are there from the start; all of them are [options](std/http.md#ser
 | clients that say nothing, or a byte a minute | times for the head of a request (10 seconds), its body (30), an answer that is not taken (30), and a connection without a request (15) |
 | many connections | 512 at once, and a quarter of them for one address. When all are taken, the one that has been idle for longest makes room |
 | large requests | 16 KiB of headers and 100 of them (431), 1 MiB of body (413) |
+| floods of HTTP/2: requests that are taken back at once, headers without an end, pings and settings by the thousand | each has a price, and who has used up what there is for a second is sent away. A request that was taken back counts among the 100 until its handler has ended, and who does not take the answers gets no more of them made |
 | requests that two servers read in two ways | two lengths, a length and chunks, blanks before a colon, folded headers, chunks with other line ends and the like are a 400, and the connection is closed |
 | web pages that talk to a server on your own computer through a name of theirs | `hosts: ["localhost", "127.0.0.1"]`: requests for other names are a 421 |
 
@@ -547,7 +568,9 @@ the proxy then, and `max_connections_per_address` has to be as large as `max_con
 says when connections of one address are turned away.
 
 What a server may use at most is `max_connections` times `max_body_bytes`: with the usual options
-that is 512 MiB, if as many addresses as it takes send bodies at the same time.
+that is 512 MiB, if as many addresses as it takes send bodies at the same time. With HTTP/2 a connection
+may have two of the largest bodies on their way and 16 KB of each of its other requests, so it is up to four times as much,
+and where that is too much, a smaller `max_connections` or `max_open_requests_per_connection` helps.
 
 ## Stopping
 
@@ -592,11 +615,14 @@ handler, goes to the error output, also with `log: false`; a proc for the log ge
   waiting for the answers are answered in their order.
 - Bodies come with a length or in chunks. `Expect: 100-continue` is answered before the body.
 - What cannot be read is a 400. No `Host` in HTTP/1.1, two of them, or one with characters that no
-  name has are a 400 as well. Another way to send a body than chunks is a 501, HTTP/2 a 505.
+  name has are a 400 as well. Another way to send a body than chunks is a 501, a line with another version than 1.0 or 1.1 a 505.
 - Line feeds alone may end the lines of a head, an address may be whole (`GET http://...`), and empty
   lines before a request do not matter.
 - 150,000 odd requests got the same from Go's `net/http`, or there is a reason why not:
   [`tests/server/compare.go`](../tests/server/compare.go) has the list.
+- HTTP/2 is that of RFC 9113, with the priorities of RFC 9218. It passes all of
+  [h2spec](https://github.com/summerwind/h2spec). Not there: server push, which browsers have removed, `Upgrade: h2c`, and
+  what may come behind a body (trailers), which is read and left out, as with HTTP/1.1.
 
 ## How fast it is
 
@@ -808,6 +834,6 @@ builtins work under Node, and the `tcp_*` and `udp_*` ones and
 
 ## What it does not do
 
-- **HTTP/2 and HTTP/3.** A proxy in front (nginx, Caddy) can speak them for it.
+- **HTTP/3.** A proxy in front (nginx, Caddy) can speak it for it.
 - **More than 4,000 connections at once.** A program can have 4,096 connections, pipes and terminals open.
 - **Files that come in pieces.** A body is read whole, in forms too, up to `max_body_bytes`.

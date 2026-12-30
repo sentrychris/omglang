@@ -30,7 +30,7 @@ A handler is a proc that takes a request and gives an answer. The request is a d
 | `body` | a byte list. See `body_text`, `body_json` and `form` |
 | `host` | the name and the port that the client asked for: `"example.org:8080"` |
 | `peer` | who is asking: `"192.0.2.7:53012"` |
-| `target`, `version` | the address as it was sent, and `"1.1"` or `"1.0"` |
+| `target`, `version` | the address as it was sent, and which HTTP it was: `"1.1"`, `"1.0"` or `"2"`, and later maybe others |
 | `secure` | whether it came by HTTPS. Then `tls` says more |
 
 The answer is a dict as well, `{status: 200, headers: {...}, body: ...}` with a text or a byte
@@ -530,12 +530,14 @@ not is a ValueError.
 | `listener` | `none` | A socket that listens already, in place of `host` and `port`: from `workers.listen` or `net.listen`. |
 | `tls` | `none` | HTTPS: what `tls.server({cert: ..., key: ...})` of `std/tls` gives. |
 | `compress` | `none` | `{gzip: gzip, zstd: zstd}`, the modules: pack answers. See below. |
+| `http2` | `false` | `true`: talk HTTP/2 to visitors by HTTPS who can, and HTTP/1.1 to the others; a later version will do so by itself. `"plain"`: also without TLS, to those who begin with it. See below. |
 | `hosts` | `none` | The names it goes by, `["example.org"]`. Requests for others are a 421. |
 | `max_connections` | `512` | At once. When it is full, one that has been idle for longest makes room. |
 | `max_connections_per_address` | a quarter of them | For one IPv4 address, or one network of IPv6. This computer itself has no such limit. |
 | `max_header_bytes` | `16384` | More is a 431. |
 | `max_body_bytes` | `1048576` | More is a 413. |
 | `max_requests_per_connection` | `1000` | Then the client has to connect again. |
+| `max_open_requests_per_connection` | `100` | At the same time, with HTTP/2. |
 | `idle_timeout_ms` | `15000` | For a connection with no request on it. |
 | `header_timeout_ms` | `10000` | From the first byte of a request to the end of its headers, or it is a 408. |
 | `body_timeout_ms` | `30000` | To the end of its body, or it is a 408. |
@@ -551,6 +553,12 @@ they are of a kind that shrinks: text, not pictures. Leave it off for pages that
 and also repeat what the request says: whoever can make a visitor ask for such a page again and
 again, and sees how long the answers are, can guess the secret piece by piece (the attack is
 called BREACH). `compress: false` in one answer does it for that one.
+
+With `http2` nothing changes for a handler but `req.version`. One connection has many requests at the
+same time then, so browsers need one for a page instead of six. The limits for a request, its size
+and its times, count for each of them. `"plain"` is for a server behind a proxy that talks HTTP/2 to it,
+and for services that ask each other; a browser never does it. WebSockets stay with HTTP/1.1, which
+browsers ask for by themselves.
 
 ## Server
 

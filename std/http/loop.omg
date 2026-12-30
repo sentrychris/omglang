@@ -14,6 +14,7 @@ import "packing.omg" as packing
 import "reading.omg" as reading
 import "routes.omg" as routes
 import "text.omg" as text
+import "two/serving.omg" as serving
 
 # What a connection is doing.
 alloc HEAD := 0           # waiting for a request, or part-way through its head
@@ -42,6 +43,7 @@ alloc OPTIONS := {
     port: 8080,
     listener: none,
     tls: none,                          # what tls.server() gives
+    http2: false,                       # true: with those who can, by TLS. "plain": without it as well
     compress: none,                     # {gzip: gzip, zstd: zstd}: the modules that pack
     hosts: none,                        # the names this server goes by; none: any
     max_connections: 512,
@@ -49,6 +51,7 @@ alloc OPTIONS := {
     max_header_bytes: 16_384,           # request line and headers together
     max_body_bytes: 1_048_576,
     max_requests_per_connection: 1_000,
+    max_open_requests_per_connection: 100, # at the same time, in HTTP/2
     idle_timeout_ms: 15_000,            # an open connection with no request on it
     header_timeout_ms: 10_000,          # from a request's first byte to the end of its headers
     body_timeout_ms: 30_000,            # to the end of its body
@@ -69,6 +72,7 @@ proc options_of(given: Dict): Dict {
         }
     }
     if type_of(o.port) != 2 or o.port < 0 or o.port > 65535 { raise("ValueError", "http: the option 'port' is a number from 0 to 65535") }
+    if not (o.http2 in [true, false, "plain"]) { raise("ValueError", "http: the option 'http2' is true, false or \"plain\"") }
     o.compress := packing.check(o.compress)
     if o.hosts != none { o.hosts := [text.lower(name) for name in o.hosts] }
     if o.max_connections_per_address == none { o.max_connections_per_address := (o.max_connections + 3) // 4 }
@@ -148,6 +152,14 @@ class Connection {
         self.task := none               # the one that is at work for the request, and ends with it
         self.own := false               # the one that writes an answer waits for the socket itself
         self.line := none               # what the connection became when somebody took it
+        # With HTTP/2 (two/serving.omg says how):
+        self.two := none                # what is on the connection,
+        self.under := none              # and for each request on it: the connection with the socket,
+        self.stream := none             # its stream,
+        self.head := none               # the headers of its answer,
+        self.working := false           # does its handler run?
+        self.weight := 0                # how much of its answer is in memory,
+        self.bell := none               # and who waits until more of the answer can be sent
     }
 }
 
@@ -219,6 +231,7 @@ class Loop {
         self.jobs_at := 0
         self.bell := none               # two sockets: what is written to one wakes the loop at the other
         self.asleep := false            # does the loop wait for sockets?
+        self.dirty := []                # connections with HTTP/2 that have something to send
     }
 
     # Bring self.now and the two date strings up to date.
@@ -268,8 +281,10 @@ class Loop {
 
     proc close(c: Connection) {
         if c.state == CLOSED { return none }
+        if c.under != none { return c.under.two.cut(c, serving.FAILED) }
         self._good_bye(c)
         c.state := CLOSED
+        if c.two != none { c.two.gone() }
         c.want_read := false
         c.want_write := false
         c.deadline := 0
@@ -291,6 +306,10 @@ class Loop {
     # The good-bye of TLS, so that the other side knows that nothing was cut off. All that matters
     # says itself how long it is, so nobody waits for this.
     proc _good_bye(c: Connection) {
+        if c.two != none and c.wire_at >= length(c.wire) and length(c.out) == 0 {
+            alloc last: Bytes := c.two.last_words()
+            try { if c.tls != none { c.tls.write(last) } else { tcp_write(c.h, last) } } except _ { }
+        }
         if c.tls == none or not c.tls_ready or c.wire_at < length(c.wire) { return none }
         c.tls_ready := false
         try {
@@ -309,6 +328,9 @@ class Loop {
         c.left := 0
     }
 
+    # For one more request on a connection with HTTP/2.
+    proc _another(c: Connection): Connection { return Connection(c.h, c.peer, "", none, self.now) }
+
     proc _at(h: Int): Connection? { return has_key(self.conns, h) ? self.conns[h] : none }
 
     # All connections, for a walk on the way of which some may be closed.
@@ -321,6 +343,7 @@ class Loop {
     # The connection a request arrived on, if it is still there and still on that request.
     proc of(req: Dict): Connection? {
         alloc c := self._at(req.conn)
+        if c != none and c.two != none { c := c.two.at(req.serial) }
         return c == none or c.serial != req.serial ? none : c
     }
 
@@ -344,6 +367,7 @@ class Loop {
 
     # The next piece of an answer that is not in memory as it goes out. false: all was there.
     proc _refill(c: Connection): Bool {
+        if c.two != none { return c.two.refill() }
         if c.left == 0 { return false }
         alloc want := c.left > PIECE ? PIECE : c.left
         alloc piece := none
@@ -379,6 +403,7 @@ class Loop {
     # Send what is queued and what follows it, until the socket is full or there is nothing left;
     # then move the connection on. Never raises: a connection that fails is closed.
     proc _pump(c: Connection): Bool {
+        if c.under != none { return c.under.two.pump(c) }
         alloc drained := false
         alloc moved := false
         alloc turn := c.packer != none or c.tls != none ? SLOW_TURN : QUICK_TURN
@@ -423,20 +448,21 @@ class Loop {
                 }
                 if length(c.out) > 0 { c.out := [] }
                 c.out_i := 0
-                if turn <= 0 and c.left > 0 { break }
+                if turn <= 0 and (c.left > 0 or c.two != none) { break }
                 alloc before := c.left
                 if not self._refill(c) {
                     drained := true
                     break
                 }
                 # What is only sealed counts when it is.
-                if c.tls == none or c.packer != none { turn -= before - c.left }
+                if c.tls == none or c.packer != none { turn -= c.two == none ? before - c.left : c.out[0][1] }
             }
         } except _ {
             self.close(c)
             return false
         }
         c.want_write := not drained
+        if c.two != none { return c.two.pumped(drained, moved) }
         if c.state < SENDING { return true }          # the time for the request goes on
         if not drained {
             if moved or c.deadline == 0 { c.deadline := self.now + self.o.write_timeout_ms }
@@ -515,6 +541,10 @@ class Loop {
     # The first line of an answer and its headers as they go out. `fields` has a name, its value, the next
     # name, and so on, all of them good.
     proc _head(c: Connection, status: Int, fields: [String], chunked: Bool, close: Bool): String {
+        if c.under != none {
+            c.under.two.head(c, status, fields)
+            return ""
+        }
         alloc server := self.o.server_name == "" ? "" : f"Server: {self.o.server_name}\r\n"
         alloc head := f"HTTP/1.1 {status} {answers.reason(status)}\r\n{server}Date: {self.date_http}\r\n"
         alloc i := 0
@@ -639,7 +669,7 @@ class Loop {
         c.state := is_stream and not head_only ? STREAM : SENDING
         c.want_read := not c.eof and length(c.inbuf) < self.o.max_header_bytes
         c.deadline := self.now + self.o.write_timeout_ms
-        c.chunked := chunked and not head_only
+        c.chunked := chunked and not head_only and c.under == none
         c.packer := packer
         if head_only or is_stream or packer != none {
             self._queue(c, head, text.byte_length(head))
@@ -712,13 +742,14 @@ class Loop {
     proc _fail(c: Connection, status: Int, why: String) {
         if c.req == none {
             c.req := {
-                method: "-", target: "-", path: "-", query_string: "", version: "1.1",
+                method: "-", target: "-", path: "-", query_string: "", version: c.under == none ? "1.1" : "2",
                 keep_alive: false, headers: {}, params: {}, query: {}, body: to_bytes([]),
                 peer: c.peer, conn: c.h, serial: 0
             }
         }
         if c.started == 0 { c.started := self.now }
-        c.close_after := true
+        # In HTTP/2 only the one request is over.
+        c.close_after := c.under == none
         c.linger := true
         c.inbuf := to_bytes([])
         self._respond(c, answers.error_page(status, why))
@@ -790,6 +821,11 @@ class Loop {
 
     # Run the handler, and answer with what it returns.
     proc _work(c: Connection, req: Dict) {
+        if c.under == none { return self._work_on(c, req) }
+        return c.under.two.work(c, proc() { self._work_on(c, req) })
+    }
+
+    proc _work_on(c: Connection, req: Dict) {
         alloc res := none
         try { res := self._answer(req) } except e {
             alloc theirs := text.starts_with(e, "BadRequest:") or text.starts_with(e, "BadRequest.")
@@ -839,8 +875,8 @@ class Loop {
 
     # The connection is no longer one of HTTP: who has answered talks over it, for as long as that takes.
     proc _give_away(c: Connection, req: Dict, res: Dict) {
-        if self.group == none {
-            self.trouble(f"{req.method} {req.path}: a WebSocket would hold up everybody else here: run the server with listen()")
+        if self.group == none or c.under != none {
+            self.trouble(f"{req.method} {req.path}: {c.under == none ? "a WebSocket would hold up everybody else here: run the server with listen()" : "a request of HTTP/2 cannot become something else"}")
             return self._respond(c, answers.error_page(500))
         }
         alloc early := c.inbuf
@@ -915,6 +951,12 @@ class Loop {
             return false
         }
         if end > most { return self._fail(c, 431, "the request headers are too large") }
+        if self.o.http2 == "plain" and c.tls == none and c.served == 0 and serving.is_two(buf, end) {
+            c.inbuf := to_bytes([])
+            c.two := serving.Carrier(self, c)
+            c.two.came(buf)
+            return false
+        }
         alloc req := reading.parse_head(buf, end)
         c.inbuf := buf[end:]
         c.scan := 0
@@ -1002,6 +1044,7 @@ class Loop {
                 c.tls_ready := true
                 c.since := self.now
                 c.deadline := self.now + (self.draining ? FIRST_MS : self.o.idle_timeout_ms)
+                if has_key(c.tls.info, "protocol") and c.tls.info.protocol == "h2" { c.two := serving.Carrier(self, c) }
             }
         } except e {
             self.note(f"TLS with {c.peer}: {e}")
@@ -1038,7 +1081,7 @@ class Loop {
     # The socket has something for us.
     proc _readable(c: Connection) {
         alloc data := none
-        try { data := tcp_read(c.h, c.state == BODY or c.state == CHUNKED ? READ_LARGE : READ_SMALL) } except _ { return self.close(c) }
+        try { data := tcp_read(c.h, c.state == BODY or c.state == CHUNKED or c.two != none ? READ_LARGE : READ_SMALL) } except _ { return self.close(c) }
         if type_of(data) != 5 { return none }
         if length(data) == 0 {
             # The client has finished sending. If a request is being answered it may well still be
@@ -1056,6 +1099,13 @@ class Loop {
         if c.tls != none {
             data := self._open(c, data)
             if data == none { return none }
+        }
+        if c.two != none {
+            if length(data) > 0 { c.two.came(data) }
+            if c.eof { self.close(c) }
+            return none
+        }
+        if c.tls != none {
             if length(data) == 0 {
                 if c.eof {
                     c.want_read := false
@@ -1077,6 +1127,7 @@ class Loop {
 
     # Its time is up.
     proc _expire(c: Connection) {
+        if c.two != none { return c.two.look() }
         if c.state == HEAD {
             if c.started == 0 or self.draining { return self.close(c) }
             self._fail(c, 408, "the request headers took too long")
@@ -1084,7 +1135,7 @@ class Loop {
             self._fail(c, 408, "the request body took too long")
         } elif c.state == WAITING {
             self.trouble(f"{c.req.method} {c.req.path} was never answered")
-            c.close_after := true
+            c.close_after := c.under == none
             alloc task := c.task
             c.task := none
             if task != none { task.cancel() }
@@ -1167,7 +1218,8 @@ class Loop {
             alloc engine := none
             if self.o.tls != none {
                 # Whatever is wrong there, those that are connected already go on.
-                try { engine := self.o.tls.engine() } except e {
+                alloc tls := self.o.tls
+                try { engine := self.o.http2 == false ? tls.engine() : tls.engine(["h2", "http/1.1"]) } except e {
                     self.trouble(f"cannot begin with TLS: {e}")
                     self.accept_after := self.now + 100
                     try { tcp_close(h) } except _ { }
@@ -1223,6 +1275,7 @@ class Loop {
             c.close_after := true
             # A WebSocket has no end of its own that one could wait for. It says good-bye.
             if c.state == TAKEN and c.task != none { c.task.cancel() }
+            if c.two != none { c.two.leave() }
         }
         self._ring()
         return true
@@ -1334,6 +1387,14 @@ class Loop {
             now := self.clock()
         }
 
+        if length(self.dirty) > 0 {
+            alloc some := self.dirty
+            self.dirty := []
+            for c in some { if c.two != none { self._pump(c) } }
+            if not self.running { return false }
+            now := self.clock()
+        }
+
         # Who are we waiting for, and how long at most?
         alloc reads := []
         alloc writes := []
@@ -1356,7 +1417,7 @@ class Loop {
         for _, t in self.timers { if t[0] < wake { wake := t[0] } }
         if self.draining and self.drain_deadline < wake { wake := self.drain_deadline }
         alloc wait := wake - now
-        if wait < 0 or length(self.ready) > 0 or self.last_look { wait := 0 }
+        if wait < 0 or length(self.ready) > 0 or length(self.jobs) > 0 or length(self.dirty) > 0 or self.last_look { wait := 0 }
 
         if self.group != none {
             append(reads, self.bell[0])
@@ -1431,7 +1492,14 @@ class Loop {
         c.task := none
         alloc fine := self.send(req, data)
         if fine { c.task := task }
-        loop fine and self.backlog(req) > MOST_WAITING {
+        # (with HTTP/2 there can be a hundred of them on one connection)
+        alloc most := c.under == none ? MOST_WAITING : PIECE
+        loop fine and self.backlog(req) > most {
+            if c.under != none {
+                c.under.two.wait_for(c)
+                fine := self.of(req) != none and c.state == STREAM
+                continue
+            }
             c.own := true
             try { tcp_poll([], [c.h], 1000) } except e: CancelledError {
                 # The loop has seen first that the visitor has gone. It is the same error as when we do.

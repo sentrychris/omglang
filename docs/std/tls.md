@@ -174,10 +174,11 @@ read or do not fit together.
 ## Server.engine
 
 ```omg
-engine(): servers.Server
+engine(protocols: [String] := []): servers.Server
 ```
 
-The engine for one client, for programs that move the bytes themselves.
+The engine for one client, for programs that move the bytes themselves. `protocols` is what they can talk
+(ALPN), the best first; it counts when the settings of the server name none.
 
 ## Server.over
 

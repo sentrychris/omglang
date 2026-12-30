@@ -16,10 +16,11 @@ and the packages use the same code.
 | `std/tls/trust.omg` | Whom to believe: authorities, names, revoked certificates |
 | `std/tls/numbers.omg`, `fields/`, `p256.omg` and so on | Curves and RSA. `fields/` is written by `tools/dev/mkfields.omg` |
 | `std/fetch/wire.omg` | HTTP from the side of a client, `std/http/reading.omg` and `loop.omg` from that of a server |
+| `std/http/two/` | HTTP/2 for both sides ([ADR 125](../adr/0125-http-2-below-the-same-calls.md)): `hpack.omg` and `huffman.omg` pack headers, `engine.omg` is a connection without a network, `serving.omg` is the server's side of it below `loop.omg`. The side of a client is `std/fetch/two.omg` |
 | `std/websocket/engine.omg` | Frames, without a network |
 | `tools/lib/http.omg`, `inflate.omg`, `tools/browser/tls.omg` and others | Only hand on the old names |
 
-Suites: `pack`, `curves`, `trust`, `tls`, `fetch`, `http`, `server`, `websocket`, and the cases `std_*` in
+Suites: `pack`, `curves`, `trust`, `tls`, `fetch`, `http`, `http2`, `server`, `websocket`, and the cases `std_*` in
 `conformance`. Most compare with another program (OpenSSL, Go, Node, Python, curl, Chromium) and
 leave that part out where it is not installed.
 
@@ -44,7 +45,7 @@ leave that part out where it is not installed.
 
 ## What it does not do
 
-- HTTP/2, HTTP/3, early data of TLS 1.3, coming back in TLS 1.2, asking the authority about a certificate
+- HTTP/3, early data of TLS 1.3, coming back in TLS 1.2, asking the authority about a certificate
   on the way (OCSP is read when the server sends it).
 - TLS 1.2 without "extended master secret" is accepted. Every fault of a certificate sends alert 42. The
   keys of tickets are for one process.
@@ -62,5 +63,6 @@ leave that part out where it is not installed.
 
 1. Tasks ([ADR 76](../adr/0076-tasks.md)): one task for each visitor, a handler that may wait, and
    WebSockets at the port of the server.
-2. HTTP/2, for both sides.
+2. HTTP/2 as the usual thing: `http2` in `loop.omg` and `fetch.omg` is `false` until it has been used for a while, and
+   both pages of the manual say that it will change.
 3. The multiplication with two halves as a builtin (ADR 101) in `fields/`, and what else makes TLS faster.

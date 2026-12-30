@@ -55,7 +55,7 @@ Suite: `tests/run.sh tools`. More in `tools/README.md`.
 
 ## Web server: `std/http`
 
-An HTTP/1.1 server: one process, one loop around `tcp_poll`, non-blocking
+A server for HTTP/1.1 and HTTP/2: one process, one loop around `tcp_poll`, non-blocking
 sockets, routes with `:params`, files with ranges and caching headers, JSON,
 TLS through an engine of `std/tls`, packed answers, limits and timeouts,
 answers that come later or in pieces, a clean stop.
@@ -73,7 +73,9 @@ answers that come later or in pieces, a clean stop.
 - Nothing of what a client sends may end in an error of the server: after a
   change to `reading.omg` or `loop.omg` run `tests/run.sh server`, which also
   asks Go's `net/http` the same odd requests and sends 100,000 damaged ones.
-- Not there: HTTP/2, WebSockets on the same port, files in forms.
+- HTTP/2 is below the same handlers when the option `http2` asks for it: `std/http/two/`
+  ([ADR 125](../adr/0125-http-2-below-the-same-calls.md)). After a change there, or to how `loop.omg` sends an
+  answer, run `tests/run.sh http2`.
 - Docs: [`docs/09-http-server.md`](../09-http-server.md). Suites:
   `tests/run.sh http` (what the old name promises, asked by curl) and
   `tests/run.sh server` (the odd things, `tests/server/`).
