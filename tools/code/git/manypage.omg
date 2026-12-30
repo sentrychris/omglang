@@ -1,0 +1,284 @@
+;;;omg
+
+# tools/code/git/manypage.omg
+#
+# A page with the changes of many files (many.omg): of a commit, between two commits, of a stash, of a group in Source Control, or of any list of
+# files that somebody gives.
+#
+#     wb.commands.run("_workbench.openMultiDiffEditor", {title, resources: [{originalUri, modifiedUri}, ...], reveal: {modifiedUri, line}})
+#     manypage.address({title, from: "commits", root, a, b})
+#
+# Its URI is "multi:" and what it shows, in words: so the page of a group follows the group, and all of them come back after a restart.
+#
+#     {title, from: "files", files: [[left, right], ...]}
+#     {title, from: "commits", root, a, b}              the files that differ between them, a: "" for the empty one
+#     {title, from: "stash", root, id, base, extra}     extra: the commit with the files that git did not know, or ""
+#     {title, from: "group", root, group}               as it is now
+
+import "std/path" as path
+import "std/json" as json
+import "../base/event.omg" as event
+import "../base/uri.omg" as uris
+import "../base/util.omg" as util
+import "../work/groups.omg" as groups
+import "changing.omg" as changing
+import "many.omg" as many
+import "model.omg" as model
+
+proc address(what: Dict): String { return "multi:" + uris.encode(json.stringify(what)) }
+proc read(uri: String): Dict { return json.parse(uris.decode(uri[6:])) }
+
+# The sides of a file that `git diff --raw` has named, between two commits.
+proc sides_between(top: String, f: Dict, a: String, b: String): Dict {
+    alloc now := path.join(top, f.path)
+    alloc was := f.from != "" ? path.join(top, f.from) : now
+    return {left: f.kind == "index-added" ? "" : model.uri_of(was, a), right: f.kind == "deleted" ? "" : model.uri_of(now, b)}
+}
+
+class ManyPage extends groups.Page {
+    alloc icon := "diff-multiple"
+    alloc wish := none
+    alloc begun := false
+    alloc error := ""
+    proc init(wb, uri: String) {
+        super.init(wb)
+        self.uri := uri
+        self.what := read(uri)
+        self.view := many.Many(wb)
+        self.widget := self.view
+        self.bag := event.Bag()
+        self.view.conditions := {scmProvider: "git", scmResourceGroup: self.what.group ?? ""}
+        self.bag.add(self.view.on_change.on(proc(v) {
+            self.editor := v.active == none or v.active.view == none ? none : v.active.view.b
+            self.tell()
+            return self.on_change.fire(self)
+        }))
+        self.bag.add(wb.files.on_dirty.on(proc(m) { self.on_change.fire(self) }))
+        if self.what.from in ["group", "commits", "stash"] { self.bag.add(wb.git.on_change.on(proc(h) { if self.what.from == "group" or self.waits { self.fill() } })) }
+        self.later := util.Later(wb.win, 0, proc() { self.fill() })
+        self.later.call()
+    }
+    alloc waits := false               # for its repository
+    proc hold() { return self.wb.git.of(self.what.root ?? "") }
+    proc fill() {
+        if self.view.closed { return none }
+        alloc w := self.what
+        alloc h := w.from == "files" ? none : self.hold()
+        if w.from != "files" and (h == none or not h.r.known) {
+            self.waits := true
+            if h == none and self.wb.git.state == "initialized" {
+                self.view.says := "Its repository is not open any more."
+                self.give([])
+            }
+            return none
+        }
+        self.waits := false
+        if w.from == "files" { return self.give([{left: x[0], right: x[1]} for x in w.files]) }
+        if w.from == "group" {
+            alloc rows := {index: h.index, workingTree: h.tree, untracked: h.untracked, merge: h.merge}[w.group] ?? []
+            alloc list := []
+            for f in rows {
+                alloc s := changing.sides_of(f)
+                if s[0] != "" or s[1] != "" { append(list, {left: s[0], right: s[1]}) }
+            }
+            return self.give(list)
+        }
+        if w.from == "commits" { return h.r.between(w.a, w.b, proc(list, r) { return self.come(list, r, proc(f) { return sides_between(h.r.top, f, w.a, w.b) }) }) }
+        return h.r.between(w.base, w.id, proc(list2, r2) {
+            if w.extra == "" or list2 == none { return self.come(list2, r2, proc(f) { return sides_between(h.r.top, f, w.base, w.id) }) }
+            return h.r.between("", w.extra, proc(more, r3) {
+                alloc fresh := [sides_between(h.r.top, f, "", w.extra) for f in more ?? []]
+                return self.give([*[sides_between(h.r.top, f2, w.base, w.id) for f2 in list2], *fresh])
+            })
+        })
+    }
+    proc come(list, r, fn) {
+        if self.view.closed { return none }
+        if list == none { self.view.says := "These changes are not there any more: " + r.stderr }
+        return self.give([fn(f) for f in list ?? []])
+    }
+    proc give(list: [Dict]) {
+        if self.view.closed { return none }
+        self.view.set_files(list)
+        if self.wish != none {
+            alloc w := self.wish
+            self.wish := none
+            self.begun := true
+            if has_key(w, "state") { return self.view.restore(w.state) }
+            return self.view.show_file(w.file, w.line ?? -1)
+        }
+        if self.begun { return none }
+        self.begun := true
+        # when it has its size
+        return self.wb.win.after(0, proc() { if not self.view.closed and self.group != none and self.wb.editors.active != none and self.wb.editors.active.id == self.id { self.view.begin() } })
+    }
+    proc title(): String { return self.what.title }
+    proc decoration() { return none }
+    proc place(how: String): String { return "" }
+    proc tip(): String { return self.what.title }
+    # What can be saved: files that were changed in here.
+    proc changed_ones(): List {
+        alloc out := []
+        for f in self.view.files { for m in f.models { if m.is_dirty() { append(out, m) } } }
+        return out
+    }
+    proc is_dirty(): Bool { return length(self.changed_ones()) > 0 }
+    proc can_save(): Bool { return self.is_dirty() }
+    proc save(how: Dict, done: Proc) {
+        alloc list := self.changed_ones()
+        alloc good := true
+        proc next(i) {
+            if i >= length(list) { return done(good) }
+            return self.wb.files.save(list[i], how, proc(ok) {
+                if ok == false { good := false }
+                return next(i + 1)
+            })
+        }
+        return next(0)
+    }
+    proc revert() {
+        for m in self.changed_ones() { self.wb.files.revert(m) }
+        return none
+    }
+    proc close() {
+        self.bag.empty()
+        self.later.stop()
+        return self.view.close()
+    }
+    proc focus() { return self.view.focus() }
+    proc shown_now(yes: Bool) { return yes ? self.tell() : none }
+    proc state(): Dict { return self.wish != none and has_key(self.wish, "state") ? self.wish.state : self.view.state() }
+    proc restore(state: Dict) {
+        if self.begun { return self.view.restore(state) }
+        self.wish := {state: state}
+        return none
+    }
+    proc show_file(uri: String, line: Int) {
+        if self.begun { return self.view.show_file(uri, line) }
+        self.wish := {file: uri, line: line}
+        return none
+    }
+    proc twin() {
+        alloc t := ManyPage(self.wb, self.uri)
+        t.kind := self.kind
+        t.restore(self.state())
+        return t
+    }
+    proc tell() {
+        if self.group == none or self.group.active == none or self.group.active.id != self.id or self.wb.editors.active == none or self.wb.editors.active.id != self.id { return none }
+        return tell(self.wb, self)
+    }
+}
+proc tell(wb, p) {
+    alloc on := p != none and p.kind == "multidiff"
+    wb.context.set("inMultiDiffEditor", on)
+    wb.context.set("multiDiffEditorAllCollapsed", on and p.view.all_folded())
+    return none
+}
+
+proc start(wb) {
+    alloc c := wb.commands
+    wb.editors.register("multidiff", {title: "Multi Diff Editor", id: "multiDiffEditor", test: proc(uri) { return uri[:6] == "multi:" ? 20 : 0 }, make: proc(wb, uri, how) { return ManyPage(wb, uri) }})
+    append(wb.editors.more_context, proc(p) { return tell(wb, p) })
+    proc page() {
+        alloc p := wb.editors.active
+        return p != none and p.kind == "multidiff" ? p : none
+    }
+    proc uri(x): String { return x == none ? "" : (type_of(x) == 4 ? (str_find(x, ":") > 1 ? x : uris.of_path(x)) : x.uri ?? "") }
+    proc open(what, reveal, how) {
+        alloc p := wb.editors.open(address(what), {preview: true, **how})
+        if reveal != none and p != none and p.kind == "multidiff" { p.show_file(reveal.file, reveal.line ?? -1) }
+        return p
+    }
+    c.add("_workbench.openMultiDiffEditor", {run: proc(args) {
+        alloc a := type_of(args) == 5 ? args[0] : args
+        return open({title: a.title ?? "Changes", from: "files", files: [[uri(r.originalUri ?? none), uri(r.modifiedUri ?? none)] for r in a.resources ?? []]}, (a.reveal ?? none) == none ? none : {file: uri(a.reveal.modifiedUri), line: a.reveal.line ?? -1}, {})
+    }})
+    # vscode.changes(title, [[resource, original, modified], ...])
+    c.add("vscode.changes", {run: proc(args) { return open({title: args[0], from: "files", files: [[uri(r[1]), uri(r[2])] for r in args[1]]}, none, {}) }})
+    c.alias("_workbench.changes", "vscode.changes")
+    # {title, from, ...} as at the top, for the other files of this part: [what, file or "", line]
+    c.add("_code.openChanges", {run: proc(args) { return open(args[0], length(args) > 1 and args[1] != "" ? {file: args[1], line: length(args) > 2 ? args[2] : -1} : none, length(args) > 3 ? args[3] : {}) }})
+
+    alloc on := "activeEditor == 'multiDiffEditor'"
+    proc cmd(id, title, when, icon, fn) {
+        c.add(id, {title: title, category: "Multi-File Diff Editor", when: when, icon: icon, run: proc(args) {
+            alloc p := page()
+            return p == none ? none : fn(p, args)
+        }})
+        return none
+    }
+    proc item(menu, id, title, group, when, more) { return wb.menus.add(menu, {command: id, title: title, group: group, when: when, **more}) }
+    cmd("multiDiffEditor.goToNextChange", "Go to Next Change", on, "arrow-down", proc(p, args) { return p.view.go(1) })
+    cmd("multiDiffEditor.goToPreviousChange", "Go to Previous Change", on, "arrow-up", proc(p, args) { return p.view.go(-1) })
+    cmd("multiDiffEditor.collapseAll", "Collapse All Diffs", on + " && !multiDiffEditorAllCollapsed", "collapse-all", proc(p, args) { return p.view.fold_all(true) })
+    cmd("multiDiffEditor.expandAll", "Expand All Diffs", on + " && multiDiffEditorAllCollapsed", "expand-all", proc(p, args) { return p.view.fold_all(false) })
+    c.add("multiDiffEditor.goToFile", {title: "Open File", icon: "go-to-file", when: on, run: proc(args) {
+        alloc p := page()
+        alloc f := p == none ? none : p.view.active
+        alloc u := type_of(args) == 5 and length(args) > 0 ? args[0] : (type_of(args) == 4 ? args : (f == none ? "" : (f.right != "" ? f.right : f.left)))
+        if u == "" { return none }
+        # the file itself when it is there, else as it was
+        alloc there := many.path_of(u)
+        alloc how := {preview: false}
+        if f != none and f.view != none and (f.right == u or f.left == u) and f.right != "" { how.selection := f.view.b.selections[0] }
+        return wb.editors.open(there != "" and file_exists(there) ? uris.of_path(there) : u, how)
+    }})
+    item("editor/title", "multiDiffEditor.goToPreviousChange", "Go to Previous Change", "navigation@1", on, {})
+    item("editor/title", "multiDiffEditor.goToNextChange", "Go to Next Change", "navigation@2", on, {})
+    item("editor/title", "multiDiffEditor.collapseAll", "Collapse All Diffs", "navigation@100", on + " && !multiDiffEditorAllCollapsed", {})
+    item("editor/title", "multiDiffEditor.expandAll", "Expand All Diffs", "navigation@100", on + " && multiDiffEditorAllCollapsed", {})
+    item("multiDiffEditor/resource/title", "multiDiffEditor.goToFile", "Open File", "navigation@22", "", {})
+    return none
+}
+
+# --- the commands of git that open one ------------------------------------------------------------------------
+
+proc add(o) {
+    alloc wb := o.wb
+    alloc m := o.model
+    alloc made := o.made
+    proc show(what, file, line, how) { return wb.commands.run("_code.openChanges", [what, file, line, how]) }
+    alloc NONE := {index: "The repository does not have any staged changes.", workingTree: "The repository does not have any changes.", untracked: "The repository does not have any untracked changes."}
+    proc group(id, name) {
+        return proc(a) {
+            return o.with_hold(a, proc(h) {
+                if length({index: h.index, workingTree: h.tree, untracked: h.untracked}[id]) == 0 { return wb.notify.info(NONE[id], []) }
+                return show({title: f"Git: {name}", from: "group", root: h.top, group: id}, "", -1, {})
+            })
+        }
+    }
+    o.on("git.viewChanges", group("workingTree", "Changes"))
+    o.on("git.viewStagedChanges", group("index", "Staged Changes"))
+    o.on("git.viewUntrackedChanges", group("untracked", "Untracked Changes"))
+    # A commit against its first parent. file: where to begin.
+    proc commit(h, id: String, file: String, line: Int, how: Dict) {
+        return h.r.log({range: id, most: 1}, proc(list, r) {
+            if list == none or length(list) == 0 { return wb.notify.error(f"There is no commit {id[:10]} in this repository.", []) }
+            alloc x := list[0]
+            alloc says := length(x.subject) > 50 ? x.subject[:50] + "…" : x.subject
+            return show({title: f"{o.short(x.id)} - {says}", from: "commits", root: h.top, a: length(x.parents) > 0 ? x.parents[0] : "", b: x.id}, file == "" ? "" : model.uri_of(file, x.id), line, how)
+        })
+    }
+    o.view_commit := commit
+    # [repository or URI, id, URI to begin with]
+    made["git.viewCommit"] := proc(args) {
+        if type_of(args) != 5 or length(args) < 2 { return none }
+        alloc h := type_of(args[0]) == 4 ? m.of_uri(args[0]) : args[0]
+        if h == none { return none }
+        return commit(h, args[1], length(args) > 2 and args[2] != none ? many.path_of(args[2]) : "", -1, {})
+    }
+    made["_git.viewStash"] := proc(args) {
+        alloc [h, s] := args
+        return show({title: f"Git Stash #{s.index}: {s.text}", from: "stash", root: h.top, id: s.id, base: length(s.parents) > 0 and s.parents[0] != "" ? s.parents[0] : s.id + "^", extra: length(s.parents) == 3 ? s.parents[2] : ""}, "", -1, {})
+    }
+    # Two commits: {id, name} each.
+    o.view_between := proc(h, a: Dict, b: Dict) {
+        return h.r.between(a.id, b.id, proc(list, r) {
+            if list == none { return wb.notify.error(f"Failed to open changes between \"{a.name}\" and \"{b.name}\": {r.stderr}", []) }
+            if length(list) == 0 { return wb.notify.info(f"There are no changes between \"{a.name}\" and \"{b.name}\".", []) }
+            return show({title: f"{a.name} ↔ {b.name}", from: "commits", root: h.top, a: a.id, b: b.id}, "", -1, {})
+        })
+    }
+    return none
+}
