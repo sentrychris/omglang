@@ -1,0 +1,210 @@
+;;;omg
+# The same small server in OMG and in other languages, with few and with many connections, and the same
+# calculation on one processor and on several. From the repository root, on Linux, with `wrk` installed:
+#
+#     bin/omg benchmarks/servers.omg                          everything, about three minutes
+#     bin/omg benchmarks/servers.omg --connections 100        only so many
+#     bin/omg benchmarks/servers.omg --processors 2           the server gets two processors
+#     bin/omg benchmarks/servers.omg --languages go,node      beside OMG only these
+#
+# It prints tables in Markdown. README.md beside this file says what they mean. A language that
+# is not installed is left out.
+
+import "std/cli" as cli
+import "std/files" as files
+import "std/json" as json
+import "std/list" as list
+import "std/path" as path
+import "std/process" as process
+import "std/str" as str
+import "std/tasks" as tasks
+import "std/workers" as workers
+
+alloc HERE := "benchmarks/servers"
+alloc PIECES := "148933"          # what the calculation has to say
+
+# How each language makes a program (NAME is "hello" or "primes") and starts it.
+alloc LANGUAGES := [
+    {name: "OMG", key: "omg", needs: [], build: ["OMG", "--build", "HERE/NAME.omg", "WORK/NAME-omg"], start: ["WORK/NAME-omg"], version: ["OMG", "--version"]},
+    {name: "Go", key: "go", needs: ["go"], build: ["go", "build", "-o", "WORK/NAME-go", "HERE/NAME.go"], start: ["WORK/NAME-go"], version: ["go", "version"]},
+    {name: "Node", key: "node", needs: ["node"], build: [], start: ["node", "HERE/NAME.js"], version: ["node", "--version"]},
+    {name: "Python", key: "python", needs: ["python3"], build: [], start: ["python3", "HERE/NAME.py"], version: ["python3", "--version"]},
+    {name: "Erlang", key: "erlang", needs: ["erl", "erlc"], build: ["erlc", "-o", "WORK", "HERE/NAME.erl"], start: ["erl", "-noshell", "-pa", "WORK", "+P", "262144", "-run", "NAME", "main"],
+        version: ["erl", "-noshell", "-eval", "io:format(\"Erlang/OTP ~s~n\", [erlang:system_info(otp_release)]), halt()."]}
+]
+
+alloc work := ""
+alloc failures := 0
+
+proc filled(words, name) {
+    return [str.replace_all(str.replace_all(str.replace_all(word == "OMG" ? executable_path() : word, "NAME", name), "HERE", HERE), "WORK", work) for word in words]
+}
+
+proc fail(what) {
+    failures += 1
+    emit f"FAILED  {what}"
+    return none
+}
+
+proc have(program) { return subprocess(["sh", "-c", f"command -v {program} > /dev/null 2>&1"]) == 0 }
+
+proc between(from, to) { return f"{from}-{to}" }
+
+# --- the server -----------------------------------------------------------
+
+# What a process and those that it has started keep in memory for themselves, in KiB. What they share counts once.
+proc memory_of(pid) {
+    alloc sum := 0
+    try {
+        for line in str.split(read_file(f"/proc/{pid}/smaps_rollup"), "\n") {
+            if str.starts_with(line, "Pss:") { sum += int(str.trim(line[4:length(line) - 2])) }
+        }
+        for line in str.split(read_file(f"/proc/{pid}/status"), "\n") {
+            if str.starts_with(line, "VmPTE:") { sum += int(str.trim(line[6:length(line) - 2])) }
+        }
+        for child in str.split(str.trim(read_file(f"/proc/{pid}/task/{pid}/children")), " ") {
+            if child != "" { sum += memory_of(int(child)) }
+        }
+    } except _: FileError { }
+    return sum
+}
+
+# The word behind this one in what wrk says.
+proc behind(said, word) {
+    for line in str.split(said, "\n") {
+        alloc words := [w for w in str.split(line, " ") if w != ""]
+        for i, w in words { if w == word and i + 1 < length(words) { return words[i + 1] } }
+    }
+    return none
+}
+
+# "1.25ms", "310.00us", "2.10s": in microseconds.
+proc micros(text) {
+    if text == none { return none }
+    for unit, factor in {us: 1, ms: 1000, s: 1000000} {
+        if str.ends_with(text, unit) and text[length(text) - length(unit) - 1] in "0123456789" { return round(float(text[:length(text) - length(unit)]) * factor) }
+    }
+    return none
+}
+
+proc wait_for(port) {
+    for i in 0..200 {
+        try {
+            tcp_close(tcp_connect("127.0.0.1", port))
+            return true
+        } except _: NetError { sleep_ms(50) }
+    }
+    return false
+}
+
+# One language, so many connections. The server has the first processors for itself, and wrk the others.
+proc serve(l, port, connections, o) {
+    alloc all := workers.count()
+    alloc p := process_start(["taskset", "-c", between(0, o.processors - 1), *filled(l.start, "hello"), "" + port, "" + o.processors], {stdout: "null", stderr: "null", group: true})
+    try {
+        if wait_for(port) == false { return fail(f"{l.name}: the server does not begin") }
+        alloc threads := all - o.processors
+        alloc memory := 0
+        alloc said := tasks.group(proc(g) {
+            alloc client := g.start(proc() {
+                return process.run(["taskset", "-c", between(o.processors, all - 1), "wrk", f"-t{threads}", f"-c{connections}", f"-d{o.seconds}s", "--latency", "--timeout", "5s",
+                    f"http://127.0.0.1:{port}/"])
+            })
+            sleep_ms(o.seconds * 1000 - 300)
+            memory := memory_of(p.pid)
+            return client.result().stdout
+        })
+        alloc rate := behind(said, "Requests/sec:")
+        if rate == none { return fail(f"{l.name} with {connections} connections: {said}") }
+        if "Socket errors" in said or "Non-2xx" in said { fail(f"{l.name} with {connections} connections: " + list_join([str.trim(line) for line in str.split(said, "\n") if "errors" in line or "Non-2xx" in line], " ")) }
+        return {language: l.name, connections: connections, processors: o.processors, rate: round(float(rate)), half_us: micros(behind(said, "50%")), most_us: micros(behind(said, "99%")), memory_kib: memory}
+    } finally {
+        process_kill(0 - p.pid, true)
+        process_wait(p.process, 5000)
+    }
+}
+
+# --- the calculation ------------------------------------------------------
+
+proc calculate(l, copies, runs) {
+    alloc best := none
+    for i in 0..runs {
+        alloc start := clock_us()
+        alloc said := process.run([*filled(l.start, "primes"), "" + copies]).stdout
+        alloc us := clock_us() - start
+        if str.trim(said) != PIECES { return fail(f"primes in {l.name} says {said}") }
+        if best == none or us < best { best := us }
+    }
+    return {language: l.name, copies: copies, us: best}
+}
+
+# --- the tables -----------------------------------------------------------
+
+proc table(rows) {
+    alloc widths := [list.max([length(row[i]) for row in rows]) for i in 0..length(rows[0])]
+    emit ""
+    for n, row in rows {
+        emit "| " + list_join([(i == 0 ? str.pad_right(cell, widths[i], " ") : str.pad_left(cell, widths[i], " ")) for i, cell in row], " | ") + " |"
+        if n == 0 { emit "| " + list_join([(i == 0 ? str.repeat("-", w) : str.repeat("-", w - 1) + ":") for i, w in widths], " | ") + " |" }
+    }
+    return none
+}
+
+proc shown(value, text) { return value == none ? "" : text(value) }
+proc thousands(n) { return n < 1000 ? "" + n : thousands(n // 1000) + "," + str.pad_left("" + n % 1000, 3, "0") }
+proc one_digit(x) { return f"{round(x * 10) // 10}.{round(x * 10) % 10}" }
+
+proc main() {
+    alloc p := cli.make_parser("servers.omg", "A small server and a calculation in OMG and in other languages")
+    p.option("connections", "c", "str", "100,1000,10000", "with how many connections, one after the other")
+    p.option("seconds", "s", "int", 4, "how long each time")
+    p.option("processors", "p", "int", 1, "how many the server gets; wrk gets the others")
+    p.option("runs", "n", "int", 3, "how often to run the calculation; the best counts")
+    p.option("languages", "", "str", "", "beside OMG only these: " + list_join([l.key for l in LANGUAGES[1:]], ","))
+    p.option("save", "", "str", "", "also write every number to this JSON file")
+    alloc parsed := p.parse(args[1:])
+    if parsed.help {
+        emit p.help_text()
+        return 0
+    }
+    if not parsed.ok { exit_with_error(parsed.error) }
+    alloc o := parsed["values"]
+    if not have("wrk") or not have("taskset") { exit_with_error("servers.omg needs Linux with wrk and taskset") }
+    if o.processors < 1 or o.processors >= workers.count() { exit_with_error(f"of the {workers.count()} processors here wrk needs one at least") }
+    alloc wanted := o.languages == "" ? [l.key for l in LANGUAGES] : ["omg", *str.split(o.languages, ",")]
+    alloc languages := [l for l in LANGUAGES if l.key in wanted and length([n for n in l.needs if not have(n)]) == 0]
+    work := files.temp_dir("omg-servers")
+    alloc records := []
+    try {
+        alloc versions := {}
+        for l in languages {
+            versions[l.key] := str.trim(str.split(process.run(filled(l.version, "")).stdout, "\n")[0])
+            for name in length(l.build) > 0 ? ["hello", "primes"] : [] {
+                alloc built := process.run(filled(l.build, name))
+                if built.code != 0 { fail(f"{name} in {l.name} does not build: {built.stderr}") }
+            }
+        }
+        emit f"{workers.count()} processors. " + list_join([f"{l.name}: {versions[l.key]}" for l in languages], ". ") + "."
+        alloc port := 20000 + getpid() % 20000
+        alloc served := []
+        for connections in [int(c) for c in str.split(o.connections, ",")] {
+            for l in languages {
+                port += 1
+                alloc one := serve(l, port, connections, o)
+                if one != none { append(served, one) }
+            }
+        }
+        table([[f"server, {o.processors} processor" + (o.processors == 1 ? "" : "s"), "requests/s", "half within", "99% within", "memory"],
+            *[[f"{one.language}, {thousands(one.connections)}", thousands(one.rate), shown(one.half_us, proc(us) { return one_digit(us / 1000) + " ms" }),
+                shown(one.most_us, proc(us) { return one_digit(us / 1000) + " ms" }), one_digit(one.memory_kib / 1024) + " MB"] for one in served]])
+        alloc counts := list.unique([1, workers.count()])
+        alloc calculated := [[calculate(l, n, o.runs) for n in counts] for l in languages]
+        table([["calculation", *[f"{n} at once" for n in counts], "times faster"],
+            *[[languages[i].name, *[(one == none ? "" : one_digit(one.us / 1000000) + " s") for one in row], none in row ? "" : one_digit(row[0].us / row[length(row) - 1].us)] for i, row in calculated]])
+        records := served + [one for one in list.flatten(calculated) if one != none]
+        if o.save != "" { files.save(o.save, json.stringify({versions: versions, processors: workers.count(), results: records}) + "\n") }
+    } finally { files.remove_tree(work) }
+    return failures == 0 ? 0 : 1
+}
+
+exit(main())
