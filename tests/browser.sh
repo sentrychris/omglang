@@ -664,6 +664,8 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-mixing-words.txt)" "$(br_page tests/browser/pages/js/mixing-words.html)"
     assert_eq "border-image is read, told and written" \
         "$(tr -d '\r' < tests/browser/want/js-border-pictures.txt)" "$(br_page tests/browser/pages/js/border-pictures.html)"
+    assert_eq "a style that is set step by step" \
+        "$(tr -d '\r' < tests/browser/want/js-style-steps.txt)" "$(br_page tests/browser/pages/js/style-steps.html)"
     assert_eq "var(), env() and what CSS.supports() says, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-asked.txt)" "$(br_page tests/browser/pages/js/asked.html)"
     assert_eq "scripts read and change style sheets and their rules as in Chromium" \
