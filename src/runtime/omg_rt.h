@@ -4005,6 +4005,20 @@ static Value omg_bound_call(Value *captured, int cap_count, int argc,
         omg_drop_args(argc);
         omg_arity_error(m->name, m->nparams - 1 - m->optional, m->nparams - 1, argc);
     }
+    if (argc > 65535 && omg_args) {
+        /* Whether the names fit is asked in the proc, which gives the object back too when they do not. */
+        static Value *row = NULL;
+        static int room = 0;
+        int n = argc & 65535;
+        if (n >= room) {
+            room = 2 * n + 8;
+            row = (Value *)realloc(row, (size_t)room * sizeof(Value));
+            if (!row) { fprintf(stderr, "out of memory\n"); exit(1); }
+        }
+        row[0] = captured[0];
+        memcpy(row + 1, omg_args, (size_t)n * sizeof(Value));
+        omg_args = row;
+    }
     omg_inc(captured[0]);
     return m->fn(m->captured, m->cap_count, argc + 1, captured[0],
                  a0, a1, a2, a3, a4 OMG_MORE_SHIFTED);
