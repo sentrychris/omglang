@@ -25,7 +25,8 @@ useful() {
         "$@" examples/flashcards.omg "$work/words.csv" < /dev/null
         printf '{"Read": ["2026-12-28", "2026-12-27", "2026-12-25"], "Rest": []}' > "$work/habits.json"
         "$@" examples/habits.omg --file "$work/habits.json" --today 2026-12-29 --picture "$work/habits.png"
-        od -An -c -j1 -N3 "$work/habits.png"
+        head -c 4 "$work/habits.png" | tail -c 3
+        echo
     } 2>&1 | tr -d '\r' | sed "s|$work|WORK|g" > "$work/out"
     diff tests/fixtures/examples.expected "$work/out"
 }

@@ -118,7 +118,8 @@ match given.command {
 Each command is a `cli.Program` of its own, with arguments and options. `{default: true}`
 makes `list` the one that is meant when none is named.
 
-Try it, with a folder of its own so that it does not get into the way of your real tasks:
+Try it. With `XDG_DATA_HOME` it has a folder of its own on Linux, so that it does not get into
+the way of your real tasks:
 
 ```console
 $ export XDG_DATA_HOME="$PWD/data"; omg tasks.omg add buy milk --due 2027-01-04
