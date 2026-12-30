@@ -217,7 +217,7 @@ emit [told(["move", 1, 2]), told(["move", "a", 2]), told(["stop"])]     # ["by 1
 emit [told({error: {code: 404, text: "not there"}}), told({error: 5, at: 1}), told(7)]     # ["not there", "error 5", 8]
 ```
 
-**[statements.case-names]** The names of such a pattern are declared in the block around the `match`, as `alloc` does it, and have no type: a type behind them is only asked for. All of them get their values when the whole pattern fits, and before the condition is worked out.
+**[statements.case-names]** The names of such a pattern are declared as if an `alloc` stood in the block of the case, so [other cases may declare the same](03-names.md), and have no type: a type behind them is only asked for. All of them get their values when the whole pattern fits, and before the condition is worked out.
 
 ```omg
 ;;;omg

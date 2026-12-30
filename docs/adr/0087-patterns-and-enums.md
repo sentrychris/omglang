@@ -71,7 +71,7 @@ match message {
   compiler knows, and else a value. Only in `case`:
   an `alloc` alone tests nothing, so it is a SyntaxError there.
 - A case has one pattern. Two would have to declare the same names, and what is common to both is better said with `if`.
-- The names belong to the block around, as those of any `alloc`. All of them get their values when the whole pattern fits, before the condition is asked.
+- The names are declared as if an `alloc` stood in the block of the case, so two cases may have the same ones ([ADR 116](0116-a-name-again-in-another-block.md)). All of them get their values when the whole pattern fits, before the condition is asked.
 
 ### 4. `enum`
 
