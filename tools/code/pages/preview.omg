@@ -1,0 +1,336 @@
+;;;omg
+
+# tools/code/pages/preview.omg
+#
+# The preview of a text in Markdown: beside it or in its place, renewed while somebody types, and scrolled together with it.
+#
+# There are two, as in VS Code: a preview that shows whatever text in Markdown is in use (unless it is locked), `markdown.showPreviewToSide`, and one that
+# is another way to show a file ("Open With...", `markdown.togglePreview`).
+
+import "std/path" as path
+import "std/str" as str
+import "../../lang/say.omg" as say
+import "../base/event.omg" as event
+import "../base/uri.omg" as uris
+import "../work/groups.omg" as groups
+import "../files/about.omg" as about_
+import "../files/labels.omg" as labels
+import "findbar.omg" as findbar
+import "markdown.omg" as markdown
+
+alloc ENDS := ["md", "mkd", "mkdn", "mdwn", "mdown", "markdown", "markdn", "mdtxt", "mdtext", "litcoffee", "ron", "ronn", "workbook"]
+alloc LANGUAGES := ["markdown", "prompt", "instructions", "chatagent", "skill"]
+alloc PANEL := "markdown.preview:"     # and the URI of the text
+alloc PAUSE := 300                     # ms after which what was typed is shown
+alloc HOLD := 250                      # ms in which who was moved by the other one does not move the other one
+
+proc is_markdown(uri: String): Bool { return str.to_lower(path.ext(uris.to_path(uri)))[1:] in ENDS }
+
+class PreviewPage extends groups.Page {
+    alloc locked := false
+    alloc moved := 0                   # when the text moved the preview, or the other way round
+    alloc waits := 0
+    alloc model := none
+    proc init(wb, uri: String, how: Dict) {
+        super.init(wb)
+        self.follows := uri[:length(PANEL)] == PANEL
+        self.icon := "open-preview"
+        self.view := markdown.View(wb)
+        self.widget := findbar.Findable(self.view)
+        self.widget.name := "Markdown Preview"
+        self.bag := event.Bag()
+        self.ears := event.Bag()       # on the text that is shown
+        self.settle()
+        self.bag.add(wb.settings.on_change.on(proc(e) { if e.affects("markdown") or e.affects("editor.fontFamily") or e.affects("editor.wordWrap") { self.settle() } }))
+        self.bag.add(self.view.on_link.on(self.follow))
+        self.bag.add(self.view.on_scroll.on(proc(v) { return self.move_text() }))
+        self.bag.add(self.view.on_check.on(self.tick))
+        self.bag.add(wb.editors.on_active.on(self.turned))
+        self.show_text(self.follows ? uri[length(PANEL):] : uri)
+        self.uri := uri
+    }
+    proc ask(name) { return self.wb.settings.get("markdown.preview." + name) }
+    proc settle() {
+        alloc s := self.wb.settings
+        alloc family := self.ask("fontFamily") ?? ""
+        alloc size := self.ask("fontSize") ?? 14
+        alloc line := self.ask("lineHeight") ?? 1.6
+        self.view.style({size: size < 6 ? 6 : size, line: line < 0.5 ? 1.6 : (line > 5 ? line / size : line), code: s.get("editor.fontFamily") ?? "monospace", family: family == DEFAULT_FAMILY ? "" : family,
+            padding: [26, 14], fill: "editor.background", wrap: (s.get("editor.wordWrap") ?? "off") != "off", breaks: self.ask("breaks") ?? false, front: self.ask("frontMatter") ?? "table", addresses: self.ask("linkify") ?? true, below: s.get("editor.scrollBeyondLastLine") ?? true})
+        return none
+    }
+    # Which text it shows
+    proc show_text(uri) {
+        if self.model != none {
+            self.ears.empty()
+            self.wb.files.let_go(self.model)
+        }
+        self.source := uri
+        self.model := self.wb.files.open(uri)
+        self.wb.files.hold(self.model)
+        self.ears.add(self.model.on_change.on(proc(e) { return self.soon() }))
+        self.ears.add(self.model.on_state.on(proc(what) {
+            if self.model.uri != self.source {
+                self.source := self.model.uri
+                self.uri := self.follows ? PANEL + self.source : self.source
+                self.on_change.fire(self)
+            }
+            return self.soon()
+        }))
+        if self.follows { self.uri := PANEL + uri }
+        self.renew()
+        self.view.roll_to(0)
+        self.watch()
+        return self.on_change.fire(self)
+    }
+    alloc source := ""
+    proc soon() {
+        if self.waits != 0 or self.wb.win == none { return none }
+        self.waits := self.wb.win.after(PAUSE, proc() {
+            self.waits := 0
+            return self.renew()
+        })
+        return none
+    }
+    proc renew() {
+        if self.model == none { return none }
+        alloc p := uris.to_path(self.source)
+        self.view.set(self.model.text(), p == "" ? (length(self.wb.folders) > 0 ? self.wb.folders[0] : "") : path.dirname(p))
+        return none
+    }
+    # The editor with this text that was used last, or none
+    proc text_editor() {
+        for p in self.wb.editors.pages_by_use() { if p.editor != none and p.editor.model != none and p.editor.model.uri == self.source and p.group.active.id == p.id { return p } }
+        return none
+    }
+    # Another page is in use now.
+    proc turned(p) {
+        if self.group == none { return none }
+        if p != none and p.editor != none and p.editor.model != none and self.follows and not self.locked and p.uri != self.source and (p.editor.model.language in LANGUAGES or is_markdown(p.uri)) { self.show_text(p.uri) }
+        return self.watch()
+    }
+    alloc watched := none
+    # Scroll with the text that is shown somewhere
+    proc watch() {
+        alloc p := self.text_editor()
+        if p == none or self.watched != none and self.watched.id == p.editor.id { return none }
+        self.watched := p.editor
+        alloc e := p.editor
+        self.ears.add(e.on_scroll.on(proc(v) { return self.move_page(e) }))
+        self.ears.add(e.on_cursor.on(proc(v) {
+            if e.model == none or e.model.uri != self.source { return none }
+            alloc s := e.selections[0]
+            self.view.active := self.ask("markEditorSelection") == true ? [s[0] < s[2] ? s[0] : s[2], s[0] < s[2] ? s[2] : s[0]] : none
+            return self.view.damage()
+        }))
+        return self.move_page(e)
+    }
+    proc move_page(e) {
+        if e.model == none or e.model.uri != self.source or self.ask("scrollPreviewWithEditor") == false or clock_ms() - self.moved < HOLD { return none }
+        self.moved := clock_ms()
+        alloc at := e.lines.at(e.top)
+        alloc rows := e.lines.rows_of(at.line)
+        self.view.show_line(e.top <= 0 ? 0 : at.line + (at.sub + (e.top - at.y + 0.0) / e.row_h()) / (rows < 1 ? 1 : rows))
+        return none
+    }
+    proc move_text() {
+        if self.ask("scrollEditorWithPreview") == false { return none }
+        self.moved := clock_ms()
+        alloc line := self.view.line_at_top()
+        for p in self.wb.editors.pages() {
+            if p.editor == none or p.editor.model == none or p.editor.model.uri != self.source or p.group.active.id != p.id { continue }
+            alloc e := p.editor
+            alloc whole := floor(line)
+            alloc n := e.model.line_count()
+            if whole >= n { whole := n - 1 }
+            # as much of the line is gone as of what it became
+            e.roll_to(e.lines.top_of(whole) + floor((line - whole) * e.row_h() * e.lines.rows_of(whole)))
+        }
+        return none
+    }
+
+    proc title() {
+        alloc name := path.basename(uris.to_path(self.source))
+        if name == "" { name := uris.decode(self.source[str_find(self.source, ":") + 1:]) }
+        return not self.follows ? name : (self.locked ? f"[{say.of("Preview")}] {name}" : f"{say.of("Preview")} {name}")
+    }
+    proc tip() { return self.title() }
+    proc decoration() { return self.follows ? none : super.decoration() }
+    proc is_dirty() { return not self.follows and self.model != none and self.model.is_dirty() }
+    proc can_save() { return not self.follows }
+    proc save(how, done) { return self.follows ? done(true) : self.wb.files.save(self.model, how, done) }
+    proc revert() { return self.follows ? none : self.wb.files.revert(self.model) }
+    proc focus() { return self.wb.focus_on(self.view) }
+    proc close() {
+        self.bag.empty()
+        self.ears.empty()
+        self.wb.files.let_go(self.model)
+        self.model := none
+        return none
+    }
+    proc state() { return {top: self.view.top, line: self.view.line_at_top(), locked: self.locked, open: self.view.open} }
+    proc restore(state) {
+        self.locked := state.locked ?? false
+        self.view.open := state.open ?? {}
+        return self.view.show_line(state.line ?? 0)
+    }
+    proc twin() {
+        alloc t := PreviewPage(self.wb, self.uri, {})
+        t.kind := self.kind
+        t.restore(self.state())
+        return t
+    }
+    proc reveal(selection) {
+        self.moved := clock_ms()
+        return self.view.show_line(selection[0])
+    }
+
+    # --- what can be clicked ---
+
+    # A box "[ ]" was clicked: the text is changed.
+    proc tick(e) {
+        alloc line := self.model.line_text(e.line)
+        for from in ["[ ]", "[x]", "[X]"] {
+            alloc at := str_find(line, from)
+            if at < 0 { continue }
+            alloc col := length(string_bytes(line[:at])) + 1
+            self.model.edit([{range: [e.line, col, e.line, col + 1], text: e.on ? "x" : " "}], {})
+            return self.renew()
+        }
+        return none
+    }
+    proc follow(l) {
+        alloc href := l.href
+        alloc scheme := str.to_lower(uris.scheme(href))
+        if scheme != "" and length(scheme) > 1 and scheme != "file" { return self.wb.commands.run("vscode.open", [href]) }
+        alloc mark := str_find(href, "#")
+        alloc name := mark < 0 ? "" : href[mark + 1:]
+        alloc p := uris.decode(mark < 0 ? href : href[:mark])
+        if scheme == "file" { p := uris.to_path(mark < 0 ? href : href[:mark]) } elif p[:1] == "/" and not file_exists(p) {
+            # "/docs/a.md" is meant from the top of the open folder
+            alloc root := labels.folder_of(self.wb.folders, uris.to_path(self.source))
+            if root != none { p := path.normalize(root + p) }
+        } elif not path.is_abs(p) { p := path.normalize(path.join(path.dirname(uris.to_path(self.source)), p)) }
+        if not file_exists(p) and not is_dir(p) and file_exists(p + ".md") { p := p + ".md" }
+        if is_dir(p) { return self.wb.commands.run("revealInExplorer", uris.of_path(p)) }
+        if not file_exists(p) {
+            self.wb.notify.error(f"{say.of("There is no such file:")} {p}", [])
+            return none
+        }
+        alloc uri := uris.of_path(p)
+        if is_markdown(uri) and (self.ask("openMarkdownLinks") ?? "inPreview") == "inPreview" {
+            if self.follows { self.show_text(uri) } else { return self.wb.editors.open(uri, {kind: self.kind, group: self.group, preview: true}) }
+            if name != "" { self.view.show_name(uris.decode(name)) }
+            return none
+        }
+        alloc how := {preview: true, side: self.wb.settings.get("markdown.links.openLocation") == "beside" ? true : none}
+        # "#L12" is a line of a file
+        alloc number := name[:1] == "L" ? str.to_int(name[1:]) : none
+        if number != none { how.selection := [number - 1, 0] }
+        return self.wb.editors.open(uri, how)
+    }
+}
+alloc DEFAULT_FAMILY := "-apple-system, BlinkMacSystemFont, 'Segoe WPC', 'Segoe UI', system-ui, 'Ubuntu', 'Droid Sans', sans-serif"
+
+proc start(wb) {
+    alloc area := wb.editors
+    alloc IS := "editorLangId =~ /^(markdown|prompt|instructions|chatagent|skill)$/"
+    alloc OURS := "activeCustomEditorId == 'vscode.markdown.preview.editor' || activeWebviewPanelId == 'markdown.preview'"
+    alloc s := wb.settings
+    proc set(id, sort, value, text, more) { return s.define("markdown." + id, {type: sort, default: value, description: text, section: "Markdown", **more}) }
+    set("preview.breaks", "boolean", false, "Sets how line-breaks are rendered in the Markdown preview. Setting it to `true` creates a `<br>` for newlines inside paragraphs.", {})
+    set("preview.fontFamily", "string", DEFAULT_FAMILY, "Controls the font family used in the Markdown preview.", {})
+    set("preview.fontSize", "number", 14, "Controls the font size in pixels used in the Markdown preview.", {})
+    set("preview.lineHeight", "number", 1.6, "Controls the line height used in the Markdown preview. This number is relative to the font size.", {})
+    set("preview.frontMatter", "string", "table", "Controls how YAML frontmatter (delimited by `---`) at the start of a Markdown file is rendered in the preview.",
+        {enum: ["hide", "codeBlock", "table"], enumDescriptions: ["Do not render frontmatter.", "Render frontmatter as a code block.", "Render frontmatter as a table of keys and values."]})
+    set("preview.linkify", "boolean", true, "Convert URL-like text to links in the Markdown preview.", {})
+    set("preview.markEditorSelection", "boolean", false, "Mark the current editor selection in the Markdown preview.", {})
+    set("preview.openMarkdownLinks", "string", "inPreview", "Controls how links to other Markdown files in the Markdown preview should be opened.", {enum: ["inPreview", "inEditor"], enumDescriptions: ["Try to open links in the Markdown preview.", "Try to open links in the editor."]})
+    set("preview.scrollEditorWithPreview", "boolean", true, "When a Markdown preview is scrolled, update the view of the editor.", {})
+    set("preview.scrollPreviewWithEditor", "boolean", true, "When a Markdown editor is scrolled, update the view of the preview.", {})
+    set("links.openLocation", "string", "currentGroup", "Controls where links in Markdown files should be opened.", {enum: ["currentGroup", "beside"], enumDescriptions: ["Open links in the active editor group.", "Open links beside the active editor."]})
+
+    area.register("vscode.markdown.preview.editor", {title: "Markdown Preview", id: "WebviewEditor", custom: "vscode.markdown.preview.editor", test: proc(uri) { return uris.to_path(uri) != "" and is_markdown(uri) ? 1 : 0 }, make: PreviewPage})
+    area.register("markdown.preview", {title: "Markdown Preview", id: "WebviewEditor", panel: "markdown.preview", test: proc(uri) { return uri[:length(PANEL)] == PANEL ? 10 : 0 }, make: PreviewPage})
+
+    proc current() {
+        alloc p := area.active
+        return p != none and has_key(p, "follows") ? p : none
+    }
+    # The text that a command is about
+    proc uri_of(args) {
+        alloc list := about_.uris_of(wb, args)
+        alloc uri := length(list) > 0 ? list[0] : (area.active == none ? "" : area.active.uri)
+        return uri[:length(PANEL)] == PANEL ? uri[length(PANEL):] : uri
+    }
+    proc lock(p, yes) {
+        p.locked := yes
+        return p.on_change.fire(p)
+    }
+    proc show(args, how, locked) {
+        alloc uri := uri_of(args)
+        if uri == "" { return none }
+        # one for each group is enough
+        alloc g := area.group
+        if has_key(how, "side") { g := area.neighbour(area.group, area.side_way()) }
+        if g != none and not locked { for p in g.pages { if (p.follows ?? false) and not p.locked {
+            if p.source != uri { p.show_text(uri) }
+            p.group.turn_to(p, how.focus)
+            return p
+        } } }
+        alloc page := area.open(PANEL + uri, how)
+        if page != none and locked { lock(page, true) }
+        return page
+    }
+    proc cmd(id, title, more, run) { return wb.commands.add("markdown." + id, {title: title, category: "Markdown", run: run, **more}) }
+    cmd("showPreview", "Open Preview", {when: IS, icon: "open-preview"}, proc(args) { return show(args, {focus: true}, false) })
+    cmd("showPreviewToSide", "Open Preview to the Side", {when: IS, icon: "open-preview"}, proc(args) { return show(args, {side: true, focus: false}, false) })
+    cmd("showLockedPreviewToSide", "Open Locked Preview to the Side", {when: IS, icon: "open-preview"}, proc(args) { return show(args, {side: true, focus: false}, true) })
+    cmd("showSource", "Open Source File", {when: OURS, icon: "file-code"}, proc(args) {
+        alloc p := current()
+        if p == none { return none }
+        alloc uri := p.source
+        alloc there := p.text_editor()
+        if there != none { return there.group.turn_to(there, true) }
+        return area.open(uri, {kind: "text"})
+    })
+    cmd("preview.toggleLock", "Toggle Preview Locking", {when: OURS}, proc(args) {
+        alloc p := current()
+        return p == none ? none : lock(p, not p.locked)
+    })
+    cmd("preview.refresh", "Refresh Preview", {when: f"{IS} || {OURS}"}, proc(args) {
+        for p in area.pages() { if has_key(p, "follows") {
+            p.view.forget()
+            p.renew()
+        } }
+        return none
+    })
+    # The same file in the same place, shown in the other way
+    proc swap(kind) {
+        alloc p := area.active
+        if p == none { return none }
+        alloc uri := has_key(p, "source") ? p.source : p.uri
+        alloc g := p.group
+        alloc at := g.place_of(p)
+        alloc line := has_key(p, "source") ? floor(p.view.line_at_top()) : p.editor == none ? 0 : p.editor.lines_from_top()
+        alloc [pinned, preview] := [p.pinned, p.preview]
+        area.drop(p)
+        alloc now := area.open(uri, {kind: kind, group: g, at: at, pinned: pinned, preview: preview})
+        if now != none and line > 0 { wb.win.after(0, proc() { return has_key(now, "source") ? now.reveal([line, 0]) : now.editor == none ? none : now.editor.show_place([line, 0], "top") }) }
+        return now
+    }
+    cmd("reopenAsPreview", "Open as Preview", {when: "activeEditor == 'workbench.editors.files.textFileEditor' && resourceLangId =~ /^(markdown|prompt|instructions|chatagent|skill)$/", icon: "preview"}, proc(args) { return swap("vscode.markdown.preview.editor") })
+    cmd("reopenAsSource", "Reopen as source file", {when: "activeCustomEditorId == 'vscode.markdown.preview.editor'", icon: "file-code"}, proc(args) { return swap("text") })
+    cmd("togglePreview", "Toggle Preview", {when: "resourceLangId =~ /^(markdown|prompt|instructions|chatagent|skill)$/ || activeCustomEditorId == 'vscode.markdown.preview.editor'"}, proc(args) { return swap(current() == none ? "vscode.markdown.preview.editor" : "text") })
+
+    alloc m := wb.menus
+    m.add("editor/title", {command: "markdown.showPreviewToSide", title: "Open Preview to the Side", when: IS, alt: "markdown.showPreview", group: "navigation@1", icon: "open-preview"})
+    m.add("editor/title", {command: "markdown.reopenAsPreview", title: "Open as Preview", when: "activeEditor == 'workbench.editors.files.textFileEditor' && resourceLangId =~ /^(markdown|prompt|instructions|chatagent|skill)$/", group: "navigation@3", icon: "preview"})
+    m.add("editor/title", {command: "markdown.showSource", title: "Open Source File", when: "activeWebviewPanelId == 'markdown.preview'", group: "navigation@3", icon: "file-code"})
+    m.add("editor/title", {command: "markdown.reopenAsSource", title: "Reopen as source file", when: "activeCustomEditorId == 'vscode.markdown.preview.editor'", group: "navigation@3", icon: "file-code"})
+    m.add("editor/title", {command: "markdown.preview.refresh", title: "Refresh Preview", when: OURS, group: "1_markdown"})
+    m.add("editor/title", {command: "markdown.preview.toggleLock", title: "Toggle Preview Locking", when: OURS, group: "1_markdown"})
+    for menu in [["explorer/context", "navigation"], ["editor/title/context", "1_open"]] { m.add(menu[0], {command: "markdown.showPreview", title: "Open Preview", when: "resourceLangId =~ /^(markdown|prompt|instructions|chatagent|skill)$/", group: menu[1]}) }
+    return none
+}

@@ -1,0 +1,909 @@
+;;;omg
+
+# tools/code/pages/flow.omg
+#
+# Where everything of one part of a text stands: from the tree of tree.omg to rows of letters, frames, lines and pictures, for a width. Every place is
+# counted from the left upper corner of the part, so that a part can be kept and moved when only the text around it changes.
+#
+#     alloc b := flow.Block(how)       # how: {size, line, code, sizes: proc(src) -> [w, h] or none, colored: proc(text, language) -> none, open: {}, tight: false, breaks: false}
+#     b.lay(node, width)
+#     b.rows                           # [{y, h, base, pieces, text, after, side, pane}]
+
+import "../../draw/bidi.omg" as bidi
+import "../../draw/font.omg" as letters
+import "../../draw/unicode.omg" as unicode
+import "../../draw/words.omg" as words
+import "../../lib/utf8.omg" as utf8
+import "../../ui/core.omg" as core
+import "../../ui/theme.omg" as theme
+import "../work/look.omg" as look
+import "std/str" as str
+import "tree.omg" as tree
+
+alloc HEADS := {h1: 2.0, h2: 1.5, h3: 1.25, h4: 1.0, h5: 0.875, h6: 0.85}
+alloc PICTURE := 0xFFFC                # stands for a picture or a box to tick in the letters of a row
+alloc SHADES := {b: {bold: true}, strong: {bold: true}, i: {italic: true}, em: {italic: true}, cite: {italic: true}, "var": {italic: true}, dfn: {italic: true}, s: {strike: true}, del: {strike: true}, strike: {strike: true}, u: {under: true}, ins: {under: true},
+    mark: {mark: true}, code: {mono: true, box: true}, tt: {mono: true}, samp: {mono: true}, kbd: {mono: true, box: true}}
+alloc ALERTS := {note: ["Note", "info", "charts.blue"], tip: ["Tip", "lightbulb", "charts.green"], important: ["Important", "comment-unresolved", "charts.purple"], warning: ["Warning", "warning", "charts.yellow"], caution: ["Caution", "error", "charts.red"]}
+
+class Block {
+    proc init(how) {
+        self.how := how
+        self.rows := []                # {y, h, base, pieces, text, after: what stands behind it when copied, side: is it only a mark?, pane}
+        self.frames := []              # {x, y, w, h, r, color, line}: behind all else; line: the colour of its edge
+        self.lines := []               # [x, y, w, h, color]
+        self.links := []               # {to, title, text, rects}
+        self.pictures := []            # {src, link, tip, w, h, piece, row}
+        self.boxes := []               # {x, y, size, on, line}: to be ticked
+        self.panes := []               # {x, y, w, h, full, left}: what is wider than its place
+        self.signs := []               # {name, x, y, size, color}: icons
+        self.folds := []               # {x, y, w, h, key, open}: what opens and closes
+        self.copies := []              # {x, y, w, h, text}: a text that can be copied as a whole
+        self.anchors := []             # [line, y]
+        self.names := {}               # where "#name" is
+        self.said := []                # for a screen reader: {role, name, y, h}
+        self.y := 0
+        self.gap := 0
+        self.top := -1                 # the room above it that its first part wants
+        self.pane := none
+        self.fonts := {}
+    }
+    proc px(n) { return theme.px(n) }
+    # room for a margin: only the larger of two that touch counts
+    proc room(n) {
+        if n > self.gap { self.gap := n }
+        return none
+    }
+    # Now something comes that can be seen.
+    proc begin() {
+        if self.top < 0 { self.top := self.gap } else { self.y += self.gap }
+        self.gap := 0
+        return self.y
+    }
+
+    # --- styles and fonts ---
+
+    proc plain_style() { return {px: self.how.size, bold: false, italic: false, mono: false, ink: "", link: -1, strike: false, under: false, box: false, mark: false, up: 0, align: "", keep: false, line: self.how.line, font: none, id: ""} }
+    proc with(st, more) {
+        alloc out := {**st, **more, font: none}
+        out.id := f"{out.px}/{out.bold}/{out.italic}/{out.mono}"
+        return out
+    }
+    proc font(st) {
+        if st.font != none { return st.font }
+        alloc id := f"{st.px}/{st.bold}/{st.italic}/{st.mono}"
+        if not has_key(self.fonts, id) {
+            alloc px := st.px * theme.now.scale
+            self.fonts[id] := st.mono ? look.mono(self.how.code, px, st.bold, st.italic) : words_font(self.how.family, px, st.bold, st.italic)
+        }
+        st.font := self.fonts[id]
+        return st.font
+    }
+
+    # --- what runs along in a line ---
+
+    # The parts of a line, one after the other: {cps, st} | {pic, st, w, h} | {check, st} | {end: true} for a new line.
+    proc collect(kids, st, out, wide) {
+        for k in kids {
+            if has_key(k, "text") {
+                alloc cps := []
+                alloc blank := length(out) == 0 or has_key(out[-1], "end") or has_key(out[-1], "cps") and length(out[-1].cps) > 0 and out[-1].cps[-1] == 32 and not out[-1].st.keep
+                for c in k.text {
+                    if st.keep {
+                        if c == 10 {
+                            if length(cps) > 0 { append(out, {cps: cps, st: st}) }
+                            append(out, {end: true})
+                            cps := []
+                        } elif c == 9 { cps := [*cps, 32, 32, 32, 32] } elif c != 13 { append(cps, c) }
+                        continue
+                    }
+                    if c == 10 and self.how.breaks {
+                        if length(cps) > 0 { append(out, {cps: cps, st: st}) }
+                        append(out, {end: true})
+                        cps := []
+                        blank := true
+                        continue
+                    }
+                    if c == 32 or c == 10 or c == 9 or c == 13 {
+                        if not blank { append(cps, 32) }
+                        blank := true
+                    } else {
+                        append(cps, c)
+                        blank := false
+                    }
+                }
+                if length(cps) > 0 { append(out, {cps: cps, st: st}) }
+                continue
+            }
+            alloc tag := k.tag
+            if has_key(k.a, "id") or has_key(k.a, "name") { self.names[k.a.id ?? k.a.name] := none }
+            if tag == "br" { append(out, {end: true}) } elif tag == "img" { self.picture(k, st, out, wide) } elif tag == "input" {
+                if (k.a.type ?? "") == "checkbox" { append(out, {check: has_key(k.a, "checked"), st: st, line: -1}) }
+            } elif tag == "a" {
+                if not has_key(k.a, "href") {
+                    self.collect(k.kids, st, out, wide)
+                    continue
+                }
+                append(self.links, {to: k.a.href, title: k.a.title ?? "", text: tree.words(k), rects: []})
+                self.collect(k.kids, self.with(st, {link: length(self.links) - 1, ink: "textLink.foreground"}), out, wide)
+            } elif tag == "sub" or tag == "sup" {
+                self.collect(k.kids, self.with(st, {px: st.px * 0.75, up: st.up + (tag == "sup" ? st.px * 0.4 : st.px * -0.15)}), out, wide)
+            } elif tag == "small" or tag == "big" { self.collect(k.kids, self.with(st, {px: st.px * (tag == "small" ? 0.85 : 1.17)}), out, wide) } elif tag == "q" {
+                append(out, {cps: [0x201C], st: st})
+                self.collect(k.kids, st, out, wide)
+                append(out, {cps: [0x201D], st: st})
+            } elif tag in ["rp", "col", "colgroup", "source", "wbr", "link", "meta", "base"] { } elif has_key(SHADES, tag) {
+                alloc more := {**SHADES[tag]}
+                if tag == "code" and st.link < 0 and not self.how.tight { more.ink := "textPreformat.foreground" }
+                self.collect(k.kids, self.with(st, more), out, wide)
+            } else {
+                # a <span>, or something unknown: what is in it counts
+                alloc ink := color_in(k.a.style ?? "")
+                self.collect(k.kids, ink == none ? st : self.with(st, {ink: ink}), out, wide)
+            }
+        }
+        return out
+    }
+    proc picture(k, st, out, wide) {
+        alloc src := k.a.src ?? ""
+        alloc title := k.a.title ?? ""
+        alloc alt := k.a.alt ?? ""
+        alloc own := src == "" ? none : self.how.sizes(src)
+        if own == none or own[0] < 1 or own[1] < 1 {
+            # its words, until it is there
+            append(out, {cps: utf8.cps(alt != "" ? alt : src), st: self.with(st, {ink: st.link >= 0 ? st.ink : "descriptionForeground", italic: st.italic or alt == ""})})
+            return none
+        }
+        alloc w := size_in(k.a.width ?? "", wide)
+        alloc h := size_in(k.a.height ?? "", 0)
+        if w == none and h == none {
+            w := own[0]
+            h := own[1]
+        } elif h == none { h := w * own[1] / own[0] } elif w == none { w := h * own[0] / own[1] }
+        if w > wide {
+            h := h * wide / w
+            w := wide
+        }
+        append(out, {pic: src, st: st, w: core.most_of(1, floor(w + 0.5)), h: core.most_of(1, floor(h + 0.5)), alt: alt, title: title})
+        return none
+    }
+
+    # A paragraph from x on, w wide: its rows. `after`: what stands behind it when it is copied. Returns the first of its rows.
+    proc flow(kids, x, w, st, after): Int {
+        return self.rows_of(self.collect(kids, st, [], w), x, w, st, after)
+    }
+    proc rows_of(atoms, x, w, st, after): Int {
+        alloc first := length(self.rows)
+        # a blank at the end does not count, nor does a new line there
+        loop length(atoms) > 0 and (has_key(atoms[-1], "end") and not st.keep or has_key(atoms[-1], "cps") and not atoms[-1].st.keep and length(core_trim(atoms[-1].cps)) == 0) { list_pop(atoms) }
+        if length(atoms) == 0 { return first }
+        self.begin()
+        alloc all := self.paragraph(atoms)
+        alloc row := {pieces: [], text: "", after: after}
+        alloc pen := 0.0
+        proc done(why) {
+            row.after := why
+            self.finish(row, atoms, all, x, w, st)
+            row := {pieces: [], text: "", after: after}
+            pen := 0.0
+            return none
+        }
+        alloc at := 0
+        alloc i := 0
+        alloc count := length(atoms)
+        loop at < count {
+            alloc a := atoms[at]
+            if has_key(a, "end") {
+                done("\n")
+                at += 1
+                i := 0
+                continue
+            }
+            # one word, perhaps from several parts: [[part, from, to, where its blanks begin], ...]
+            alloc unit := []
+            alloc wide := 0.0
+            alloc full := 0.0
+            loop at < count and not has_key(atoms[at], "end") {
+                a := atoms[at]
+                if not has_key(a, "cps") {
+                    # a picture: a row may end before and after it
+                    if length(unit) > 0 { break }
+                    append(unit, [at, 0, 1, 1])
+                    wide := has_key(a, "pic") ? a.w : theme.px(a.st.px + 6)
+                    full := wide
+                    at += 1
+                    i := 0
+                    break
+                }
+                if length(unit) > 0 and i == 0 and may_part(atoms[at - 1].cps[-1], a.cps[0]) { break }
+                alloc f := self.font(a.st)
+                if not has_key(a, "begins") { a.begins := letters.needs_line(a.cps, 0, length(a.cps)) ? words.places(a.cps, 0, length(a.cps), true) : {} }
+                alloc j := end_of_word(a.cps, i, a.begins)
+                alloc k := j
+                loop k < length(a.cps) and a.cps[k] == 32 { k += 1 }
+                alloc sides := (a.st.box ? theme.px(4) : 0) * ((i == 0 ? 1 : 0) + (k == length(a.cps) ? 1 : 0))
+                wide := full + letters.measure(f, a.cps, i, j) + sides
+                full += letters.measure(f, a.cps, i, k) + sides
+                append(unit, [at, i, k, j])
+                i := k
+                if k >= length(a.cps) {
+                    at += 1
+                    i := 0
+                    if k > j { break }
+                    continue
+                }
+                break
+            }
+            if pen > 0 and pen + wide > w and not st.keep { done(" ") }
+            if wide > w and not st.keep and has_key(atoms[unit[0][0]], "cps") {
+                # a word that is wider than the page is cut
+                for u in unit {
+                    alloc b := atoms[u[0]]
+                    alloc f2 := self.font(b.st)
+                    alloc from := u[1]
+                    loop from < u[2] {
+                        alloc to := from + 1
+                        alloc long := letters.measure(f2, b.cps, from, to)
+                        loop to < u[2] {
+                            alloc more := letters.measure(f2, b.cps, from, to + 1)
+                            if pen + more > w and to < u[3] { break }
+                            long := more
+                            to += 1
+                        }
+                        if pen > 0 and pen + long > w { done("") }
+                        self.put(row, u[0], b, from, to, core.least_of(to, u[3]))
+                        pen += long
+                        from := to
+                        if from < u[2] { done("") }
+                    }
+                }
+                continue
+            }
+            for u2 in unit { self.put(row, u2[0], atoms[u2[0]], u2[1], u2[2], u2[3]) }
+            pen += full
+        }
+        if length(row.pieces) > 0 or st.keep { done(after) }
+        return first
+    }
+    proc put(row, atom, a, from, to, end) {
+        if length(row.pieces) > 0 {
+            alloc last := row.pieces[-1]
+            if last.atom == atom and last.to == from {
+                last.to := to
+                last.end := end > from ? end : last.end
+                row.text := row.text + utf8.encode(a.cps[from:to])
+                return none
+            }
+        }
+        alloc cps := has_key(a, "cps") ? a.cps : [PICTURE]
+        append(row.pieces, {atom: atom, cps: cps, from: from, to: to, end: end, at: length(row.text), x: 0, w: 0, full: 0, line: none, back: false, f: has_key(a, "cps") ? self.font(a.st) : none, st: a.st, goes_on: false, starts: from == 0, ends: to == length(cps), picture: -1})
+        row.text := row.text + utf8.encode(cps[from:to])
+        return none
+    }
+
+    # {way, starts} when some of it runs from right to left: see tools/help/reader.omg. Code keeps its own order.
+    proc paragraph(atoms) {
+        alloc any := false
+        for a in atoms { if has_key(a, "cps") { for c in a.cps { if c >= 0x590 and letters.may_turn(c) { any := true } } } }
+        if not any { return none }
+        alloc cps := []
+        alloc starts := []
+        for a2 in atoms {
+            alloc alone := has_key(a2, "cps") and a2.st.box
+            if alone { append(cps, 0x2066) }
+            append(starts, length(cps))
+            if has_key(a2, "end") { append(cps, 0x2028) } elif has_key(a2, "cps") { cps := [*cps, *a2.cps] } else { append(cps, PICTURE) }
+            if alone { append(cps, 0x2069) }
+        }
+        alloc way := bidi.paragraph(cps, 0, length(cps), 0)
+        return way.plain ? none : {way: way, starts: starts}
+    }
+    proc ordered(row, all) {
+        if length(row.pieces) == 0 { return [] }
+        alloc first := row.pieces[0]
+        alloc last := row.pieces[-1]
+        alloc out := []
+        for [from, to, level] in bidi.runs(all.way, all.starts[first.atom] + first.from, all.starts[last.atom] + last.to) {
+            alloc back := (level & 1) == 1
+            for p in back ? row.pieces[::-1] : row.pieces {
+                alloc start := all.starts[p.atom]
+                alloc a := core.most_of(p.from, from - start)
+                alloc b := core.least_of(p.to, to - start)
+                if a < b { append(out, {**p, from: a, to: b, end: core.most_of(a, core.least_of(p.end, b)), at: p.at + a - p.from, back: back, starts: p.starts and a == p.from, ends: p.ends and b == p.to}) }
+            }
+        }
+        return out
+    }
+
+    # All pieces of a row are known: where they stand, and how high it is.
+    proc finish(row, atoms, all, x, w, st) {
+        if all != none { row.pieces := self.ordered(row, all) }
+        alloc f0 := self.font(st)
+        alloc high := floor(st.px * st.line * theme.now.scale + 0.5)
+        alloc above := (high - f0.asc - f0.desc) // 2 + f0.asc
+        alloc below := high - above
+        alloc pen := 0.0
+        alloc last_box := -1
+        for i, p in row.pieces {
+            alloc a := atoms[p.atom]
+            if p.f == none {
+                p.w := has_key(a, "pic") ? a.w : theme.px(a.st.px + 6)
+                p.full := p.w
+                p.x := pen
+                pen += p.w
+                if has_key(a, "pic") { above := core.most_of(above, a.h) }
+                continue
+            }
+            alloc side := p.st.box ? theme.px(4) : 0
+            p.full := letters.measure(p.f, p.cps, p.from, p.to)
+            p.w := p.end == p.to ? p.full : (p.end > p.from ? letters.measure(p.f, p.cps, p.from, p.end) : 0)
+            p.goes_on := side > 0 and i + 1 < length(row.pieces) and row.pieces[i + 1].atom == p.atom
+            if side > 0 and last_box != p.atom { pen += side }
+            last_box := side > 0 ? p.atom : -1
+            p.x := pen
+            pen += p.full + (side > 0 and not p.goes_on ? side : 0)
+        }
+        alloc last := length(row.pieces) > 0 ? row.pieces[-1] : none
+        alloc used := last == none ? 0 : last.x + last.w + (last.st.box ? theme.px(4) : 0)
+        alloc by := st.align == "center" ? (w - used) / 2 : (st.align == "right" ? w - used : 0)
+        by := x + (by > 0 ? by : 0)
+        row.y := self.y
+        row.h := above + below
+        row.base := above
+        row.side := false
+        row.pane := self.pane
+        for p2 in row.pieces {
+            p2.x += by
+            alloc a2 := atoms[p2.atom]
+            if p2.st.link >= 0 and p2.w > 0 { append(self.links[p2.st.link].rects, [p2.back ? p2.x + p2.full - p2.w : p2.x, row.y, p2.w, row.h]) }
+            if p2.f != none { continue }
+            if has_key(a2, "pic") {
+                append(self.pictures, {src: a2.pic, x: floor(p2.x), y: row.y + row.base - a2.h, w: a2.w, h: a2.h, alt: a2.alt, title: a2.title, link: p2.st.link, pane: self.pane})
+            } else {
+                alloc size := theme.px(a2.st.px)
+                append(self.boxes, {x: floor(p2.x), y: row.y + (row.h - size) // 2, size: size, on: a2.check, line: a2.line, pane: self.pane})
+            }
+        }
+        append(self.rows, row)
+        if used > self.widest { self.widest := used }
+        self.y += row.h
+        return none
+    }
+    alloc quiet := false               # what is inside says no words of its own: the heading, table or item around it has them
+    # Say a part, before what is in it: `at` is how much was said when it began.
+    proc say_part(at, role, name, y) {
+        self.said := [*self.said[:at], {role: role, name: str.trim(name), y: y, h: self.y - y}, *self.said[at:]]
+        return none
+    }
+    # Whatever fn() lays out is quiet
+    proc quietly(fn) {
+        alloc was := self.quiet
+        self.quiet := true
+        fn()
+        self.quiet := was
+        return none
+    }
+    alloc widest := 0                  # how wide the widest row is, for what asks how much room it needs
+
+    # --- what stands below each other ---
+
+    proc inside(kids, x, w, st) {
+        alloc run := []
+        proc flush() {
+            if length(run) > 0 {
+                alloc from := self.y
+                self.flow(run, x, w, st, "\n")
+                alloc name := list_join([tree.words(k) for k in run], "")
+                if str.trim(name) != "" and not self.quiet { append(self.said, {role: "paragraph", name: str.trim(name), y: from, h: self.y - from}) }
+            }
+            run := []
+            return none
+        }
+        for k in kids {
+            if is_block(k) {
+                flush()
+                self.block(k, x, w, st)
+            } else { append(run, k) }
+        }
+        return flush()
+    }
+    proc mark_line(n) {
+        if has_key(n, "line") { append(self.anchors, [n.line, self.y, n.end]) }
+        return none
+    }
+    proc block(n, x, w, st) {
+        alloc tag := n.tag
+        alloc a := n.a
+        if has_key(a, "align") { st := self.with(st, {align: str.to_lower(a.align)}) } elif tag == "center" { st := self.with(st, {align: "center"}) }
+        alloc em := self.how.size
+        alloc small := self.how.tight
+        if has_key(HEADS, tag) {
+            alloc mine := self.with(st, {px: em * (small and tag in ["h1", "h2"] ? (tag == "h1" ? 1.4 : 1.2) : HEADS[tag]), bold: true, line: 1.25})
+            self.room(self.px(small ? 10 : 24))
+            alloc name := tree.words(n)
+            alloc first := length(self.rows)
+            alloc at := self.begin()
+            self.mark_line(n)
+            self.names[tree.slug(name)] := at
+            alloc said := length(self.said)
+            self.quietly(proc() { return self.inside(n.kids, x, w, mine) })
+            if (tag == "h1" or tag == "h2") and not small {
+                self.y += floor(mine.px * 0.3 * theme.now.scale + 0.5)
+                append(self.lines, [x, self.y, w, self.px(1), "line"])
+                self.y += self.px(1)
+            }
+            self.say_part(said, "heading", name, at)
+            return self.room(self.px(small ? 8 : 16))
+        }
+        if tag == "p" or tag == "" {
+            if length(n.kids) == 0 { return none }
+            alloc before := length(self.rows)
+            if tag == "" and self.gap == 0 { self.begin() } elif self.top < 0 or self.gap > 0 { self.begin() }
+            self.mark_line(n)
+            self.inside(n.kids, x, w, st)
+            if tag == "p" { self.room(self.px(small ? 8 : (st.listed ?? false) ? em * 0.7 : 16)) }
+            return none
+        }
+        if tag == "pre" { return self.code(n, x, w, st) }
+        if tag == "ul" or tag == "ol" { return self.items(n, x, w, st) }
+        if tag == "blockquote" { return self.quote(n, x, w, st) }
+        if tag == "table" { return self.table(n, x, w, st) }
+        if tag == "hr" {
+            self.room(self.px(small ? 6 : 8))
+            self.begin()
+            self.mark_line(n)
+            append(self.lines, [x, self.y, w, self.px(1), "line"])
+            append(self.rows, {y: self.y, h: self.px(1), base: 0, pieces: [], text: "", after: "\n", side: true, pane: none})
+            self.y += self.px(1)
+            return self.room(self.px(small ? 6 : 8))
+        }
+        if tag == "details" { return self.details(n, x, w, st) }
+        if tag == "dd" { return self.inside(n.kids, x + self.px(40), w - self.px(40), st) }
+        if tag == "dt" { return self.inside(n.kids, x, w, st) }
+        if tag == "dl" { self.room(self.px(16)) }
+        if has_key(n, "line") {
+            self.begin()
+            self.mark_line(n)
+        }
+        self.inside(n.kids, x, w, st)
+        if tag == "dl" or tag == "figure" { self.room(self.px(16)) }
+        return none
+    }
+
+    proc code(n, x, w, st) {
+        alloc small := self.how.tight
+        alloc mine := self.with(st, {mono: true, keep: true, ink: "editor.foreground", line: 1.357, align: "", box: false})
+        alloc from := self.begin()
+        self.mark_line(n)
+        alloc pad := self.px(small ? 6 : 16)
+        alloc frame := {x: x, y: self.y, w: w, h: 0, r: self.px(3), color: "textCodeBlock.background", line: "widget.border", pane: none}
+        append(self.frames, frame)
+        self.y += pad
+        alloc text := n.code ?? none
+        alloc pane := {id: length(self.frames), x: x + 1, y: from, w: w - 2, h: 0, full: 0, left: 0}
+        alloc was := [self.pane, self.widest]
+        alloc wraps := self.how.wrap
+        self.pane := wraps ? none : pane
+        self.widest := 0
+        if text == none {
+            # <pre> with other tags in it
+            self.rows_of(self.collect(n.kids, mine, [], w), x + pad, w - pad * 2, wraps ? {**mine, keep: false} : mine, "\n")
+            text := tree.words(n)
+        } else {
+            if text[-1:] == "\n" { text := text[:length(text) - 1] }
+            alloc rows := str.split(text, "\n")
+            alloc colors := (n.language ?? "") == "" ? none : self.how.colored(text, n.language)
+            for i, r in rows {
+                alloc cps := utf8.cps(r)
+                alloc atoms := []
+                alloc c := colors == none ? none : colors[i] ?? none
+                if c == none or length(c) == 0 { append(atoms, {cps: untabbed(cps, []), st: mine}) } else {
+                    # [end, colour, flags, end, colour, flags ...]
+                    alloc k := 0
+                    alloc at := 0
+                    loop k < length(c) and at < length(cps) {
+                        alloc end := core.least_of(c[k], length(cps))
+                        if end > at { append(atoms, {cps: untabbed(cps[at:end], cps[:at]), st: self.with(mine, {ink: c[k + 1], italic: (c[k + 2] & 1) != 0, bold: (c[k + 2] & 2) != 0, under: (c[k + 2] & 4) != 0, strike: (c[k + 2] & 8) != 0})}) }
+                        at := core.most_of(at, end)
+                        k += 3
+                    }
+                    if at < length(cps) { append(atoms, {cps: untabbed(cps[at:], cps[:at]), st: mine}) }
+                }
+                atoms := [one for one in atoms if length(one.cps) > 0]
+                if length(atoms) == 0 {
+                    # an empty line
+                    alloc row := {pieces: [], text: "", after: "\n"}
+                    self.finish(row, [], none, x + pad, w - pad * 2, mine)
+                } else { self.rows_of(atoms, x + pad, w - pad * 2, wraps ? {**mine, keep: false} : mine, "\n") }
+            }
+        }
+        alloc widest := self.widest + pad * 2
+        self.y += pad
+        frame.h := self.y - frame.y
+        pane.h := frame.h
+        pane.full := widest
+        self.pane := was[0]
+        if widest > w - 2 and not wraps { append(self.panes, pane) } else { for r2 in self.rows { if r2.pane != none and r2.pane.id == pane.id { r2.pane := none } } }
+        self.widest := core.most_of(was[1], core.least_of(widest, w))
+        append(self.copies, {x: x, y: from, w: w, h: frame.h, text: text})
+        append(self.said, {role: "code", name: text, y: from, h: frame.h})
+        return self.room(self.px(small ? 8 : 16))
+    }
+
+    proc items(n, x, w, st) {
+        alloc small := self.how.tight
+        alloc left := self.px(small ? 20 : 40)
+        alloc ordered := n.tag == "ol"
+        alloc number := str.to_int(n.a.start ?? "1") ?? 1
+        alloc depth := (st.depth ?? 0) + 1
+        alloc inner := self.with(st, {depth: depth, listed: true})
+        self.begin()
+        self.mark_line(n)
+        for k in n.kids {
+            if has_key(k, "text") { continue }
+            if k.tag != "li" {
+                self.block(k, x + left, w - left, inner)
+                continue
+            }
+            self.begin()
+            self.mark_line(k)
+            alloc from := length(self.rows)
+            alloc y := self.y
+            alloc said := length(self.said)
+            alloc check := take_check(k)
+            alloc run := []
+            if check != none {
+                alloc size := self.px(self.how.size)
+                alloc high := floor(self.how.size * self.how.line * theme.now.scale + 0.5)
+                append(self.boxes, {x: x + left - size - self.px(6), y: y + (high - size) // 2, size: size, on: check, line: k.line ?? -1, pane: none})
+            }
+            for kid in [*k.kids, none] {
+                # the items of a list in it speak for themselves
+                alloc loud := kid != none and (kid.tag ?? "") in ["ul", "ol", "table", "pre", "blockquote"]
+                if kid != none and not loud { append(run, kid) } elif length(run) > 0 {
+                    self.quietly(proc() { return self.inside(run, x + left, w - left, inner) })
+                    run := []
+                }
+                if loud { self.block(kid, x + left, w - left, inner) }
+            }
+            if length(self.rows) == from { self.y += floor(self.how.size * self.how.line * theme.now.scale + 0.5) }
+            if check == none {
+                alloc cps := ordered ? utf8.cps(marker(number, n.a.type ?? "1") + ".") : [depth == 1 ? 0x2022 : (depth == 2 ? 0x25E6 : 0x25AA)]
+                alloc row := length(self.rows) > from ? self.rows[from] : none
+                alloc f := self.font(self.with(st, {bold: false, italic: false}))
+                alloc wide := letters.measure(f, cps, 0, length(cps))
+                alloc base := row == none ? f.asc : row.y + row.base - y
+                append(self.rows, {y: y, h: row == none ? f.line : row.h, base: base, text: "", after: "", side: true, pane: none,
+                    pieces: [{atom: 0, cps: cps, from: 0, to: length(cps), end: length(cps), at: 0, x: x + left - self.px(7) - wide, w: wide, full: wide, line: none, back: false, f: f, st: self.with(st, {ink: "", link: -1}), goes_on: false, starts: true, ends: true, picture: -1}]})
+            }
+            self.say_part(said, "listitem", list_join([tree.words(kid) for kid in k.kids if (kid.tag ?? "") not in ["ul", "ol", "table", "pre", "blockquote"]], ""), y)
+            number += 1
+        }
+        # a list in a list has no room of its own below it
+        return self.room(depth > 1 ? 0 : self.px(small ? 8 : self.how.size * 0.7))
+    }
+
+    proc quote(n, x, w, st) {
+        alloc from := self.begin()
+        self.mark_line(n)
+        alloc sort := alert_of(n)
+        alloc bar := self.px(5)
+        alloc left := bar + self.px(10)
+        alloc frame := {x: x, y: from, w: w, h: 0, r: self.px(2), color: sort == none ? "textBlockQuote.background" : "", line: "", pane: none}
+        append(self.frames, frame)
+        alloc kids := n.kids
+        if sort != none {
+            # GitHub's boxes: "> [!NOTE]"
+            alloc [title, icon, color] := ALERTS[sort]
+            self.y += self.px(4)
+            alloc mine := self.with(st, {ink: color, bold: true})
+            alloc high := floor(st.px * st.line * theme.now.scale + 0.5)
+            append(self.signs, {name: icon, x: x + left, y: self.y + (high - self.px(16)) // 2, size: self.px(16), color: color})
+            self.flow([{text: utf8.cps(title)}], x + left + self.px(22), w - left - self.px(38), mine, "\n")
+            self.room(self.px(4))
+            kids := without_alert(kids)
+        }
+        self.inside(kids, x + left, w - left - self.px(16), st)
+        if sort != none { self.y += self.px(4) }
+        frame.h := self.y - from
+        append(self.lines, [x, from, bar, frame.h, sort == none ? "textBlockQuote.border" : ALERTS[sort][2]])
+        return self.room(self.how.tight ? self.px(8) : self.px(16))
+    }
+
+    proc details(n, x, w, st) {
+        alloc head := none
+        for k in n.kids { if (k.tag ?? "") == "summary" and head == none { head := k } }
+        alloc title := head == none ? "Details" : tree.words(head)
+        alloc open := self.how.open[title] ?? has_key(n.a, "open")
+        alloc from := self.begin()
+        self.mark_line(n)
+        alloc left := self.px(18)
+        alloc before := self.y
+        self.inside(head == none ? [{text: utf8.cps(title)}] : head.kids, x + left, w - left, st)
+        alloc high := floor(st.px * st.line * theme.now.scale + 0.5)
+        append(self.signs, {name: open ? "chevron-down" : "chevron-right", x: x, y: before + (core.least_of(high, self.y - before) - self.px(16)) // 2, size: self.px(16), color: "foreground"})
+        append(self.folds, {x: x, y: before, w: w, h: self.y - before, key: title, open: open})
+        if open { self.inside([k for k in n.kids if (k.tag ?? "") != "summary"], x, w, st) }
+        return none
+    }
+
+    # Columns as wide as what is in them; when there is not so much room, as wide as their longest word and a share of the rest.
+    proc table(n, x, w, st) {
+        alloc rows := []
+        proc gather(m) {
+            for k in m.kids {
+                if has_key(k, "text") { continue }
+                if k.tag == "tr" { append(rows, k) } elif k.tag in ["thead", "tbody", "tfoot"] { gather(k) }
+            }
+            return none
+        }
+        gather(n)
+        if length(rows) == 0 { return none }
+        alloc from := self.begin()
+        self.mark_line(n)
+        alloc small := self.how.tight
+        # lines around every cell, for <table border="1">
+        alloc framed := (n.a.border ?? "0") != "0"
+        alloc [padx, pady] := framed ? [self.px(13), self.px(6)] : [self.px(small ? 6 : 10), self.px(small ? 3 : 5)]
+        alloc least := []
+        alloc most := []
+        alloc cells := []
+        for r in rows {
+            alloc line := []
+            alloc c := 0
+            for k in r.kids {
+                if has_key(k, "text") or k.tag != "td" and k.tag != "th" { continue }
+                alloc span := core.most_of(1, str.to_int(k.a.colspan ?? "1") ?? 1)
+                alloc how := {bold: k.tag == "th"}
+                if has_key(k.a, "align") or has_key(r.a, "align") { how.align := str.to_lower(k.a.align ?? r.a.align) } else { how.align := "" }
+                alloc mine := self.with(st, how)
+                alloc [a, b] := self.width_of(k, mine, w)
+                loop length(least) < c + span {
+                    append(least, 0)
+                    append(most, 0)
+                }
+                if span == 1 {
+                    least[c] := core.most_of(least[c], a + padx * 2)
+                    most[c] := core.most_of(most[c], b + padx * 2)
+                }
+                append(line, {n: k, c: c, span: span, st: mine})
+                c += span
+            }
+            append(cells, line)
+        }
+        alloc wides := shares(least, most, (n.a.width ?? "") == "100%" ? w : -1, w)
+        alloc total := 0
+        for v in wides { total += v }
+        alloc pane := {id: 100000 + length(self.lines), x: x, y: from, w: w, h: 0, full: total, left: 0}
+        alloc was := self.pane
+        alloc widest := self.widest
+        if total > w + 1 and was == none { self.pane := pane }
+        for r2, line2 in cells {
+            alloc top := self.y
+            alloc bottom := top
+            alloc first := length(self.rows)
+            append(self.anchors, [rows[r2].line ?? n.line ?? 0, top, rows[r2].line ?? n.line ?? 0])
+            for i, cell in line2 {
+                alloc left := x
+                for v2 in wides[:cell.c] { left += v2 }
+                alloc wide := 0
+                for v3 in wides[cell.c:cell.c + cell.span] { wide += v3 }
+                self.y := top + pady
+                self.gap := 0
+                alloc before := length(self.rows)
+                self.quietly(proc() { return self.inside(cell.n.kids, left + padx, core.most_of(8, wide - padx * 2), cell.st) })
+                self.gap := 0
+                if length(self.rows) == before {
+                    append(self.rows, {y: self.y, h: floor(st.px * st.line * theme.now.scale + 0.5), base: self.font(st).asc, pieces: [], text: "", after: "", side: false, pane: self.pane})
+                    self.y += self.rows[-1].h
+                }
+                if i + 1 < length(line2) { self.rows[-1].after := "\t" } else { self.rows[-1].after := "\n" }
+                bottom := core.most_of(bottom, self.y + pady)
+            }
+            self.y := bottom
+            alloc head := length(line2) > 0 and line2[0].n.tag == "th"
+            if r2 + 1 < length(cells) {
+                append(self.lines, [x, self.y, total, self.px(1), framed ? "widget.border" : head ? "strong line" : "line", self.pane])
+                self.y += self.px(1)
+            }
+        }
+        if framed {
+            append(self.frames, {x: x, y: from, w: total, h: self.y - from, r: 0, color: "", line: "widget.border", pane: none})
+            alloc col := x
+            for v4 in wides[:length(wides) - 1] {
+                col += v4
+                append(self.lines, [col, from, self.px(1), self.y - from, "widget.border", self.pane])
+            }
+        }
+        if total > w + 1 and was == none {
+            pane.h := self.y - from
+            append(self.panes, pane)
+        }
+        self.pane := was
+        self.widest := core.most_of(widest, core.least_of(total, w))
+        append(self.said, {role: "table", name: list_join([tree.words(r3) for r3 in rows], "\n"), y: from, h: self.y - from})
+        return self.room(self.px(small ? 8 : self.how.size * 0.7))
+    }
+    # [the widest word, all in one line] of what is in a cell
+    proc width_of(n, st, w) {
+        alloc least := 0
+        alloc most := 0
+        if [k for k in n.kids if is_block(k)] != [] {
+            # lists and the like: laid out for real, once wide and once narrow
+            alloc b := Block(self.how)
+            b.inside(n.kids, 0, w, st)
+            alloc c := Block(self.how)
+            c.inside(n.kids, 0, 1, st)
+            return [core.least_of(b.widest, self.px(120)), b.widest]
+        }
+        alloc links := length(self.links)
+        alloc line := 0
+        for a in self.collect(n.kids, st, [], w) {
+            if has_key(a, "end") {
+                most := core.most_of(most, line)
+                line := 0
+            } elif has_key(a, "cps") {
+                alloc f := self.font(a.st)
+                alloc side := a.st.box ? theme.px(8) : 0
+                line += letters.measure(f, a.cps, 0, length(a.cps)) + side
+                alloc i := 0
+                loop i < length(a.cps) {
+                    alloc j := end_of_word(a.cps, i, {})
+                    least := core.most_of(least, letters.measure(f, a.cps, i, j) + side)
+                    i := j + 1
+                }
+            } else {
+                alloc wide := has_key(a, "pic") ? a.w : theme.px(a.st.px + 6)
+                line += wide
+                least := core.most_of(least, wide)
+            }
+        }
+        self.links := self.links[:links]
+        return [ceil(least), ceil(core.most_of(most, line)) + 1]
+    }
+
+    proc lay(n, w) {
+        self.wide := w
+        alloc st := self.plain_style()
+        if is_block(n) { self.block(n, 0, w, st) } else { self.inside([n], 0, w, st) }
+        if self.top < 0 { self.top := 0 }
+        self.h := self.y
+        for i, k in dict_keys(self.names) { if self.names[k] == none { self.names[k] := 0 } }
+        return self
+    }
+}
+
+# The first of these families that is there, else the font of the program
+proc words_font(families, px, bold, italic) {
+    if families != "" { for name in look.split_names(families) { if letters.family(name, bold, italic) != false { return letters.pick([name], px, bold, italic) } } }
+    return letters.own("ui", px, bold, italic)
+}
+
+# --- small helpers ----------------------------------------------------------------------------------
+
+proc is_block(n) { return has_key(n, "tag") and (has_key(tree.BLOCKS, n.tag) or n.tag == "") }
+proc core_trim(cps) { return [c for c in cps if c != 32] }
+proc may_part(before, cp) { return (before >= 0x2E80 or cp >= 0x2E80) and not unicode.stays(before, cp) }
+proc end_of_word(cps, i, begins) {
+    alloc n := length(cps)
+    loop i < n and cps[i] != 32 {
+        i += 1
+        if i < n and (cps[i - 1] >= 0x2E80 and letters.ends_line(cps, i, n) or has_key(begins, i)) { break }
+    }
+    return i
+}
+proc untabbed(cps, before) {
+    if 9 not in cps { return cps }
+    alloc col := 0
+    for c in before { col := c == 9 ? (col // 4 + 1) * 4 : col + 1 }
+    alloc out := []
+    for c2 in cps {
+        if c2 == 9 {
+            loop true {
+                append(out, 32)
+                col += 1
+                if col % 4 == 0 { break }
+            }
+        } else {
+            append(out, c2)
+            col += 1
+        }
+    }
+    return out
+}
+# "120", "120px" and "50%" of so much, in pixels of the screen, or none.
+proc size_in(s, whole) {
+    s := str.trim(s)
+    if s == "" { return none }
+    alloc part := s[-1:] == "%"
+    if part { s := s[:length(s) - 1] } elif s[-2:] == "px" { s := s[:length(s) - 2] }
+    alloc n := str.to_float(s)
+    if n == none or n <= 0 { return none }
+    return part ? (whole > 0 ? whole * n / 100 : none) : n * theme.now.scale
+}
+# "color: #ff0000" as a colour, or none
+proc color_in(style) {
+    if style == "" { return none }
+    for part in str.split(style, ";") {
+        alloc at := str_find(part, ":")
+        if at > 0 and str.trim(str.to_lower(part[:at])) == "color" { return look.read_color(str.to_lower(str.trim(part[at + 1:]))) }
+    }
+    return none
+}
+proc marker(n, sort) {
+    if (sort == "a" or sort == "A") and n > 0 {
+        alloc out := ""
+        loop n > 0 {
+            out := chr((sort == "a" ? 97 : 65) + (n - 1) % 26) + out
+            n := (n - 1) // 26
+        }
+        return out
+    }
+    if (sort == "i" or sort == "I") and n > 0 and n < 4000 {
+        alloc out2 := ""
+        for [v, t] in [[1000, "m"], [900, "cm"], [500, "d"], [400, "cd"], [100, "c"], [90, "xc"], [50, "l"], [40, "xl"], [10, "x"], [9, "ix"], [5, "v"], [4, "iv"], [1, "i"]] {
+            loop n >= v {
+                out2 += t
+                n -= v
+            }
+        }
+        return sort == "i" ? out2 : str.to_upper(out2)
+    }
+    return f"{n}"
+}
+# "[ ] " or "[x] " at the beginning of an item: is it ticked? It is taken out of the text. none: there is no box.
+proc take_check(item) {
+    if not has_key(item, "check") { item.check := find_check(item) }
+    return item.check
+}
+proc find_check(item) {
+    alloc at := item
+    loop length(at.kids) > 0 and has_key(at.kids[0], "tag") and at.kids[0].tag in ["p", ""] { at := at.kids[0] }
+    if length(at.kids) == 0 or not has_key(at.kids[0], "text") { return none }
+    alloc t := at.kids[0].text
+    if length(t) < 4 or t[0] != 91 or t[2] != 93 or t[3] != 32 or t[1] not in [32, 120, 88] { return none }
+    alloc on := t[1] != 32
+    at.kids := [{text: t[4:]}, *at.kids[1:]]
+    return on
+}
+proc alert_of(n) {
+    alloc p := none
+    for k in n.kids { if has_key(k, "tag") and p == none { p := k } }
+    if p == none or p.tag != "p" or length(p.kids) == 0 or not has_key(p.kids[0], "text") { return none }
+    alloc t := str.to_lower(utf8.encode(p.kids[0].text))
+    if t[:2] != "[!" { return none }
+    alloc end := str_find(t, "]")
+    if end < 0 or not has_key(ALERTS, t[2:end]) { return none }
+    # it has its line for itself
+    if end + 1 < length(t) and t[end + 1] != "\n" or end + 1 == length(t) and length(p.kids) > 1 and (p.kids[1].text ?? [])[:1] != [10] { return none }
+    return t[2:end]
+}
+proc without_alert(kids) {
+    alloc out := []
+    alloc done := false
+    for k in kids {
+        if done or not has_key(k, "tag") {
+            append(out, k)
+            continue
+        }
+        done := true
+        alloc rest := [*k.kids]
+        alloc end := 0
+        loop rest[0].text[end] != 93 { end += 1 }
+        rest[0] := {text: rest[0].text[end + 1:]}
+        append(out, {**k, kids: rest})
+    }
+    return out
+}
+# How wide the columns of a table are: least and most for each, in so much room; all: it wants to be that wide.
+proc shares(least, most, all, room) {
+    alloc [a, b] := [0, 0]
+    for v in least { a += v }
+    for v2 in most { b += v2 }
+    if b <= room {
+        if all <= b or b == 0 { return most }
+        return [v3 * all // b for v3 in most]
+    }
+    if a >= room { return least }
+    return [least[i] + (room - a) * (m - least[i]) // (b - a) for i, m in most]
+}
