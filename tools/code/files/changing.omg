@@ -1,0 +1,494 @@
+;;;omg
+
+# tools/code/files/changing.omg
+#
+# What the explorer does to files and folders: new ones, other names, the trash, copies, moving with the mouse, and the way back. The questions and
+# the words are those of VS Code, the work is done by wb.files.operate().
+#
+#     alloc c := changing.Changes(wb, wb.explorer)
+#     c.name_new(true)                 # a row to write the name of a new folder into
+#     c.bring(paths, folder, {cut: true})
+
+import "std/path" as path
+import "../../ui/core.omg" as core
+import "../../ui/theme.omg" as theme
+import "../base/uri.omg" as uris
+import "../base/util.omg" as util
+import "../disk/operations.omg" as operations
+import "labels.omg" as labels
+import "naming.omg" as naming
+
+alloc MOST_NAMES := 10                 # so many names stand in a question at most
+
+# Names below each other, as questions have them.
+proc names_of(list: [String]): String {
+    alloc out := [path.basename(p) for p in list[:MOST_NAMES]]
+    alloc more := length(list) - MOST_NAMES
+    if more == 1 { append(out, "...1 additional file not shown") } elif more > 1 { append(out, f"...{more} additional files not shown") }
+    return list_join(out, "\n")
+}
+# "a.txt", "3 files", "2 folders" or "4 files and folders"
+proc counted(list: [String]): String {
+    if length(list) == 1 { return path.basename(list[0]) }
+    alloc dirs := length([p for p in list if is_dir(p)])
+    return f"{length(list)} " + (dirs == length(list) ? "folders" : (dirs == 0 ? "files" : "files and folders"))
+}
+# Without those that are in a folder that is in the list as well.
+proc distinct(list: [String]): [String] {
+    alloc out := []
+    for p in list {
+        if p in out { continue }
+        if length([o for o in list if o != p and operations.inside(p, o)]) == 0 { append(out, p) }
+    }
+    return out
+}
+
+# Paths out of a text that was copied: one in each line, also as file: addresses. [] when something else is in it.
+proc paths_in(text: String): [String] {
+    alloc out := []
+    alloc line := ""
+    if length(text) > 1 << 20 { return [] }
+    for c in text + "\n" {
+        if c != "\n" {
+            if c != "\r" { line += c }
+            continue
+        }
+        alloc one := line
+        line := ""
+        if one == "" or one == "copy" or one == "cut" or one[0] == "#" { continue }
+        if one[:5] == "file:" { one := uris.to_path(one) }
+        if one == "" or not path.is_abs(one) or not operations.is_there(one) { return [] }
+        loop length(one) > 1 and one[length(one) - 1:] == "/" { one := one[:length(one) - 1] }
+        append(out, one)
+    }
+    return out
+}
+
+class Changes {
+    alloc hand := none                 # what was cut or copied here: {cut, paths, text}
+    proc init(wb, x) {
+        self.wb := wb
+        self.x := x
+        x.loads := proc(w, part) { return self.load() }
+        x.takes := {offer: proc(w, load, part, held) { return self.offer(load, part, held) }, take: proc(w, load, part, held) { return self.take(load, part, held) }, wait: proc(w, load, part) { return self.wait(part) }}
+        wb.files.on_operation.on(proc(e) { self.moved(e.changes) })
+        wb.files.on_disk.on(proc(e) {
+            # what this window did shows at once; the rest is seen by the watch
+            x.told([*e.created, *e.deleted], false, proc() { })
+        })
+    }
+    proc setting(id: String) { return self.wb.settings.get("explorer." + id) }
+    proc keep(id: String, value) { return self.wb.settings.set("explorer." + id, value, "user", "") }
+    proc fail(text: String) { return self.wb.notify.error(text, []) }
+
+    # --- the rows that a command is about ---
+
+    # The row with the keyboard: {path, dir}, or the folder that is open.
+    proc here(): Dict? {
+        alloc it := self.x.current()
+        if it != none { return {path: it.path, dir: it.dir} }
+        return length(self.x.folders()) == 0 ? none : {path: self.x.folders()[0], dir: true}
+    }
+    proc folder_here(): String {
+        alloc h := self.here()
+        return h == none ? "" : (h.dir ? h.path : path.dirname(h.path))
+    }
+    # These, and the files that stand hidden below them.
+    proc with_nested(list: [String]): [String] {
+        alloc out := list[:]
+        for p in list {
+            alloc i := self.x.find(p)
+            if i < 0 { continue }
+            alloc it := self.x.flat[i].item
+            if has_key(it, "below") and not self.x.is_open(it) { for b in it.below { if b.path not in out { append(out, b.path) } } }
+        }
+        return out
+    }
+    # Files with changes in these places.
+    proc unsaved(list: [String]): List {
+        alloc out := []
+        for m in self.wb.files.all() { if m.path != "" and m.is_dirty() and length([p for p in list if operations.inside(m.path, p)]) > 0 { append(out, m) } }
+        return out
+    }
+
+    # Do it, show what has become of it, and tell fn: "" or what went wrong. Long work says what it does.
+    proc operate(steps: List, label: String, how: Dict, fn: Proc) {
+        alloc wb := self.wb
+        alloc note := none
+        alloc timer := wb.win.after(800, proc() { note := wb.notify.progress((how.doing ?? label) + "...", none) })
+        return wb.files.operate(steps, {label: label, ask: how.ask ?? false}, proc(error) {
+            wb.win.cancel(timer)
+            if note != none { note.close() }
+            alloc touched := []
+            for s in steps { for k in ["create", "rename", "copy", "delete", "to"] { if has_key(s, k) { append(touched, uris.to_path(s[k])) } } }
+            return self.x.told([p for p in touched if p != ""], true, proc() { return fn(error) })
+        })
+    }
+
+    # --- new ones ---
+
+    proc name_new(dir: Bool) {
+        alloc x := self.x
+        alloc wb := self.wb
+        if length(x.folders()) == 0 {
+            return dir ? self.fail("Open a folder or workspace first.") : wb.commands.run("workbench.action.files.newUntitledFile", none)
+        }
+        wb.views.show("workbench.explorer.fileView", true)
+        if x.field != none { return none }
+        alloc folder := self.folder_here()
+        return x.fresh_row(folder, dir, proc(row) {
+            if row == none { return self.fail(f"The folder {labels.tilde(folder)} is not there any more.") }
+            return x.rename(row, "", proc(name) {
+                x.end_fresh()
+                if name != none { self.create(folder, name, dir) }
+            }, self.checks("", folder, dir))
+        })
+    }
+    # What a name must be like in this folder. was: what it is called now.
+    proc checks(was: String, folder: String, dir: Bool): Dict {
+        alloc last := none
+        proc judge(name) {
+            last := naming.judge(name, was, proc(n) {
+                alloc p := path.join(folder, n)
+                # other capital letters are another name for the same file on some systems
+                return operations.is_there(p) and (was == "" or not operations.is_same(p, path.join(folder, was)))
+            })
+            return last
+        }
+        return {
+            check: proc(name) {
+                alloc r := judge(name)
+                return r == none ? "" : r.says
+            },
+            severity: proc(name) {
+                alloc r := judge(name)
+                return r == none ? "info" : r.sort
+            },
+            select: naming.stem_length(was, dir),
+            keys: proc(field) { return self.turn_choice(field, was, dir) }
+        }
+    }
+    # F2 while a name is being changed: all of it, then what is behind the last dot, then the rest.
+    proc turn_choice(field, was: String, dir: Bool): Proc {
+        alloc state := "prefix"
+        return proc(name, held) {
+            if name != "f2" or held != 0 { return false }
+            alloc cps := field.edit.lines[0]
+            alloc dot := -1
+            for i, c in cps { if c == 46 { dot := i } }
+            if dir or dot < 0 { return true }
+            state := {prefix: "all", all: "suffix", suffix: "prefix"}[state]
+            field.edit.anchor := [0, state == "suffix" ? dot + 1 : 0]
+            field.edit.caret := [0, state == "prefix" ? dot : length(cps)]
+            field.damage()
+            return true
+        }
+    }
+    proc create(folder: String, name: String, dir: Bool) {
+        if name[length(name) - 1:] == "/" { dir := true }
+        alloc p := path.join(folder, naming.tidy(name))
+        proc go() {
+            return self.operate([dir ? {create: uris.of_path(p), dir: true} : {create: uris.of_path(p)}], f"Create {name}", {ask: true, doing: f"Creating {name}"}, proc(error) {
+                if error != "" { return self.wb.notify.error(error, [{title: "Retry", run: go}]) }
+                if dir { return self.x.show_file(p, {focus: true}) }
+                self.wb.editors.open(uris.of_path(p), {focus: true})
+                return self.x.show_file(p, {})
+            })
+        }
+        return go()
+    }
+
+    # --- another name ---
+
+    proc rename() {
+        alloc x := self.x
+        alloc it := x.current()
+        if it == none or it.path in x.folders() or x.field != none { return none }
+        self.wb.views.show("workbench.explorer.fileView", true)
+        alloc folder := path.dirname(it.path)
+        alloc row := x.flat[x.at].item
+        alloc was := path.basename(it.path)
+        return x.rename(row, was, proc(name) {
+            if name == none { return none }
+            alloc to := path.join(folder, naming.tidy(name))
+            if to == it.path { return none }
+            return self.operate([{rename: uris.of_path(it.path), to: uris.of_path(to)}], f"Rename {was} to {name}", {ask: self.setting("confirmUndo") == "verbose", doing: f"Renaming {was} to {name}"}, proc(error) {
+                if error != "" { return self.fail(error) }
+                return x.show_file(to, {})
+            })
+        }, self.checks(was, folder, it.dir))
+    }
+
+    # --- away ---
+
+    # trash: false deletes for good
+    proc remove(list: [String], trash: Bool) {
+        alloc wb := self.wb
+        list := distinct([p for p in self.with_nested(list) if p not in self.x.folders()])
+        if length(list) == 0 { return none }
+        trash := trash and wb.settings.get("files.enableTrash") != false
+        alloc bin := util.WINDOWS ? "Recycle Bin" : "Trash"
+        alloc button := trash ? f"Move to {bin}" : "Delete"
+        alloc one := length(list) == 1
+        alloc name := path.basename(list[0])
+        alloc dirs := length([p for p in list if operations.is_dir_itself(p)])
+        alloc dirty := self.unsaved(list)
+        if length(dirty) > 0 {
+            alloc says := "You are deleting files with unsaved changes. Do you want to continue?"
+            if one and dirs == 1 { says := f"You are deleting a folder {name} with unsaved changes in {length(dirty)} file{length(dirty) == 1 ? "" : "s"}. Do you want to continue?" } elif one { says := f"You are deleting {name} with unsaved changes. Do you want to continue?" }
+            return wb.ask(says, "Your changes will be lost if you don't save them.", [button], proc(title) { if title != none { self.remove_now(list, trash, dirty, false) } }, {kind: "warning", danger: true})
+        }
+        alloc guarded := length([p for p in list if self.is_readonly(p)])
+        proc sure() {
+            if trash and self.setting("confirmDelete") == false { return self.remove_now(list, true, [], false) }
+            alloc verb := trash ? "delete" : "permanently delete"
+            alloc says := f"Are you sure you want to {verb} '{name}'?"
+            if one and dirs == 1 { says := f"Are you sure you want to {verb} '{name}' and its contents?" } elif not one {
+                says := f"Are you sure you want to {verb} the following {length(list)} " + (dirs == 0 ? "files?" : (dirs == length(list) ? "directories and their contents?" : "files/directories and their contents?"))
+            }
+            alloc detail := one ? "" : names_of(list) + "\n"
+            if trash { detail += one ? f"You can restore this file from the {bin}." : f"You can restore these files from the {bin}." } elif dirs > 0 { detail += "This action is irreversible!" } else { detail += one ? "You can restore this file using the Undo command." : "You can restore these files using the Undo command." }
+            return wb.ask(says, detail, [button], proc(title, off := false) {
+                if title == none { return none }
+                if off { self.keep("confirmDelete", false) }
+                return self.remove_now(list, trash, [], false)
+            }, trash ? {check: "Do not ask me again"} : {kind: "warning", danger: true})
+        }
+        if guarded > 0 {
+            alloc says := "You are deleting files that are configured to be read-only. Do you want to continue?"
+            if one { says := f"You are deleting a {dirs == 1 ? "folder" : "file"} {name} that is configured to be read-only. Do you want to continue?" }
+            return wb.ask(says, "", ["Continue"], proc(title) { if title != none { sure() } }, {kind: "warning"})
+        }
+        return sure()
+    }
+    proc remove_now(list: [String], trash: Bool, dirty: List, again: Bool) {
+        alloc x := self.x
+        # the row that has the keyboard afterwards
+        alloc next := ""
+        if x.at >= 0 {
+            alloc i := x.at
+            loop i < length(x.flat) and length([p for p in list if operations.inside(x.flat[i].item.path, p)]) > 0 { i += 1 }
+            if i < length(x.flat) { next := x.flat[i].item.id }
+        }
+        alloc steps := [{"delete": uris.of_path(p), trash: trash, ignore: again} for p in list]
+        alloc label := length(list) == 1 ? f"Delete {path.basename(list[0])}" : f"Delete {length(list)} files"
+        return self.operate(steps, label, {doing: length(list) == 1 ? f"Deleting {path.basename(list[0])}" : f"Deleting {length(list)} files"}, proc(error) {
+            if error != "" {
+                if trash and self.wb.files.failed == "trash" {
+                    return self.wb.ask(f"Failed to delete using the {util.WINDOWS ? "Recycle Bin" : "Trash"}. Do you want to permanently delete instead?", "This action is irreversible!", ["Delete Permanently"], proc(title) {
+                        if title != none { self.remove_now(list, false, dirty, true) }
+                    }, {kind: "warning", danger: true})
+                }
+                return self.wb.ask(error, "", ["Retry"], proc(title) { if title != none { self.remove_now(list, trash, dirty, true) } }, {kind: "warning"})
+            }
+            # nobody wants what was not saved in them
+            for m in dirty { for page in self.wb.editors.pages() { if page.uri == m.uri { self.wb.editors.drop(page) } } }
+            if next != "" {
+                alloc i := x.find(next)
+                if i >= 0 { x.go_to(i) }
+            }
+            x.picked := {}
+            return x.said()
+        })
+    }
+    proc is_readonly(p: String): Bool {
+        alloc fn := self.wb.files.rights
+        return fn != none and fn(uris.of_path(p), file_info(p, true)) != ""
+    }
+
+    # --- cut, copy and paste ---
+
+    proc take_in_hand(list: [String], cut: Bool) {
+        list := self.with_nested(list)
+        if length(list) == 0 { return none }
+        self.hand := {cut: cut, paths: list, text: list_join(list, "\n")}
+        self.wb.win.copy_files(list, cut)
+        self.x.cut := cut ? {p: true for p in list} : none
+        self.wb.context.set("fileCopied", true)
+        self.x.tell_context()
+        return self.x.damage()
+    }
+    proc let_go() {
+        self.hand := none
+        self.x.cut := none
+        self.x.tell_context()
+        return self.x.damage()
+    }
+    proc paste() {
+        alloc wb := self.wb
+        alloc at := self.here()
+        if at == none or self.x.field != none { return none }
+        alloc text := wb.win.paste()
+        alloc own := self.hand != none and text == self.hand.text
+        alloc list := own ? self.hand.paths : paths_in(text)
+        if length(list) == 0 { return none }
+        if own or self.setting("confirmPasteNative") == false { return self.paste_into(at, list, own and self.hand.cut) }
+        return wb.ask(length(list) == 1 ? f"Are you sure you want to paste '{path.basename(list[0])}'?" : f"Are you sure you want to paste the following {length(list)} items?", length(list) == 1 ? "" : names_of(list), ["Paste"], proc(title, off := false) {
+            if title == none { return none }
+            if off { self.keep("confirmPasteNative", false) }
+            return self.paste_into(at, list, false)
+        }, {check: "Do not ask me again"})
+    }
+    proc paste_into(at: Dict, list: [String], cut: Bool) {
+        alloc pairs := []
+        for p in list {
+            if not operations.is_there(p) { return self.fail(f"The file(s) to paste have been deleted or moved since you copied them. {labels.tilde(p)}") }
+            if at.path != p and operations.inside(at.path, p) and operations.is_dir_itself(p) { return self.fail("File to paste is an ancestor of the destination folder") }
+            append(pairs, [p, at.path == p or not at.dir ? path.dirname(at.path) : at.path])
+        }
+        return self.bring(pairs, {cut: cut, verb: cut ? "Move" : "Paste"}, proc(error, targets) {
+            if cut { self.let_go() }
+            if error != "" { return self.fail(error) }
+            if length(targets) == 0 { return none }
+            if length(targets) == 1 and not is_dir(targets[0]) { self.wb.editors.open(uris.of_path(targets[0]), {focus: false}) }
+            return self.x.show_file(targets[0], {})
+        })
+    }
+    # Copy or move things. pairs: [[path, folder it goes to], ...]; how: {cut, verb: for the name of the operation, replace: always ask before
+    # something is replaced, never take another name}. fn(error, where they are now)
+    proc bring(pairs: List, how: Dict, fn: Proc) {
+        alloc wb := self.wb
+        alloc way := self.setting("incrementalNaming") ?? "simple"
+        alloc cut := how.cut ?? false
+        alloc renames := not cut and way != "disabled" and not (how.replace ?? false)
+        alloc plan := []
+        alloc taken := {}
+        alloc there := []
+        for one in pairs {
+            alloc [p, folder] := one
+            alloc name := path.basename(p)
+            alloc to := path.join(folder, name)
+            if cut and to == p { continue }
+            loop renames and (operations.is_there(to) or has_key(taken, to)) {
+                name := naming.next_name(name, is_dir(p), way)
+                to := path.join(folder, name)
+            }
+            if to == p { continue }
+            taken[to] := true
+            alloc in_the_way := operations.is_there(to) and not operations.is_same(p, to)
+            if in_the_way { append(there, to) }
+            append(plan, {"from": p, to: to, over: in_the_way})
+        }
+        if length(plan) == 0 { return fn("", []) }
+        proc go(all) {
+            alloc list := [s for s in plan if all or not s.over]
+            if length(list) == 0 { return fn("", []) }
+            alloc froms := [s["from"] for s in list]
+            alloc label := f"{how.verb} {length(list) == 1 ? path.basename(list[0].to) : counted(froms)}"
+            alloc undo := self.setting("confirmUndo")
+            alloc steps := [cut ? {rename: uris.of_path(s["from"]), to: uris.of_path(s.to), overwrite: s.over} : {copy: uris.of_path(s["from"]), to: uris.of_path(s.to), overwrite: s.over} for s in list]
+            alloc doing := {Move: "Moving", Copy: "Copying", Paste: "Copying"}[how.verb] + label[length(how.verb):]
+            return self.operate(steps, label, {ask: undo == "verbose" or not cut and undo != "light", doing: doing}, proc(error) { return fn(error, [s.to for s in list]) })
+        }
+        if length(there) == 0 { return go(true) }
+        alloc says := length(there) == 1 ? f"A file or folder with the name '{path.basename(there[0])}' already exists in the destination folder. Do you want to replace it?" :
+            f"The following {length(there)} files and/or folders already exist in the destination folder. Do you want to replace them?"
+        return wb.ask(says, (length(there) == 1 ? "" : names_of(there) + "\n") + "This action is irreversible!", ["Replace"], proc(title) { return title == none ? fn("", []) : go(true) }, {kind: "warning", danger: true})
+    }
+
+    # --- with the mouse ---
+
+    proc load() {
+        alloc list := self.with_nested([i.path for i in self.x.chosen()])
+        if length(list) == 0 or self.x.field != none { return none }
+        return {kind: "paths", data: list, paths: list, text: length(list) == 1 ? path.basename(list[0]) : "" + length(list), icon: length(list) == 1 and is_dir(list[0]) ? "folder" : "file", "from": "explorer"}
+    }
+    # The folder that something goes to when it is let go over this row.
+    proc folder_at(part: Int): String {
+        alloc x := self.x
+        if length(x.folders()) == 0 { return "" }
+        if part < 0 or part >= length(x.flat) { return x.folders()[-1] }
+        alloc it := x.flat[part].item
+        if not it.dir { return path.dirname(it.path) }
+        alloc chain := it.chain ?? []
+        alloc k := length(chain) == 0 or x.win == none ? -1 : x.link_at(part, x.win.mouse[0])
+        return k >= 0 ? chain[k].path : (length(chain) > 0 ? chain[-1].path : it.path)
+    }
+    proc offer(load, part: Int, held: Int) {
+        if load.kind != "paths" { return "" }
+        alloc to := self.folder_at(part)
+        if to == "" { return "" }
+        self.x.over_folder := to
+        alloc name := path.basename(to)
+        if (load["from"] ?? "") != "explorer" { return f"Copy into {name}" }
+        if self.setting("enableDragAndDrop") == false { return "" }
+        alloc copy := (held & core.CTRL) != 0
+        alloc list := [p for p in load.data if p not in self.x.folders()]
+        if length(list) == 0 { return "" }
+        for p in list {
+            if p == to or not copy and path.dirname(p) == to or operations.inside(to, p) { return "" }
+        }
+        return [copy ? f"Copy into {name}" : f"Move into {name}", copy ? "copy" : "move"]
+    }
+    # Held over a folder for a while: it opens.
+    proc wait(part: Int) {
+        if part < 0 or part >= length(self.x.flat) { return none }
+        alloc it := self.x.flat[part].item
+        return it.dir and not self.x.is_open(it) ? self.x.fold(it, true) : none
+    }
+    proc take(load, part: Int, held: Int) {
+        alloc to := self.folder_at(part)
+        if to == "" { return none }
+        if (load["from"] ?? "") != "explorer" { return self.import_from(load.data, to) }
+        alloc copy := (held & core.CTRL) != 0
+        alloc list := distinct([p for p in load.data if p not in self.x.folders()])
+        proc go() {
+            return self.bring([[p, to] for p in list], {cut: not copy, verb: copy ? "Copy" : "Move"}, proc(error, targets) {
+                if error != "" { return self.fail(error) }
+                if copy { for p in targets { if not is_dir(p) { self.wb.editors.open(uris.of_path(p), {focus: p == targets[-1]}) } } }
+                return none
+            })
+        }
+        if copy or self.setting("confirmDragAndDrop") == false { return go() }
+        alloc one := length(list) == 1
+        return self.wb.ask(one ? f"Are you sure you want to move '{path.basename(list[0])}' into '{path.basename(to)}'?" : f"Are you sure you want to move the following {length(list)} files into '{path.basename(to)}'?", one ? "" : names_of(list), ["Move"], proc(title, off := false) {
+            if title == none { return none }
+            if off { self.keep("confirmDragAndDrop", false) }
+            return go()
+        }, {check: "Do not ask me again"})
+    }
+    # Files of other programs that were dropped here are copied. A folder on the folder that is open can also be opened beside it.
+    proc import_from(list: [String], to: String) {
+        proc copy() {
+            return self.bring([[p, to] for p in list], {verb: "Copy", replace: true}, proc(error, targets) {
+                if error != "" { return self.fail(error) }
+                if length(targets) == 1 and not is_dir(targets[0]) and self.setting("autoOpenDroppedFile") != false { self.wb.editors.open(uris.of_path(targets[0]), {focus: true}) }
+                return none
+            })
+        }
+        alloc dirs := [p for p in list if is_dir(p)]
+        if length(dirs) == 0 or to not in self.x.folders() or not has_key(self.wb, "set_folders") { return copy() }
+        alloc many := length(dirs) > 1
+        alloc add := many ? "Add Folders to Workspace" : "Add Folder to Workspace"
+        alloc name := path.basename(dirs[0])
+        return self.wb.ask(many ? "Do you want to copy the folders or add the folders to the workspace?" : f"Do you want to copy '{name}' or add '{name}' as a folder to the workspace?", "", [add, many ? "Copy Folders" : "Copy Folder"], proc(title) {
+            if title == none { return none }
+            if title != add { return copy() }
+            return self.wb.set_folders([*self.wb.folders, *[d for d in dirs if d not in self.wb.folders]])
+        }, {})
+    }
+
+    # --- the way back ---
+
+    proc undo() {
+        alloc last := self.wb.files.last_operation()
+        if last == none or self.setting("enableUndo") == false { return none }
+        proc go() { return self.wb.files.undo_operation(proc(error) { if error != "" { self.fail(error) } }) }
+        if not (last.ask ?? false) { return go() }
+        return self.wb.ask(f"Would you like to undo '{last.label}'?", "", ["Yes"], proc(title) { if title != none { go() } }, {cancel: "No"})
+    }
+    proc redo() {
+        if self.wb.files.next_operation() == none or self.setting("enableUndo") == false { return none }
+        return self.wb.files.redo_operation(proc(error) { if error != "" { self.fail(error) } })
+    }
+    # A folder with another name stays as open as it was.
+    proc moved(steps: List) {
+        alloc f := self.x.folded
+        for s in steps {
+            if not has_key(s, "rename") { continue }
+            alloc [a, b] := [uris.to_path(s.rename), uris.to_path(s.to)]
+            for id in dict_keys(f) { if type_of(id) == 4 and operations.inside(id, a) { f[b + id[length(a):]] := f[id] } }
+        }
+        return none
+    }
+}
