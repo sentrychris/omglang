@@ -862,7 +862,7 @@ as C structs, with their sizes checked.
 
 `core.omg` (values, memory, strings, lists, dicts, errors), `float.omg`
 (parsing and printing floats, x87 maths), `builtins.omg` (every
-`bi_*` and `rt_bi_init`), `ciphers.omg` (what `std/crypto` stands on), `coroutines.omg` (procs with a stack of their
+`bi_*` and `rt_bi_init`), `ciphers.omg` and `numbers.omg` (what `std/crypto` stands on), `coroutines.omg` (procs with a stack of their
 own that can stand still, for generators and tasks; the other back ends
 and the VM have theirs, [as told here](../engineering/2026-12-29-tasks.md)), and one system layer, `linux.omg` (with
 `macos.omg` on macOS) or `windows.omg` (`os_*` procs). They are joined (`runtime_parts` in `native-x64.omg`

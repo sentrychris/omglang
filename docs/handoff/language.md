@@ -220,7 +220,7 @@ The suites find less than these. Use them after every change to the compiler or 
 - `time_set` and `clock_adjust` change the clock of the machine. Try them only in a virtual one.
 - `omg` from before pull request 158 deletes from the root of the disk when `files.remove_tree`
   gets an empty path. Never run the tests of `std/files` with one.
-- `std/crypto` stands on `_omg_digest` and `_omg_cipher` ([ADR 123](../adr/0123-secrets-in-constant-steps.md)). A loop in
+- `std/crypto` stands on `_omg_digest`, `_omg_cipher` and `_omg_numbers` ([ADR 123](../adr/0123-secrets-in-constant-steps.md)). A loop in
   `src/backends/ciphers.omg` is written once for x86-64 and ARM with the steps of `kernels.omg`; test it in QEMU
   with `-cpu max` and `-cpu cortex-a53`, which has none of the special instructions, and compare it with OpenSSL
   (`CRYPTO_CASES=6000 LIBRARY=crypto tests/run.sh library`).

@@ -1,0 +1,309 @@
+# numbers.omg: arithmetic modulo a large odd number, for public keys. A part of the runtime for machine
+# code, in raw mode (docs/12-raw-mode.md); the loops are in src/backends/numbers.omg.
+#
+# _omg_numbers(what, context, data, from, count) is private to std/. A context is a small machine
+# of its own: a modulus and up to 256 registers with numbers below it. What a curve or RSA
+# computes is a row of steps, which the library writes down as bytes and which is done here in
+# one go, so that a call is paid once for some thousand products.
+#
+# `what` is one of these, plus 256 times the number of a register for 2 and 3:
+#
+#     1  `count` bytes of `data` are the modulus, the lowest first: whole words of 64 bits, 4, 6 or 9 of
+#        them or a multiple of 4 up to 128. It has to be odd, and more than 1. The context has
+#        96 + 24 * words bytes and 8 * words for each register. Register 0 is 2 to the power of all bits
+#        of the words from now on, for numbers that are longer than the modulus, and register 1 is 1. The others are 0.
+#     2  a register gets the number in `count` bytes, the lowest first, modulo the modulus: up to all its words
+#     3  and back: the lowest `count` bytes of the number, which is less than the modulus
+#     4  the bytes are steps, four each, [step, d, a, b]:
+#
+#        0  d := a * b            1  d := a, squared b times, once at least
+#        2  d := a + b            3  d := a - b
+#        4  d and a change places if b is 1, not if it is 0
+#        5  d := the register a + b, for b from 0 to 15
+#        6  d := a if b is 1, and stays if it is 0
+#
+# For 4, 5 and 6 b may be a secret: all that could be meant is read and written, whatever b is.
+# The steps and the numbers of registers are no secret.
+#
+# In the registers are Montgomery's numbers: x * R for x, where R is that same power of 2 (or another one, in JavaScript). So
+# what stands for R is R * R, which is also what a number is multiplied by when it goes in.
+#
+# In the context: how many words, v (see backends/numbers.omg), how many registers, bytes in a number; at 64 the modulus, room
+# to work in, and the registers.
+alloc NUM_WORDS := 0
+alloc NUM_V := 8
+alloc NUM_COUNT := 16
+alloc NUM_BYTES := 24
+alloc NUM_N := 64
+
+proc bi__omg_numbers(wt, what, st, state, dt, data, ft, from, ct, count) {
+    if wt != T_INT or st != T_BYTES or dt != T_BYTES or ft != T_INT or ct != T_INT {
+        return rt_type_error("_omg_numbers() expects (int, byte list, byte list, int, int)")
+    }
+    alloc n := __peek64(data + L_LEN)
+    alloc c := __peek64(state + L_ITEMS)
+    alloc room := __peek64(state + L_LEN)
+    alloc p := __peek64(data + L_ITEMS) + from
+    alloc op := what & 255
+    alloc r := what >> 8
+    alloc done := 0
+    if from >= 0 and count >= 0 and from <= n and count <= n - from {
+        if op == 1 { done := rt_num_begin(c, room, p, count) }
+        elif room > 192 and rt_num_whole(c, room) {
+            alloc size := __peek64(c + NUM_BYTES)
+            if op == 4 { done := count & 3 == 0 and rt_num_run(c, p, count >> 2) }
+            elif count <= size and r >= 0 and r < __peek64(c + NUM_COUNT) {
+                # Room to work in: the kernels use it too, but not before they have read this.
+                alloc at := rt_num_at(c, r)
+                alloc plain := rt_alloc(size)
+                __memset(plain, 0, size)
+                if op == 2 {
+                    __memcpy(plain, p, count)
+                    rt_num_times(c, at, plain, rt_num_at(c, 0))
+                    done := 1
+                } elif op == 3 {
+                    __poke64(plain, 1)
+                    rt_num_times(c, plain, at, plain)
+                    __memcpy(p, plain, count)
+                    done := 1
+                }
+                __memset(plain, 0, size)
+                rt_free(plain, size)
+            }
+        }
+    }
+    if done == 0 { return rt_throw("ValueError", "_omg_numbers(): this does not fit together") }
+    rt_tag := T_NONE
+    return 0
+}
+
+proc rt_num_at(c, r) { return c + NUM_N + 32 + (24 + 8 * r) * __peek64(c + NUM_WORDS) }
+
+# Does what is in the context fit its size?
+proc rt_num_whole(c, room) {
+    alloc k := __peek64(c + NUM_WORDS)
+    alloc count := __peek64(c + NUM_COUNT)
+    if k < 4 or k > 128 or count < 2 or count > 256 or __peek64(c + NUM_BYTES) != 8 * k { return 0 }
+    return room == 96 + (24 + 8 * count) * k
+}
+
+proc rt_num_begin(c, room, p, size) {
+    alloc k := size >> 3
+    if size & 7 or k > 128 or (k & 3 and k != 6 and k != 9) or k == 0 { return 0 }
+    if __peek64(p) & 1 == 0 { return 0 }
+    # More than 1
+    alloc any := __peek64(p) ^ 1
+    alloc i := 1
+    loop i < k {
+        any := any | __peek64(p + 8 * i)
+        i := i + 1
+    }
+    alloc count := (room - 96 - 24 * k) // (8 * k)
+    if any == 0 or count < 2 or count > 256 or room != 96 + (24 + 8 * count) * k { return 0 }
+    __memcpy(c + NUM_N, p, size)
+    __memset(c + NUM_N + size, 0, room - NUM_N - size)
+    __poke64(c + NUM_WORDS, k)
+    __poke64(c + NUM_COUNT, count)
+    __poke64(c + NUM_BYTES, size)
+    # n * v = -1: each turn has twice as many bits right.
+    alloc n0 := __peek64(c + NUM_N)
+    alloc v := n0
+    i := 0
+    loop i < 5 {
+        v := v * (2 - n0 * v)
+        i := i + 1
+    }
+    __poke64(c + NUM_V, 0 - v)
+    # 1 doubled as often as R has bits is R modulo n, which stands for 1: R - n, if n has all its bits. 64
+    # times more, and it stands for 2 ** 64, and that to the power k for R: so it is R * R.
+    alloc one := rt_num_at(c, 1)
+    alloc square := rt_num_at(c, 0)
+    i := 0
+    if __peek64(p + size - 8) < 0 {
+        alloc over := 1
+        loop i < size {
+            alloc x := (__peek64(p + i) ^ -1) + over
+            over := over & (x == 0)
+            __poke64(one + i, x)
+            i := i + 8
+        }
+    } else {
+        __poke64(one, 1)
+        loop i < 64 * k {
+            rt_num_plus(c, one, one, one)
+            i := i + 1
+        }
+    }
+    __memcpy(square, one, size)
+    i := 0
+    loop i < 64 {
+        rt_num_plus(c, square, square, square)
+        i := i + 1
+    }
+    # From the highest bit of k on
+    alloc first := rt_alloc(size)
+    __memcpy(first, square, size)
+    alloc bit := 128
+    loop bit > k { bit := bit >> 1 }
+    bit := bit >> 1
+    loop bit {
+        rt_num_times(c, square, square, square)
+        if k & bit { rt_num_times(c, square, square, first) }
+        bit := bit >> 1
+    }
+    rt_free(first, size)
+    return 1
+}
+
+proc rt_num_times(c, to, a, b) {
+    alloc k := __peek64(c + NUM_WORDS)
+    if k == 4 { __times_4(to, a, b, c) }
+    elif k == 6 { __times_6(to, a, b, c) }
+    elif k == 9 { __times_9(to, a, b, c) }
+    else { __times_any(to, a, b, c) }
+    return 0
+}
+
+proc rt_num_plus(c, to, a, b) {
+    alloc k := __peek64(c + NUM_WORDS)
+    if k == 4 { __plus_4(to, a, b, c) }
+    elif k == 6 { __plus_6(to, a, b, c) }
+    elif k == 9 { __plus_9(to, a, b, c) }
+    else {
+        # The sum, and the sum less n, behind the modulus
+        alloc n := c + NUM_N
+        alloc size := 8 * k
+        alloc sum := n + size
+        alloc over := 0
+        alloc under := 0
+        alloc i := 0
+        loop i < size {
+            alloc x := __peek64(a + i)
+            alloc s := x + __peek64(b + i)
+            alloc more := __ult(s, x)
+            s := s + over
+            over := more | __ult(s, over)
+            __poke64(sum + i, s)
+            alloc m := __peek64(n + i)
+            alloc d := s - m
+            alloc fewer := __ult(s, m)
+            alloc e := d - under
+            under := fewer | __ult(d, under)
+            __poke64(sum + size + i, e)
+            i := i + 8
+        }
+        # The sum itself, if it is less than n
+        alloc keep := 0 - (under & (over ^ 1))
+        i := 0
+        loop i < size {
+            alloc d := __peek64(sum + size + i)
+            __poke64(to + i, d ^ (d ^ __peek64(sum + i)) & keep)
+            i := i + 8
+        }
+    }
+    return 0
+}
+
+proc rt_num_minus(c, to, a, b) {
+    alloc k := __peek64(c + NUM_WORDS)
+    if k == 4 { __minus_4(to, a, b, c) }
+    elif k == 6 { __minus_6(to, a, b, c) }
+    elif k == 9 { __minus_9(to, a, b, c) }
+    else {
+        alloc n := c + NUM_N
+        alloc size := 8 * k
+        alloc diff := n + size
+        alloc under := 0
+        alloc i := 0
+        loop i < size {
+            alloc x := __peek64(a + i)
+            alloc y := __peek64(b + i)
+            alloc d := x - y
+            alloc fewer := __ult(x, y)
+            __poke64(diff + i, d - under)
+            under := fewer | __ult(d, under)
+            i := i + 8
+        }
+        alloc again := 0 - under
+        alloc over := 0
+        i := 0
+        loop i < size {
+            alloc x := __peek64(diff + i)
+            alloc s := x + (__peek64(n + i) & again)
+            alloc more := __ult(s, x)
+            s := s + over
+            over := more | __ult(s, over)
+            __poke64(to + i, s)
+            i := i + 8
+        }
+    }
+    return 0
+}
+
+proc rt_num_run(c, p, steps) {
+    alloc size := __peek64(c + NUM_BYTES)
+    alloc count := __peek64(c + NUM_COUNT)
+    alloc base := rt_num_at(c, 0)
+    alloc end := p + 4 * steps
+    loop p < end {
+        alloc step := __peek8(p)
+        alloc d := __peek8(p + 1)
+        alloc a := __peek8(p + 2)
+        alloc b := __peek8(p + 3)
+        p := p + 4
+        if d >= count or a >= count { return 0 }
+        d := base + d * size
+        if step == 5 {
+            if a + 16 > count or b > 15 { return 0 }
+            rt_num_pick(d, base + a * size, b, size)
+            continue
+        }
+        a := base + a * size
+        if step == 1 {
+            if b == 0 { return 0 }
+            rt_num_times(c, d, a, a)
+            b := b - 1
+            loop b {
+                rt_num_times(c, d, d, d)
+                b := b - 1
+            }
+        } elif step == 4 or step == 6 {
+            if b > 1 or step > 6 { return 0 }
+            alloc on := 0 - b
+            alloc back := step == 4 ? on : 0
+            alloc i := 0
+            loop i < size {
+                alloc x := __peek64(d + i)
+                alloc y := __peek64(a + i)
+                __poke64(d + i, x ^ (x ^ y) & on)
+                __poke64(a + i, y ^ (x ^ y) & back)
+                i := i + 8
+            }
+        } else {
+            if b >= count or step > 3 { return 0 }
+            b := base + b * size
+            if step == 0 { rt_num_times(c, d, a, b) }
+            elif step == 2 { rt_num_plus(c, d, a, b) }
+            else { rt_num_minus(c, d, a, b) }
+        }
+    }
+    return 1
+}
+
+# The register `which` of sixteen from `from` on. All are read.
+proc rt_num_pick(to, from, which, size) {
+    alloc i := 0
+    loop i < size {
+        alloc sum := 0
+        alloc r := 0
+        alloc at := from + i
+        loop r < 16 {
+            sum := sum | __peek64(at) & (((r ^ which) - 1) >> 63)
+            at := at + size
+            r := r + 1
+        }
+        __poke64(to + i, sum)
+        i := i + 8
+    }
+    return 0
+}
