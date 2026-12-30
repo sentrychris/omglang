@@ -99,30 +99,27 @@ section "Conformance: where errors are"
 
 PLACES=tests/places/errors.omg
 places_ways="" places_many=$("$OMG_NATIVE" "$PLACES" | tr -d '\r')
-# places_way NAME COMMAND...: all of them this way, beside the other ways.
+# places_way NAME COMMAND...: puts all of them on the list for this way.
 places_way() {
-    local dir="$CONF_DIR/places/$1" k
+    local dir="$CONF_DIR/places/$1" t=$'\t' k words
     places_ways="$places_ways $1"
     shift
-    mkdir -p "$dir"
-    for ((k = 0; k < places_many; k++)); do
-        "$@" "$k" > /dev/null 2> "$dir/$k"
-        echo "exit $?" >> "$dir/$k"
-    done &
+    words=$(printf '%s\t' "$@")
+    for ((k = 0; k < places_many; k++)); do echo "$dir/$k$t$words$k"; done >> "$CONF_DIR/places.list"
 }
 places_way interpreter "$OMG_NATIVE" --vm "$PLACES"
 [ "$(omg_default_target)" = c ] || places_way run "$OMG_NATIVE" "$PLACES"
-"$OMG_NATIVE" --build "$PLACES" "$CONF_DIR/places_aot" >/dev/null 2>&1
-places_way AOT "$CONF_DIR/places_aot"
+"$OMG_NATIVE" --build "$PLACES" "$CONF_DIR/places_aot${OMG_WINDOWS:+.exe}" >/dev/null 2>&1
+places_way AOT "$CONF_DIR/places_aot${OMG_WINDOWS:+.exe}"
 if [ "$(omg_default_target)" != c ] && [ -n "$(omg_c_compiler)" ]; then
-    "$OMG_NATIVE" --build --target c "$PLACES" "$CONF_DIR/places_c" >/dev/null 2>&1
-    places_way C "$CONF_DIR/places_c"
+    "$OMG_NATIVE" --build --target c "$PLACES" "$CONF_DIR/places_c${OMG_WINDOWS:+.exe}" >/dev/null 2>&1
+    places_way C "$CONF_DIR/places_c${OMG_WINDOWS:+.exe}"
 fi
 if command -v node >/dev/null 2>&1; then
     "$OMG_NATIVE" --emit-js "$PLACES" "$CONF_DIR/places.js" >/dev/null 2>&1
     places_way JavaScript node "$CONF_DIR/places.js"
 fi
-wait
+run_many "$CONF_DIR/places.list"
 # shellcheck disable=SC2086
 out=$("$OMG_NATIVE" tests/places/compare.omg "$PLACES" "$CONF_DIR/places" $places_ways 2>&1 | tr -d '\r')
 case "$out" in
