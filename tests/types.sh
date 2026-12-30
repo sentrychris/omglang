@@ -44,7 +44,8 @@ assert_eq "a wrong type makes --check fail" 1 $?
 types_work="$TMPDIR_TEST/check"
 for types_file in src/omg.omg tools/browser/browser.omg std/*.omg examples/*.omg tests/*/*_test.omg \
     $(find tools -name '*.omg' -not -path 'tools/os/kernel/*' -exec grep -lE '^main\(' {} +); do
-    case "$types_file" in tests/process/*) continue ;; esac
+    # The last one is there to use what will go away.
+    case "$types_file" in tests/process/* | tests/library/outdated_test.omg) continue ;; esac
     printf '%s\t%s\t--check\t%s\n' "$types_work/${types_file//\//-}" "$OMG_NATIVE" "$types_file"
 done > "$types_work.list"
 run_many "$types_work.list"
