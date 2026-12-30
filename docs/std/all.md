@@ -303,6 +303,20 @@ Letters of all scripts. [More](unicode.md)
 - [`unicode.sort_key(s: String, options: Dict := {}): String`](unicode.md#sort_key): A text that says where s belongs in that order: for two keys that were made with the same options, < and == say what compare() says of the texts.
 - [`unicode.sort(items: List, options: Dict := {}): List`](unicode.md#sort): A new list with the same items in the order of compare().
 
+## std/charset
+
+Text that is not UTF-8: files of older programs, mails, web pages. [More](charset.md)
+
+- [`charset.decode(b: List | String, name: String := "UTF-8", options: Dict := {}): String`](charset.md#decode): The text that bytes stand for in a character set.
+- [`charset.text(b: List | String, label: String := ""): String`](charset.md#text): The text of bytes of which a stranger says that they are `label`, as in the header of a mail or a web page.
+- [`charset.Decoder(name: String := "UTF-8", options: Dict := {})`](charset.md#decoder): Reads a text that comes in pieces, for files that do not fit into memory.
+- [`add(b: List | String): String`](charset.md#decoderadd): The text of the next bytes, as far as it can be told.
+- [`end(): String`](charset.md#decoderend): The rest of the text.
+- [`charset.encode(text: String, name: String := "UTF-8", options: Dict := {}): Bytes`](charset.md#encode): The bytes that stand for a text in a character set.
+- [`charset.guess(b: List | String, options: Dict := {}): String`](charset.md#guess): In which character set these bytes most likely are.
+- [`charset.name_of(label: String): String?`](charset.md#name_of): The name that this module has for a set, or `none` for one that is not known.
+- [`charset.names(): [String]`](charset.md#names): The names of all sets that are known.
+
 ## std/files
 
 Reading and writing files, and folders with everything in them. [More](files.md)
@@ -989,7 +1003,9 @@ Spread work over the processors of the machine. [More](workers.md)
 - [`ask(item)`](workers.md#crewask): What `work(item)` returns, done by one of the copies; waits until one is free.
 - [`map(items: List): List`](workers.md#crewmap): What `work` makes of each item, in their order.
 - [`close()`](workers.md#crewclose): The copies end; those that work do so when they are ready.
-- [`workers.copies(work: Proc | Dict, n: Int? := none)`](workers.md#copies): Does `work(i)` in several copies of this program at once, with 0, 1, 2 and so on for `i`: one for each processor, or `n` of them.
+- [`workers.listen(host: String, port: Int): Int`](workers.md#listen): The listening socket for this address, as `tcp_listen(host, port)` gives it.
+- [`workers.copies(work: Proc | Dict, n: Int? := none, options: Dict := {})`](workers.md#copies): Does `work(i)` in several copies of this program at once, with 0, 1, 2 and so on for `i`: one for each processor, or `n` of them.
+- [`workers.leaving(): Bool`](workers.md#leaving): Is this a copy that is to take no more work, since the program is to end or a later version does the work?
 
 ## std/ffi
 
