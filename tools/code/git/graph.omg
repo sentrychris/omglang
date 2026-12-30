@@ -1,0 +1,741 @@
+;;;omg
+
+# tools/code/git/graph.omg
+#
+# The view "Graph" of source control: the commits of a repository with the lines between them, what each has changed, and what can be done with them.
+#
+# Which branches it shows is up to the user: the one in use with the one it follows ("Auto"), all, or some. A commit opens to its files, as a list or a tree.
+# Lines and circles are in lanes.omg, where the commits come from is history.omg.
+
+import "std/path" as path
+import "../../draw/canvas.omg" as canvas
+import "../../lib/utf8.omg" as utf8
+import "../../ui/core.omg" as core
+import "../../ui/menus.omg" as menus
+import "../../ui/theme.omg" as theme
+import "../base/order.omg" as order
+import "../base/uri.omg" as uris
+import "../base/util.omg" as util
+import "../work/look.omg" as look
+import "../work/tree.omg" as tree
+import "blame.omg" as blame
+import "cards.omg" as cards
+import "commits.omg" as commits
+import "history.omg" as history
+import "lanes.omg" as lanes
+import "model.omg" as model
+
+alloc VIEW := "workbench.scm.history"
+alloc CONTAINER := "workbench.view.scm"
+alloc MENU := "scm/historyItem/context"
+
+# --- the names at a commit ------------------------------------------------------------------------------------------------------------
+
+# The references of a commit as they are shown: the first one that has a colour with its name, the others as signs with how many there are of each.
+proc badges(refs: [Dict], all: Bool): [Dict] {
+    alloc out := []
+    alloc list := refs[:]
+    if length(list) > 0 and list[0].color != none {
+        append(out, {icon: list[0].icon, count: 1, text: list[0].name, color: list[0].color})
+        list := list[1:]
+    }
+    for r in list {
+        if r.color == none and not all { continue }
+        alloc found := none
+        for b in out { if b.text == "" and b.icon == r.icon and b.color == r.color { found := b } }
+        if found == none { append(out, {icon: r.icon, count: 1, text: "", color: r.color}) } else { found.count += 1 }
+    }
+    return out
+}
+class Badges {
+    proc init(list: [Dict]) {
+        self.list := list
+        self.scale := 0
+        self.w := 0
+    }
+    # [[x, w], ...] from the left, and the width of all.
+    proc spots(): List {
+        alloc out := []
+        alloc x := 0
+        for b in self.list {
+            alloc w := theme.px(18)
+            if b.count > 1 { w += core.text_width(utf8.cps("" + b.count), "small") + theme.px(3) }
+            if b.text != "" { w += util.least(core.text_width(utf8.cps(b.text), "small"), theme.px(100)) + theme.px(6) }
+            append(out, [x, w])
+            x += w + theme.px(4)
+        }
+        self.w := util.most(0, x - theme.px(4))
+        return out
+    }
+    proc paint(x: Int, y: Int, h: Int, lit) {
+        alloc size := theme.px(18)
+        alloc top := y + (h - size) // 2
+        for i, s in self.spots() {
+            alloc b := self.list[i]
+            alloc ink := look.color(b.color == none ? "scmGraph.historyItemHoverDefaultLabelForeground" : "scmGraph.historyItemHoverLabelForeground")
+            canvas.round_rect(x + s[0], top, s[1], size, size // 2, 0, look.color(b.color == none ? "scmGraph.historyItemHoverDefaultLabelBackground" : b.color))
+            alloc at := x + s[0]
+            if b.count > 1 {
+                alloc n := utf8.cps("" + b.count)
+                core.text_in(n, "small", at + theme.px(5), top, theme.px(30), size, "start", ink)
+                at += core.text_width(n, "small") + theme.px(3)
+            }
+            look.sign(b.icon, at + theme.px(3), top + theme.px(3), theme.px(12), ink)
+            if b.text != "" { core.text_in(utf8.cps(b.text), "small", at + theme.px(18), top, s[1] - (at - x - s[0]) - theme.px(22), size, "start", ink) }
+        }
+        return none
+    }
+}
+# All of them with their names, in as many lines as it takes: for the card of a commit.
+class Names extends core.Widget {
+    alloc role := "text"
+    proc init(refs: [Dict]) {
+        super.init()
+        self.refs := refs
+        self.name := list_join([r.name for r in refs], ", ")
+        self.list := [Badges([{icon: r.icon, count: 1, text: r.name, color: r.color}]) for r in refs]
+    }
+    proc spots(w: Int): List {
+        alloc out := []
+        alloc x := 0
+        alloc y := 0
+        for b in self.list {
+            b.spots()
+            if x > 0 and x + b.w > w {
+                x := 0
+                y += theme.px(22)
+            }
+            append(out, [x, y])
+            x += b.w + theme.px(4)
+        }
+        return out
+    }
+    proc natural(most: Int): Int {
+        alloc w := 0
+        for b in self.list {
+            b.spots()
+            w += b.w + theme.px(4)
+        }
+        return util.least(w, most)
+    }
+    proc tall(w: Int): [Int] {
+        alloc s := self.spots(w)
+        alloc h := (length(s) == 0 ? 0 : s[-1][1]) + theme.px(20)
+        return [h, h]
+    }
+    proc paint() {
+        for i, s in self.spots(self.w) { self.list[i].paint(self.x + s[0], self.y + s[1], theme.px(20), false) }
+        return none
+    }
+}
+
+# --- the view -------------------------------------------------------------------------------------------------------------------------
+
+class Graph extends tree.Tree {
+    alloc guides := "none"
+    alloc many := false
+    alloc picked_key := ""             # the repository that was chosen, "" for the one in use
+    alloc hold := none                 # the one that is shown
+    alloc list := []                   # its commits, as far as they are here
+    alloc more := false                # are there older ones?
+    alloc rows := []                   # as lanes.rows gives them
+    alloc shared := ""                 # the last commit that the branch and its remote have in common
+    alloc shown_refs := []             # what is shown of its branches and tags
+    alloc asking := false
+    alloc turn := 0
+    alloc files := {}                  # row -> its files, once they were asked for
+    alloc push := 0                    # how far the row that is being drawn begins to the right
+    alloc outdated := false
+    proc init(wb, orders) {
+        super.init("Source Control Graph")
+        self.wb := wb
+        self.o := orders
+        self.services := wb
+        self.menu_id := MENU
+        alloc kept := wb.storage.of_folder
+        self.filters := kept.get("scm.graph.filters", {})
+        self.mode := kept.get("scm.graph.mode", wb.settings.get("scm.defaultViewMode") == "tree" ? "tree" : "list")
+        self.cards := cards.Cards(wb, self, proc(i, give) { return self.card(i, give) })
+        self.on_open.on(proc(e) {
+            if e.item.what == "more" { return self.load_more() }
+            return e.item.what == "change" ? self.open_change(e.item, {preview: e.preview, focus: e.focus, side: e.side}) : none
+        })
+        self.args_of := proc(item, items) { return item == none ? none : self.about(item) }
+        self.soon := util.Later(wb.win, 100, proc() { return self.renew() })
+        wb.git.on_change.on(proc(h) { return h == none or self.hold == none or h.top == self.hold.top ? self.look() : none })
+        wb.scm.on_active.on(proc(s) { return self.look() })
+        wb.views.on_show.on(proc(id) { return id == VIEW ? self.look() : none })
+        wb.settings.on_change.on(proc(e) {
+            if e.affects("scm.graph") { self.show() }
+            if e.affects("scm.compactFolders") {
+                self.files := {}
+                self.show()
+            }
+        })
+        # "3 days ago" is not in the rows, so nothing has to be drawn again by itself
+        self.tell()
+    }
+    proc is_seen(): Bool { return self.wb.views.is_shown(VIEW) }
+    # The repository it is about: that which was chosen, or the one in use.
+    proc hold_now() {
+        for h in self.wb.git.holds { if h.top == self.picked_key { return h } }
+        return self.wb.git.active()
+    }
+    proc said_of(): String { return self.outdated ? "Outdated" : "" }
+    proc page_size(): Int { return util.most(1, util.least(1000, self.wb.settings.get("scm.graph.pageSize") ?? 50)) }
+
+    # --- what is shown ---
+
+    proc filter() { return self.hold == none ? "auto" : self.filters[self.hold.top] ?? "auto" }
+    proc set_filter(what) {
+        if what == "auto" { dict_delete(self.filters, self.hold.top) } else { self.filters[self.hold.top] := what }
+        self.wb.storage.of_folder.set("scm.graph.filters", self.filters)
+        self.list := []
+        return self.renew()
+    }
+    # The references that are shown now.
+    proc chosen_refs(y): [Dict] {
+        alloc what := self.filter()
+        if what == "all" { return y.all }
+        if what != "auto" {
+            alloc some := [r for r in y.all if r.id in what]
+            if length(some) > 0 { return some }
+            dict_delete(self.filters, self.hold.top)
+        }
+        return [r for r in [y.current, y.remote, y.base] if r != none]
+    }
+    proc tell() {
+        alloc wb := self.wb
+        alloc y := self.hold == none ? none : self.hold.history
+        wb.context.set("scmHistoryViewMode", self.mode)
+        wb.context.set("scmCurrentHistoryItemRefHasRemote", y != none and y.remote != none)
+        wb.context.set("scmCurrentHistoryItemRefHasBase", y != none and y.base != none)
+        wb.context.set("scmHistoryItemCount", length(self.rows))
+        alloc what := self.filter()
+        wb.context.set("scmCurrentHistoryItemRefInFilter", y != none and y.current != none and (what in ["all", "auto"] or y.current.id in what))
+        if self.up != none { self.up.damage() }
+        return none
+    }
+
+    # --- asking ---
+
+    # Something has happened in a repository: is anything different for this view?
+    proc look() {
+        if not self.is_seen() { return none }
+        alloc h := self.hold_now()
+        if h == none or self.hold == none or h.top != self.hold.top {
+            self.hold := h
+            return self.renew()
+        }
+        if not h.r.known { return none }
+        alloc quiet := h.by_itself
+        h.by_itself := false
+        return history.of(h).update(proc(other) {
+            if self.hold == none or self.hold.top != h.top or other == "" { return none }
+            # what comes by itself while somebody reads further down does not take the rows away
+            if other == "refs" and self.top > 0 and quiet {
+                self.outdated := true
+                return self.tell()
+            }
+            return self.soon.call()
+        })
+    }
+    proc renew() {
+        alloc h := self.hold_now()
+        alloc other := self.hold == none or h == none or self.hold.top != h.top
+        self.hold := h
+        self.outdated := false
+        self.turn += 1
+        self.soon.stop()
+        self.cards.hide()
+        if h == none or not h.r.known {
+            self.list := []
+            self.rows := []
+            self.more := false
+            return self.show()
+        }
+        if other or length(self.list) == 0 {
+            self.list := []
+            self.rows := []
+            self.empty := ""
+        }
+        alloc turn := self.turn
+        alloc y := history.of(h)
+        self.asking := true
+        return y.update(proc(x) {
+            if turn != self.turn { return none }
+            self.shown_refs := self.chosen_refs(y)
+            alloc shared := ""
+            if y.current != none and y.remote != none and y.current.revision != y.remote.revision {
+                return y.ancestor(y.current.revision, y.remote.revision, proc(id) { return turn == self.turn ? self.fetch(y, turn, id) : none })
+            }
+            return self.fetch(y, turn, y.remote == none or y.current == none ? "" : y.current.revision)
+        })
+    }
+    proc fetch(y, turn: Int, shared: String) {
+        self.shared := shared
+        if y.current == none or length(self.shown_refs) == 0 {
+            self.asking := false
+            self.list := []
+            return self.show()
+        }
+        # so many as there were, so that nobody loses their place
+        alloc most := util.most(self.page_size(), util.least(1000, length(self.list)))
+        return y.log(self.revisions(), 0, most + 1, proc(list, r) {
+            if turn != self.turn { return none }
+            self.asking := false
+            alloc head := length(self.list) == 0 ? "" : self.list[0].id
+            self.list := (list ?? [])[:most]
+            self.more := length(list ?? []) > most
+            self.show()
+            if length(self.list) > 0 and self.list[0].id != head { self.roll_to(0) }
+            return none
+        })
+    }
+    proc revisions(): [String] {
+        alloc out := []
+        alloc seen := {}
+        for r in self.shown_refs {
+            if has_key(seen, r.revision) { continue }
+            seen[r.revision] := true
+            append(out, r.revision)
+        }
+        return out
+    }
+    # Older ones, until a certain commit is among them when `until` is not "".
+    proc load_more(until: String := "", fn: Proc? := none) {
+        if self.asking or not self.more or self.hold == none { return none }
+        self.asking := true
+        alloc turn := self.turn
+        alloc most := self.page_size()
+        return history.of(self.hold).log(self.revisions(), length(self.list), most + 1, proc(list, r) {
+            if turn != self.turn { return none }
+            self.asking := false
+            self.list := [*self.list, *(list ?? [])[:most]]
+            self.more := length(list ?? []) > most
+            alloc found := until == "" or length([c for c in list ?? [] if c.id == until]) > 0
+            if not found and self.more { return self.load_more(until, fn) }
+            self.show()
+            return fn == none ? none : fn()
+        })
+    }
+
+    # --- the rows ---
+
+    proc show() {
+        alloc wb := self.wb
+        alloc y := self.hold == none ? none : self.hold.history
+        alloc set := proc(id) { return wb.settings.get("scm.graph." + id) }
+        if y == none or length(self.list) == 0 { self.rows := [] } else {
+            alloc ids := {}
+            for r in self.shown_refs { ids[r.id] := true }
+            self.rows := lanes.rows(self.list, {
+                colors: y.colors(self.shown_refs), current: y.current, remote: y.remote, base: y.base, ancestor: self.shared,
+                incoming: set("showIncomingChanges") != false and y.remote != none and has_key(ids, y.remote.id), outgoing: set("showOutgoingChanges") != false and y.current != none and has_key(ids, y.current.id)
+            })
+        }
+        alloc out := []
+        alloc all := set("badges") == "all"
+        for r2 in self.rows { append(out, self.item(r2, all)) }
+        if self.more and length(out) > 0 { append(out, {id: "more", what: "more", text: "Load More...", icon: "fold-down", color: "textLink.foreground", ink: look.c["textLink.foreground"], row: self.rows[-1], tip: "", kids: none, context: {}}) }
+        self.empty := length(out) > 0 or self.asking ? "" : (self.hold == none ? "" : (self.hold.r.oid == "" ? "There are no commits yet." : ""))
+        self.tell()
+        return self.set_items(out)
+    }
+    alloc actions_ := {}
+    proc buttons_for(menu: String): [Dict] {
+        alloc wb := self.wb
+        return [{icon: it.icon, tip: it.title, run: proc(item) { return wb.commands.run(it.command, self.about(item)) }} for it in wb.menus.inline(menu, {scmProvider: "git"})]
+    }
+    proc item(row: Dict, all: Bool): Dict {
+        alloc c := row.commit
+        alloc b := Badges(badges(c.refs, all))
+        b.spots()
+        return {
+            id: "c:" + c.id, what: "commit", row: row, text: c.subject, detail: c.author, icon: "", bold: row.kind == "head", quiet: true, tip: "", kids: proc(item, fn) { return self.files_of(item, fn) }, tail: {w: b.w, paint: proc(x, y, h, lit) { return b.paint(x, y, h, lit) }},
+            context: {scmProvider: "git", scmHistoryItem: c.id}, actions: self.buttons_for(MENU)
+        }
+    }
+    # What a command of a row is about: [repository, commit], and the file.
+    proc about(item: Dict): List { return item.what == "change" ? [self.hold, item.row.commit, item.file] : (item.what == "commit" ? [self.hold, item.row.commit] : [self.hold]) }
+    # The two commits that a row stands between, "" for nothing before the first one: [from, to]
+    proc between(row: Dict): [String] {
+        alloc y := self.hold.history
+        if row.kind == "incoming" { return [self.shared, y.remote.revision] }
+        if row.kind == "outgoing" { return [self.shared, y.current.revision] }
+        alloc p := row.commit.parents
+        return [length(p) == 0 ? "" : (p[0] == lanes.INCOMING ? self.shared : p[0]), row.commit.id]
+    }
+    proc files_of(item: Dict, fn: Proc) {
+        alloc key := item.id
+        alloc ends := self.between(item.row)
+        if has_key(self.files, key) and self.files[key][0] == ends { return fn(self.as_rows(item, self.files[key][1])) }
+        alloc turn := self.turn
+        return self.hold.r.between(ends[0], ends[1], proc(list, r) {
+            if list == none { return self.wb.notify.error(f"The changes of this commit could not be read: {r.stderr}", []) }
+            self.files[key] := [ends, list]
+            return fn(self.as_rows(item, list))
+        })
+    }
+    proc as_rows(item: Dict, list: [Dict]): [Dict] {
+        alloc wb := self.wb
+        alloc h := self.hold
+        alloc ends := self.between(item.row)
+        alloc tree_ := self.mode == "tree"
+        alloc actions := self.buttons_for("scm/historyItemChange/context")
+        proc one(f, inside) {
+            alloc p := h.r.whole(f.path)
+            alloc k := model.KINDS[f.kind]
+            alloc folder := path.dirname(f.path)
+            return {
+                id: item.id + "|" + f.path, what: "change", row: item.row, file: {**f, whole: p, was: f.from == "" ? p : h.r.whole(f.from), before: ends[0], after: ends[1]}, text: path.basename(f.path), detail: inside or folder in ["", "."] ? "" : folder, icon: sign(wb, p, false),
+                badge: k[0], badge_color: look.c[model.color_of(f.kind)] ?? none, strike: k[3], tip: (f.from == "" ? f.path : f"{f.from} → {f.path}") + " • " + k[1] + (f.binary ? "" : f" • +{f.insertions} -{f.deletions}"), kids: none, context: {scmProvider: "git", resource: uris.of_path(p)}, actions: actions
+            }
+        }
+        if not tree_ { return [one(f, false) for f in order.sorted(list, proc(a, b) { return order.paths(a.path, b.path) })] }
+        alloc top := {kids: [], by: {}, name: "", path: ""}
+        for f in list {
+            alloc at := top
+            alloc parts := path.split_parts(f.path)
+            for name in parts[:length(parts) - 1] {
+                if not has_key(at.by, name) { at.by[name] := {kids: [], by: {}, name: name, path: at.path == "" ? name : at.path + "/" + name} }
+                at := at.by[name]
+            }
+            append(at.kids, f)
+        }
+        alloc compact := wb.settings.get("scm.compactFolders") != false
+        proc made(node) {
+            alloc out := []
+            for name in order.sorted(dict_keys(node.by), order.names) {
+                alloc d := node.by[name]
+                alloc text := name
+                loop compact and length(d.kids) == 0 and length(dict_keys(d.by)) == 1 {
+                    d := d.by[dict_keys(d.by)[0]]
+                    text += "/" + d.name
+                }
+                append(out, {id: item.id + "|" + d.path + "/", what: "folder", row: item.row, text: text, icon: sign(wb, h.r.whole(d.path), true), kids: made(d), open: true, tip: d.path, context: {}})
+            }
+            for f2 in order.sorted(node.kids, proc(a, b) { return order.names(path.basename(a.path), path.basename(b.path)) }) { append(out, one(f2, true)) }
+            return out
+        }
+        return made(top)
+    }
+    # The commit as people call it: its number, or what a row says that is none.
+    proc called(row: Dict): String { return row.kind in ["incoming", "outgoing"] ? row.commit.subject : self.o.short(row.commit.id) }
+    proc open_change(item: Dict, how: Dict) {
+        alloc f := item.file
+        alloc left := model.uri_of(f.was, f.before)
+        alloc right := model.uri_of(f.whole, f.after)
+        if f.kind == "index-added" { return self.wb.editors.open(right, how) }
+        if f.kind == "deleted" { return self.wb.editors.open(left, how) }
+        return self.wb.commands.run("vscode.diff", [left, right, f"{path.basename(f.was)} ({self.o.short(f.before)}) ↔ {path.basename(f.whole)} ({self.called(item.row)})", how])
+    }
+    proc set_mode(mode: String) {
+        self.mode := mode
+        self.wb.storage.of_folder.set("scm.graph.mode", mode)
+        return self.show()
+    }
+    # Go to the commit that is checked out.
+    proc go_to_head() {
+        if self.hold == none { return none }
+        alloc y := self.hold.history
+        if y == none or y.current == none { return none }
+        proc go() {
+            alloc i := self.find("c:" + y.current.revision)
+            if i < 0 { return false }
+            self.set_at(i)
+            self.roll_to(util.most(0, i * theme.px(self.row) - self.h_of_view() // 2))
+            return true
+        }
+        return go() or not self.more ? none : self.load_more(y.current.revision, go)
+    }
+    proc h_of_view(): Int { return self.view()[3] }
+
+    # --- the card of a commit ---
+
+    proc card_row(): Int { return self.at }
+    proc card(i: Int, give: Proc) {
+        if i < 0 or i >= length(self.flat) { return give(none) }
+        alloc it := self.flat[i].item
+        if it.what != "commit" or it.row.kind in ["incoming", "outgoing"] { return give(none) }
+        alloc h := self.hold
+        alloc c := it.row.commit
+        return self.wb.git.blame.whole(h, c.id, proc(full, site) {
+            alloc runs := []
+            alloc links := commits.links(blame.rows_of(self.wb, h, c, site, []), runs)
+            return give([commits.card(self.wb, c, []), *(length(c.refs) > 0 ? [Names(c.refs)] : []), commits.written(self.wb, [{markdown: links}], runs)])
+        })
+    }
+
+    # --- the mouse and the keyboard ---
+
+    # Where the names of a row begin: behind the lines.
+    proc aim(i: Int) {
+        self.push := 0
+        if i < 0 or i >= length(self.flat) { return none }
+        alloc it := self.flat[i].item
+        alloc wide := it.what == "commit" ? theme.px(lanes.wide(it.row)) : theme.px(lanes.STEP * (length(it.row.outs) + 1))
+        self.push := wide - (it.what == "commit" or it.what == "more" ? theme.px(20) : theme.px(self.mode == "tree" ? 8 : 24))
+        return none
+    }
+    proc level_x(depth: Int): Int { return super.level_x(depth) + self.push }
+    proc text_x(i: Int): Int {
+        self.aim(i)
+        return super.text_x(i)
+    }
+    proc press(x, y, button, clicks, held) {
+        self.cards.hide()
+        self.aim(self.under(x, y))
+        return super.press(x, y, button, clicks, held)
+    }
+    proc moved(x, y) {
+        alloc i := self.under(x, y)
+        self.aim(i)
+        super.moved(x, y)
+        # over its buttons their names are told
+        return self.cards.over(self.tip == "" ? i : -1)
+    }
+    proc leave() {
+        self.cards.away()
+        return super.leave()
+    }
+    proc wheel(turn, x, y) {
+        self.cards.hide()
+        return super.wheel(turn, x, y)
+    }
+    proc key(name, held) {
+        self.cards.hide()
+        return super.key(name, held)
+    }
+    proc menu_at(x, y) {
+        self.cards.hide()
+        alloc i := y < 0 ? self.at : self.under(x, y)
+        alloc it := i < 0 ? none : self.flat[i].item
+        self.menu_id := it == none or it.what in ["more", "folder"] or it.what == "commit" and it.row.kind in ["incoming", "outgoing"] ? "" : (it.what == "change" ? "scm/historyItemChange/context" : MENU)
+        self.menu_refs := it != none and it.what == "commit" ? it.row.commit.refs : []
+        if self.menu_id == "" { return none }
+        return super.menu_at(x, y)
+    }
+    alloc menu_refs := []
+
+    # --- drawing ---
+
+    proc paint_row(k: Int, y: Int, h: Int, here: Bool) {
+        alloc it := self.flat[k].item
+        self.aim(k)
+        super.paint_row(k, y, h, here)
+        alloc x := self.x + theme.px(2)
+        if it.what == "commit" {
+            alloc chosen := self.is_picked(k)
+            alloc ground := chosen ? look.c[here ? "list.activeSelectionBackground" : "list.inactiveSelectionBackground"] : (k == self.hot_row ? look.c["list.hoverBackground"] : look.color(self.background))
+            ground := over(look.color(self.background), ground)
+            lanes.paint(it.row, x, y, h, {ground: ground, open: self.is_open(it)})
+        } else { lanes.paint_through(it.row, x, y, h) }
+        return none
+    }
+    # The last row asks for more when it comes in sight.
+    proc paint() {
+        super.paint()
+        alloc n := length(self.flat)
+        if n == 0 or self.flat[-1].item.id != "more" or self.asking or self.waits or self.wb.settings.get("scm.graph.pageOnScroll") == false or self.row_y(n - 1) >= self.y + self.h { return none }
+        self.waits := true
+        self.wb.win.after(0, proc() {
+            self.waits := false
+            return self.load_more()
+        })
+        return none
+    }
+    alloc waits := false
+}
+# A colour that lets something through, on another one.
+proc over(below: Int, above: Int): Int {
+    alloc a := above >> 24 & 0xFF
+    if a == 0xFF { return above }
+    alloc out := 0xFF
+    for at in [16, 8, 0] { out := out << 8 | ((above >> at & 0xFF) * a + (below >> at & 0xFF) * (0xFF - a) + 127) // 0xFF }
+    return out
+}
+proc sign(wb, p: String, folder: Bool) {
+    if has_key(wb, "icons") {
+        alloc fn := wb.icons.of(p, folder ? {dir: true, open: true} : {dir: false})
+        if fn != none { return fn }
+    }
+    return folder ? "" : (wb.settings.get("workbench.iconTheme") == none and has_key(wb, "icons") ? "" : "file")
+}
+
+# --- its commands ---------------------------------------------------------------------------------------------------------------------
+
+proc add(o) {
+    alloc wb := o.wb
+    alloc box := {view: none}
+    alloc s := wb.settings
+    s.define("scm.graph.pageSize", {type: "number", default: 50, minimum: 1, maximum: 1000, description: "So many commits are shown in the Source Control Graph at first, and with each \"Load More\"."})
+    s.define("scm.graph.pageOnScroll", {type: "boolean", default: true, description: "Older commits come by themselves when the end of the graph is in sight."})
+    s.define("scm.graph.badges", {type: "string", enum: ["all", "filter"], enum_descriptions: ["Those of all branches and tags.", "Only those of the branches and tags that the graph is asked to show."], default: "filter", description: "Which names of branches and tags are shown at the commits of the Source Control Graph."})
+    s.define("scm.graph.showIncomingChanges", {type: "boolean", default: true, description: "A row of the Source Control Graph for what the remote branch has and the branch here has not."})
+    s.define("scm.graph.showOutgoingChanges", {type: "boolean", default: true, description: "A row of the Source Control Graph for what the branch here has and the remote branch has not."})
+    wb.context.set("scm.historyProviderCount", 0)
+    wb.git.on_change.on(proc(h) { return wb.context.set("scm.historyProviderCount", length(wb.git.holds)) })
+    wb.views.add({id: VIEW, container: CONTAINER, title: "Graph", order: 2, weight: 1, when: "scm.historyProviderCount > 0", make: proc(w) {
+        box.view := Graph(w, o)
+        return box.view
+    }, said: proc() { return box.view == none ? "" : box.view.said_of() }})
+    alloc view := proc() { return wb.views.widget(VIEW) }
+    proc cmd(id, title, icon, how, fn) {
+        wb.menus.add("commandPalette", {command: "workbench.scm.action.graph." + id, when: "false"})
+        return wb.commands.add("workbench.scm.action.graph." + id, {title: title, category: "Source Control", icon: icon, run: proc(args) { return fn(view(), args) }, **how})
+    }
+    alloc here := f"view == {VIEW}"
+    proc button(id, group, more) { return wb.menus.add("view/title", {command: "workbench.scm.action.graph." + id, group: group, when: here, **more}) }
+
+    cmd("pickRepository", "Repository Picker", "repo", {}, proc(v, args) {
+        return wb.quick.pick([{text: "Auto", detail: "Show the source control graph for the active repository", key: ""}, {kind: "line", text: ""}, *[{text: h.r.name(), detail: h.top, icon: "repo", key: h.top} for h in wb.git.holds]], {hint: "Select the repository to view, type to filter all repositories", sort: false}, proc(it) {
+            if it == none { return none }
+            v.picked_key := it.key
+            return v.renew()
+        })
+    })
+    wb.menus.add("view/title", {command: "workbench.scm.action.graph.pickRepository", group: "navigation@0", when: here + " && scm.providerCount > 1", label: proc() {
+        alloc h := view().hold
+        return h == none ? none : {text: h.r.name(), icon: "repo", ink: none, tip: h.top, run: proc() { return wb.commands.run("workbench.scm.action.graph.pickRepository", none) }}
+    }})
+    cmd("pickHistoryItemRefs", "History Item Reference Picker", "git-branch", {}, proc(v, args) { return v.hold == none ? none : pick_refs(wb, v) })
+    wb.menus.add("view/title", {command: "workbench.scm.action.graph.pickHistoryItemRefs", group: "navigation@1", when: here + " && scmHistoryItemCount != 0", label: proc() {
+        alloc v := view()
+        if v.hold == none or v.hold.history == none { return none }
+        alloc what := v.filter()
+        alloc names := [r.name for r in v.shown_refs]
+        return {text: what == "all" ? "All" : (what == "auto" ? "Auto" : (length(names) == 1 ? names[0] : f"{length(names)} Items")), icon: "git-branch", ink: none, tip: what == "all" ? "All history item references" : list_join(names, ", "),
+            run: proc() { return wb.commands.run("workbench.scm.action.graph.pickHistoryItemRefs", none) }}
+    }})
+    cmd("revealCurrentHistoryItem", "Go to Current History Item", "target", {when: "scmHistoryItemCount != 0 && scmCurrentHistoryItemRefInFilter"}, proc(v, args) { return v.go_to_head() })
+    button("revealCurrentHistoryItem", "navigation@2", {})
+    cmd("refresh", "Refresh", "refresh", {}, proc(v, args) {
+        v.list := []
+        if v.hold != none { v.hold.r.refresh() }
+        v.files := {}
+        return v.renew()
+    })
+    button("refresh", "navigation@1000", {})
+    cmd("setListViewMode", "View as List", "list-flat", {}, proc(v, args) { return v.set_mode("list") })
+    cmd("setTreeViewMode", "View as Tree", "list-tree", {}, proc(v, args) { return v.set_mode("tree") })
+    button("setListViewMode", "9_viewmode@1", {checked: "scmHistoryViewMode == list"})
+    button("setTreeViewMode", "9_viewmode@2", {checked: "scmHistoryViewMode == tree"})
+    # [repository, commit]
+    cmd("viewChanges", "Open Changes", "diff-multiple", {}, proc(v, args) {
+        alloc c := args[1]
+        alloc y := args[0].history
+        if c.id == lanes.INCOMING { return o.view_range(args[0], f"{c.subject} - {y.current.name} ↔ {y.remote.name}", v.shared, y.remote.revision) }
+        if c.id == lanes.OUTGOING { return o.view_range(args[0], f"{c.subject} - {y.remote.name} ↔ {y.current.name}", v.shared, y.current.revision) }
+        return o.view_commit(args[0], c.id, "", -1, {preview: true})
+    })
+    wb.menus.add(MENU, {command: "workbench.scm.action.graph.viewChanges", group: "inline@1"})
+    wb.menus.add(MENU, {command: "workbench.scm.action.graph.viewChanges", group: "0_view@1"})
+    # [repository, commit, file]
+    cmd("openFile", "Open File", "go-to-file", {}, proc(v, args) { return args[2].kind == "deleted" ? wb.notify.info("The file is not there any more in this commit.", []) : wb.editors.open(model.uri_of(args[2].whole, args[2].after), {preview: true}) })
+    wb.menus.add("scm/historyItemChange/context", {command: "workbench.scm.action.graph.openFile", group: "inline@1"})
+    wb.menus.add("scm/historyItemChange/context", {command: "workbench.scm.action.graph.openFile", group: "0_view@1"})
+
+    # --- the commands of git for a commit: [repository, commit], and the reference ---
+
+    alloc made := o.made
+    alloc called := proc(c) { return o.short(c.id) }
+    proc ref_of(h, id) {
+        for r in h.history.all {
+            if r.id != id { continue }
+            alloc remote := ""
+            if id[:13] == "refs/remotes/" { for m in h.r.remotes { if r.name[:length(m.name) + 1] == m.name + "/" and length(m.name) > length(remote) { remote := m.name } } }
+            return {type: id[:11] == "refs/heads/" ? "head" : (remote != "" ? "remote" : "tag"), name: r.name, remote: remote, commit: r.revision, current: h.history.current != none and h.history.current.id == id}
+        }
+        return none
+    }
+    made["git.graph.checkout"] := proc(args) {
+        alloc ref := ref_of(args[0], args[2])
+        return ref == none ? none : o.go_to(args[0], ref, false)
+    }
+    made["git.graph.checkoutDetached"] := proc(args) { return o.go_to(args[0], {type: "", name: args[1].id, commit: args[1].id}, true) }
+    made["git.graph.deleteBranch"] := proc(args) {
+        alloc h := args[0]
+        alloc ref := ref_of(h, args[2])
+        if ref == none { return none }
+        if h.history.remote != none and h.history.remote.id == args[2] { return wb.notify.info("The remote branch of the active branch cannot be deleted.", []) }
+        return o.delete_branch(h, ref)
+    }
+    made["git.graph.deleteTag"] := proc(args) {
+        alloc ref := ref_of(args[0], args[2])
+        return ref == none ? none : args[0].r.delete_tag(ref.name, o.told())
+    }
+    made["git.graph.cherryPick"] := proc(args) { return args[0].r.cherry_pick(args[1].id, o.told()) }
+    proc against(id, field) {
+        made[id] := proc(args) {
+            alloc x := args[0].history[field]
+            return x == none ? none : o.view_between(args[0], {id: x.revision, name: x.name}, {id: args[1].id, name: called(args[1])})
+        }
+        return none
+    }
+    against("git.graph.compareWithRemote", "remote")
+    against("git.graph.compareWithMergeBase", "base")
+    made["git.graph.compareRef"] := proc(args) {
+        return o.pick_ref(args[0], ["head", "remote", "tag"], {hint: "Select a reference to compare with"}, proc(it) { return o.view_between(args[0], {id: it.ref.commit, name: it.ref.name}, {id: args[1].id, name: called(args[1])}) })
+    }
+    made["git.copyCommitId"] := proc(args) { return type_of(args) != 5 or length(args) < 2 ? none : wb.win.copy(args[1].id) }
+    made["git.copyCommitMessage"] := proc(args) { return type_of(args) != 5 or length(args) < 2 ? none : wb.win.copy(args[1].message) }
+    # The names of the branches and tags of a commit, each with what can be done with it.
+    proc for_refs(command, title, group, fits) {
+        return wb.menus.add(MENU, {group: group, when: "!operationInProgress", items: proc() {
+            alloc v := view()
+            alloc c := v.current().row.commit
+            alloc h := v.hold
+            alloc list := []
+            alloc last := ""
+            for r in v.menu_refs {
+                if not fits(r.id) { continue }
+                if last != "" and last != r.category { append(list, menus.line()) }
+                last := r.category
+                append(list, menus.item(r.name, "", proc() { return wb.commands.run(command, [h, c, r.id]) }))
+            }
+            return length(list) == 0 ? [] : [menus.more(title, list)]
+        }})
+    }
+    for_refs("git.graph.checkout", "Checkout", "1_checkout@1", proc(id) { return true })
+    for_refs("git.graph.deleteBranch", "Delete Branch", "2_branch@3", proc(id) { return id[:10] != "refs/tags/" })
+    for_refs("git.graph.deleteTag", "Delete Tag", "3_tag@2", proc(id) { return id[:10] == "refs/tags/" })
+    wb.menus.add(MENU, {command: "_git.openCommitOnRemote", title: "Open on GitHub", group: "0_view@2", when: "git.remoteSite == 'GitHub'"})
+    for name in ["GitLab", "Bitbucket", "Gitea"] { wb.menus.add(MENU, {command: "_git.openCommitOnRemote", title: f"Open on {name}", group: "0_view@2", when: f"git.remoteSite == '{name}'"}) }
+    return none
+}
+proc pick_refs(wb, v) {
+    alloc h := v.hold
+    alloc y := h.history
+    alloc what := v.filter()
+    alloc rows := [{text: "All", detail: "All history item references", id: "all", checked: what == "all"}, {text: "Auto", detail: "Current history item reference(s)", id: "auto", checked: what == "auto"}]
+    alloc chosen := type_of(what) == 5 ? [r for r in y.all if r.id in what] : []
+    proc one(r, checked) {
+        return {text: r.name, detail: r.category == "branches" ? v.o.short(r.revision) : f"{r.category == "tags" ? "Tag" : "Remote branch"} at {v.o.short(r.revision)}", icon: r.icon, id: r.id, checked: checked}
+    }
+    if length(chosen) > 0 { rows := [*rows, {kind: "line", text: ""}, *[one(r, true) for r in chosen]] }
+    for [start, category, icon] in history.KINDS {
+        alloc some := [r for r in y.all if r.category == category and not (r.id in [c.id for c in chosen])]
+        if length(some) > 0 { rows := [*rows, {kind: "line", text: category}, *[one(r, false) for r in some]] }
+    }
+    alloc p := none
+    alloc was := [r.id for r in rows if r.checked ?? false]
+    # "All" and "Auto" stand alone
+    proc look(list) {
+        alloc ids := [it.id for it in list]
+        alloc new := [id for id in ids if id not in was]
+        alloc keep := length(new) > 0 and new[0] in ["all", "auto"] ? [new[0]] : (length(new) > 0 ? [id for id in ids if id not in ["all", "auto"]] : ids)
+        if keep != ids {
+            for i, r in rows { p.checks[i] := has_key(r, "id") and r.id in keep }
+            p.changed()
+        }
+        was := keep
+        return none
+    }
+    p := wb.quick.pick(rows, {hint: "Select one/more history item references to view, type to filter", many: true, sort: false, on_check: look}, proc(list) {
+        if list == none or length(list) == 0 { return none }
+        alloc ids := [it.id for it in list]
+        return v.set_filter("all" in ids ? "all" : ("auto" in ids ? "auto" : ids))
+    })
+    return p
+}

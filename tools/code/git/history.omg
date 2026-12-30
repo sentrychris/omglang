@@ -1,0 +1,153 @@
+;;;omg
+
+# tools/code/git/history.omg
+#
+# The history of a repository for the graph: which branches and tags there are and where they stand, commits, and what was changed between two of them.
+#
+#     alloc y := history.of(hold)
+#     y.update(proc(other) { ... })     # look again; `other`: "" when nothing is, "refs", or "head" for another branch or commit
+#     y.current  y.remote  y.base       # the branch in use, the one it follows, the one it was made from: {id, name, revision, icon} or none
+#     y.log(["main"], 0, 51, fn)
+#
+# A reference is {id: "refs/heads/main", name: "main", revision, icon, category}.
+
+import "../base/event.omg" as event
+import "lanes.omg" as lanes
+import "parse.omg" as parse
+
+alloc KINDS := [["refs/heads/", "branches", "git-branch"], ["refs/remotes/", "remote branches", "cloud"], ["refs/tags/", "tags", "tag"]]
+
+# "refs/heads/main" -> {id, name, icon, category}, none for others.
+proc known(id: String): Dict? {
+    for [start, category, icon] in KINDS { if id[:length(start)] == start { return {id: id, name: id[length(start):], icon: icon, category: category} } }
+    return none
+}
+# What `git log --decorate=full` has at a commit: "HEAD -> refs/heads/main", "tag: refs/tags/1.0".
+proc decorations(names: [String]): [Dict] {
+    alloc out := []
+    for n in names {
+        alloc here := n[:8] == "HEAD -> "
+        alloc r := known(here ? n[8:] : (n[:5] == "tag: " ? n[5:] : n))
+        if r == none or r.id[-5:] == "/HEAD" and r.id[:13] == "refs/remotes/" { continue }
+        if here { r.icon := "target" }
+        append(out, r)
+    }
+    return out
+}
+
+class History {
+    alloc current := none
+    alloc remote := none
+    alloc base := none
+    alloc all := []                    # every branch and tag
+    alloc looks := ""                  # what the last answer was
+    alloc bases := {}                  # branch -> the name of the branch it was made from, "" for none
+    proc init(h) {
+        self.h := h
+        self.r := h.r
+    }
+    proc update(fn: Proc) {
+        alloc r := self.r
+        return r.ask(["for-each-ref", "--format=%(refname) %(objectname) %(*objectname) %(symref)", "refs/heads", "refs/remotes", "refs/tags"], {quiet: true}, proc(x) {
+            if x.code != 0 { return fn("") }
+            alloc text := bytes_to_string(x.stdout)
+            alloc was := self.looks
+            self.looks := text + r.oid + " " + r.branch + " " + r.upstream
+            if self.looks == was { return fn("") }
+            alloc before := self.current
+            self.all := []
+            alloc by := {}
+            for l in parse.cut(text, "\n") {
+                alloc w := parse.cut(l, " ")
+                alloc k := known(w[0])
+                if k == none or length(w) < 4 or w[3] != "" { continue }
+                append(self.all, {**k, revision: w[2] == "" ? w[1] : w[2]})
+                by[w[0]] := self.all[-1]
+            }
+            if r.oid == "" { self.current := none } elif r.branch != "" { self.current := {id: "refs/heads/" + r.branch, name: r.branch, revision: r.oid, icon: "target", category: "branches"} } else {
+                alloc tag := self.h.tag_name()
+                self.current := {id: tag == "" ? r.oid : "refs/tags/" + tag, name: tag == "" ? r.oid : tag, revision: r.oid, icon: "target", category: ""}
+            }
+            alloc t := r.tracked[r.branch] ?? none
+            self.remote := none
+            if r.branch != "" and t != none {
+                alloc id := t.remote == "." ? "refs/heads/" + t.name : f"refs/remotes/{t.remote}/{t.name}"
+                self.remote := by[id] ?? none
+            }
+            alloc what := before == none or self.current == none or before.id != self.current.id or before.revision != self.current.revision ? "head" : "refs"
+            return self.find_base(proc(name) {
+                self.base := name == "" or self.remote != none and self.remote.id == name ? none : by[name] ?? none
+                return fn(what)
+            })
+        })
+    }
+    # The branch of a remote that this one began at: as the setting of VS Code in .git/config says, else where git has noted that it was made, else the
+    # main branch of the remote.
+    proc find_base(fn: Proc) {
+        alloc r := self.r
+        if r.branch == "" { return fn("") }
+        if has_key(self.bases, r.branch) { return fn(self.bases[r.branch]) }
+        alloc branch := r.branch
+        proc found(id) {
+            self.bases[branch] := id
+            return fn(id)
+        }
+        # a name as people write it -> the branch of a remote
+        proc far(name) {
+            for o in self.all { if o.id == "refs/remotes/" + name { return o.id } }
+            for start in ["refs/heads/", ""] {
+                alloc t := name[:length(start)] == start ? r.tracked[name[length(start):]] ?? none : none
+                if t != none and t.remote != "." { return f"refs/remotes/{t.remote}/{t.name}" }
+            }
+            return ""
+        }
+        alloc said := far(r.config[f"branch.{branch}.vscode-merge-base"] ?? "")
+        if said != "" { return found(said) }
+        proc last() {
+            alloc remote := length([m for m in r.remotes if m.name == "origin"]) > 0 ? "origin" : (length(r.remotes) > 0 ? r.remotes[0].name : "")
+            if remote == "" { return found("") }
+            return r.ask(["symbolic-ref", "--short", f"refs/remotes/{remote}/HEAD"], {quiet: true}, proc(x) { return found(x.code == 0 ? far(parse.cut(bytes_to_string(x.stdout), "\n")[0]) : "") })
+        }
+        return r.ask(["reflog", branch, "--grep-reflog=branch: Created from *."], {quiet: true}, proc(x) {
+            alloc lines := x.code == 0 ? [l for l in parse.cut(bytes_to_string(x.stdout), "\n") if l != ""] : []
+            if length(lines) != 1 { return last() }
+            alloc at := str_find(lines[0], "branch: Created from ")
+            alloc name := at < 0 ? "" : lines[0][at + 21:]
+            if name != "" and name != "HEAD" {
+                alloc one := far(name)
+                return one == "" ? last() : found(one)
+            }
+            return r.ask(["reflog", "HEAD", f"--grep-reflog=checkout: moving from .* to {branch}"], {quiet: true}, proc(y) {
+                alloc moves := y.code == 0 ? [l for l in parse.cut(bytes_to_string(y.stdout), "\n") if l != ""] : []
+                alloc from := length(moves) == 0 ? -1 : str_find(moves[-1], "checkout: moving from ")
+                alloc two := from < 0 ? "" : far(parse.cut(moves[-1][from + 22:], " ")[0])
+                return two == "" ? last() : found(two)
+            })
+        })
+    }
+    # The colours of those that have one of their own; the others that are shown take that of their line.
+    proc colors(shown: [Dict]): Dict {
+        alloc out := {}
+        if self.current != none {
+            out[self.current.id] := lanes.OWN
+            if self.remote != none { out[self.remote.id] := lanes.REMOTE }
+            if self.base != none { out[self.base.id] := lanes.BASE }
+        }
+        for r in shown { if not has_key(out, r.id) { out[r.id] := none } }
+        return out
+    }
+    # Commits that can be reached from these, the newest first and each before its parents: fn(list or none, result)
+    proc log(from: [String], skip: Int, most: Int, fn: Proc) {
+        return self.r.log({from: from, topo: true, stat: true, most: most, skip: skip}, proc(list, x) {
+            return fn(list == none ? none : [{**c, refs: decorations(c.refs)} for c in list], x)
+        })
+    }
+    proc ancestor(a: String, b: String, fn: Proc) {
+        return self.r.ask(["merge-base", a, b], {quiet: true}, proc(x) { return fn(x.code == 0 ? parse.cut(bytes_to_string(x.stdout), "\n")[0] : "") })
+    }
+}
+# One for each repository.
+proc of(h) {
+    if not has_key(h, "history") or h.history == none { h.history := History(h) }
+    return h.history
+}

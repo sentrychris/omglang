@@ -18,6 +18,9 @@ out of the running program. Those files are part of VS Code: Copyright (c) Micro
 `fold_cases.mjs` (SEED COUNT), `fold.js`, `fold_test` and `fold_pick.mjs` do the same for folding: what can be folded by indentation, by marks and
 by what a language server says, all commands for it, and what becomes of closed blocks when the text changes. 2,600 cases, 4 differ.
 
+`graph_cases.mjs` (the file `workbench.desktop.main.js` of VS Code, SEED, COUNT) makes histories by chance and asks VS Code's own function for the
+lines of the graph of commits. 3,000 of them: none differs. All have one first commit: with several, VS Code ends all lines at the first of them.
+
 ## What differs, on purpose or not
 
 - A command that changes nothing leaves a step for Undo in VS Code. Ours leaves none; both sides of the comparison pass over them.
