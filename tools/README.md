@@ -98,7 +98,7 @@ that's a *compile-time* path concern, not a runtime one.)
 
 | Tool             | What it does |
 |------------------|--------------|
-| `dev/omg-fmt.omg`    | Formatter: four spaces a level and no blanks at the ends of lines, the same as `omg --fmt`, but to another file or the screen. Strings keep their contents. Idempotent. The work is done in `lsp/format.omg`. |
+| `dev/omg-fmt.omg`    | Formatter: the same as `omg --fmt`, but to another file or the screen, and also for a text that is no program yet. The work is done in `src/format.omg`. |
 | `dev/omg-bundle.omg` | Inlines `import` statements into a single self-contained `.omg` file. Top-level names from each imported module are mangled to `__alias__name` (including inside `f"..."` interpolations) and exposed via a `freeze({ ... })` namespace dict; calls like `math.is_prime(97)` continue to work because the dict holds first-class closures. |
 | `dev/omg-deps.omg`   | Prints the import graph of an OMG program as an indented tree, also into the packages of a project. Detects cycles, marks unreadable files. |
 | `lsp/lsp.omg` | `omg-lsp`, a language server for any editor that knows the Language Server Protocol: problems while typing, completion, words about names, declarations and uses, new names, formatting. [`lsp/README.md`](lsp/README.md) says how to tell yours about it. |

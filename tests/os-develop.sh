@@ -61,7 +61,9 @@ osd_disk() {
     done
     "$OMG_NATIVE" --build tests/lsp/lsp_test.omg "$OSD_W/lsp_test" || return 1
     # What the tests of the language server read is where it is in the repository.
-    for name in std examples src tools/lsp tools/dev tests/conformance tests/lsp; do
+    # (std/ui and an example with a window import what draws it.)
+    for name in std examples benchmarks src tools/lsp tools/dev tools/draw tools/ui tools/lib tools/lang tools/typing tools/desktop \
+        tests/conformance tests/types tests/places tests/lsp; do
         add+=(--add "$name=check/repo/$name")
     done
     "$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" --list tests/os-develop/system.toml --size 256 \

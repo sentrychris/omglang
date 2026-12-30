@@ -28,7 +28,7 @@ a file as OMG source (so editors and tools can recognize it).
 | Float   | `3.14`, `1.0e-3`, `3.141_592`       |
 | String  | `"hello"`, `"line\n"`, `f"hi {name}"` |
 | Bool    | `true`, `false`                     |
-| None    | `none`; also produced when a `proc` falls off the end without `return`. `emit` of `none` prints a blank line. |
+| None    | `none`; also produced when a `proc` falls off the end without `return`. `emit none` prints `none`. |
 | List    | `[1, 2, 3]`, `[]`, `["a", 5, true]` |
 | Dict    | `{name: "Ada", age: 36}`            |
 | Closure | from `proc` definitions or inline `proc(x) { ... }` expressions |
@@ -93,7 +93,7 @@ emit ["1", 1, none] # ["1", 1, none]
 
 `emit` is a statement, not a function. It always takes one expression.
 
-A text on its own is shown as it is, and `none` as nothing. Inside a list, a
+A text on its own is shown as it is, and `none` as `none`. Inside a list, a
 dict or an object both are shown as they are written in a program: a text in
 quotes, with `\n` for the end of a line, and `none`. A key of a dict has quotes
 only when it is no word, `{name: "Ada", "two words": 2}`. The same goes for `+`
@@ -717,7 +717,8 @@ line. `err` is a string with the formatted error: `"<Kind>: <message>"`,
 and `except` is optional when `finally` is present (`try { ... } finally { ... }`).
 A `finally` block always executes on normal exit, after `except`, before
 re-raising an uncaught error (preserving its exact error kind), and on
-`return`, `break`, or `continue`.
+`return`, `break`, or `continue`. No jump leads out of the block itself: it would make an error
+disappear, so that is a SyntaxError.
 
 ### `defer`
 
@@ -991,7 +992,7 @@ The options of `process_start`, all of them optional:
 | `ignore` | a list of signals that it does not hear, such as `["HUP"]`. Not on Windows |
 | `pty` | `true` or `[rows, columns]` gives it a terminal of its own instead of streams; see below |
 | `user` | `{uid: 1000, gid: 1000, groups: [29, 44]}`: who it runs as. Only root may; see below. Not on Windows |
-| `fds` | a dict of more descriptors for it: numbers from 3 on, written as strings, and the handles it gets under them; `none` closes one that it would inherit. Not on Windows |
+| `fds` | a dict of more descriptors for it: numbers from 3 on, written as strings, and the handles it gets under them; `none` closes one that it would inherit. How the other program finds a socket: [here](09-http-server.md#sockets-that-somebody-hands-over). Not on Windows |
 
 A stream that is not named is the one your program has. A handle is one
 from `file_open`, the pipe of another program or a connection; give the
@@ -1219,6 +1220,74 @@ if e.what == "stopped" {
 The programs of a pipeline belong together: start the first one with
 `foreground: true` and the others with `group: first.pid`.
 
+## Several things at once
+
+A proc that waits holds up the program. With `std/tasks`, the others go on meanwhile:
+
+```omg
+;;;omg
+import "std/tasks" as tasks
+
+alloc words := tasks.group(proc(g) {
+    alloc a := g.start(proc() { sleep_ms(30) return "slow" })
+    alloc b := g.start(proc() { sleep_ms(20) return "faster" })
+    return [a.result(), b.result()]
+})
+emit list_join(words, " and ")    # slow and faster
+```
+
+That takes 30 milliseconds, not 50.
+
+`g.start` makes a **task** of a proc. A proc in a task is written as anywhere else, and may call what it
+likes. Another task can run only while this one waits: in `sleep_ms`, for a connection
+(`tcp_read` and its neighbours), a name, a packet, another program, a typed line, or another
+task. Between two of these nobody else changes what tasks share, so there is nothing to lock.
+
+`group` returns when all its tasks have ended. The first error in one of them ends the others
+where they wait, and is raised by `group`, so none is lost:
+
+```omg
+;;;omg
+import "std/tasks" as tasks
+
+try {
+    tasks.group(proc(g) {
+        g.start(proc() { try { sleep_ms(10000) } finally { emit "tidied up" } })
+        g.start(proc() { raise("NoTea", "the pot is empty") })
+    })
+} except err {
+    emit err
+}
+try {
+    tasks.within(20, proc() { sleep_ms(10000) })
+} except err: TimeoutError {
+    emit "it took too long"
+}
+```
+
+A server that answers all who call, each in a task of its own:
+
+<!-- omg: not on a page -->
+```omg
+;;;omg
+import "std/tasks" as tasks
+
+tasks.serve(tcp_listen("127.0.0.1", 8080), proc(connection) {
+    loop true {
+        alloc some := tcp_read(connection, 65536)
+        if length(some) == 0 { break }
+        tcp_write(connection, some)
+    }
+})
+```
+
+[`std/tasks`](std/tasks.md) also has channels, through which tasks hand each other values, and
+locks, and `map`, which does the same for many items at a time.
+
+**A task is ended with an error**, a `CancelledError`, where it waits. `finally` and `defer` run, but an
+`except` that names no kinds does not take it, because the task would go on. Reading
+and writing files, `emit` and calculations let nobody else run. JavaScript has no connections.
+
 ## Work on several processors
 
 A program uses one processor. When the same work is to be done for many
@@ -1237,20 +1306,69 @@ proc primes_below(n) {
     }
     return found
 }
-emit workers.map(primes_below, [10000, 20000, 30000, 40000])
+emit workers.map([10000, 20000, 30000, 40000], primes_below)
 ```
 
 It gives what `[primes_below(n) for n in ...]` gives, in the same order.
 The work is done by copies of the program, which see everything it has at
 that moment. What `work` changes, it changes in its copy; only what it
 returns comes back. That can be anything but a proc; for objects, name
-their classes: `workers.map_with(work, items, {classes: [Point]})`. An
+their classes: `workers.map_with(items, work, {classes: [Point]})`. An
 error in `work` is an error of `map`, which names the item.
 
 It is worth it when the work takes longer than starting the copies, which
 is about half a millisecond for four. On Windows each copy takes as long as
 starting a program. In JavaScript, and through C on Windows, programs cannot
 copy themselves, and the work is done one item after the other.
+
+When the work does not come all at once, a **crew** stays and gets one piece after the other. A piece costs a message and not a
+start, and while a task waits for the answer, others go on:
+
+```omg
+;;;omg
+import "std/workers" as workers
+
+alloc crew := workers.crew(proc(n) { return n * n }, 2)
+emit crew.ask(12)             # 144
+emit crew.map([1, 2, 3])      # [1, 4, 9]
+crew.close()
+```
+
+A server that should use all processors is a program that runs in copies. They accept from the same
+listener, one that crashes is replaced, and Ctrl-C ends them in order:
+
+<!-- omg: not on a page -->
+```omg
+;;;omg
+import "std/tasks" as tasks
+import "std/workers" as workers
+
+alloc listener := tcp_listen("127.0.0.1", 8080)
+workers.copies(proc(number) {
+    tasks.serve(listener, proc(connection) { tcp_write(connection, f"copy {number} is here\n") })
+})
+```
+
+Such a server can become a newer version of itself while people use it. It listens with `workers.listen`, and says which signal
+means that, and how long a copy may take to finish what it has begun:
+
+<!-- omg: not on a page -->
+```omg
+;;;omg
+import "std/json" as json
+import "std/tasks" as tasks
+import "std/workers" as workers
+
+alloc settings := json.parse(read_file("settings.json"))
+alloc listener := workers.listen("127.0.0.1", 8080)
+workers.copies(proc(number) {
+    tasks.serve(listener, proc(connection) { tcp_write(connection, settings.greeting) })
+}, workers.count(), {renew: "HUP", leave_ms: 10000})
+```
+
+After `kill -HUP` with its number the program is started once more, from its file as it is then, and reads its settings again. It gets
+the listening socket, and only when its own copies are at work do the older ones leave. No connection is refused in between. When the new one
+cannot begin, the old one goes on and says why ([`std/workers`](std/workers.md)). Not on Windows.
 
 The copies send their results with `value_to_bytes(v)`, which makes a
 byte list of any value, and `bytes_to_value(b)`, which gives the value

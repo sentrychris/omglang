@@ -4,6 +4,11 @@
 
 Connections that nobody on the way can read or change (TLS 1.3 and 1.2).
 
+**Nobody outside of the project has reviewed this TLS or the cryptography in it.** They are
+written in OMG and compared with OpenSSL, Go and collections of test vectors, which finds
+mistakes and proves nothing. Where a break would be very costly, put a proxy with
+a reviewed TLS (nginx, HAProxy, Caddy) in front of a server.
+
 ```omg
 import "std/tls" as tls
 
@@ -54,8 +59,10 @@ network, for programs that have many connections at once: `std/tls/engine.omg` s
 | [`connect`](#connect) | A connection to a port of a host, once it is secure. |
 | [`Server`](#server) | What a server needs for all its connections, with the files read. |
 | [`Server.engine`](#serverengine) | The engine for one client, for programs that move the bytes themselves. |
+| [`Server.over`](#serverover) | The connection for an engine whose handshake is done, on top of the one that its bytes came from. |
 | [`Server.start`](#serverstart) | The secure connection to a client that came. |
-| [`server`](#server) | The settings of a server. |
+| [`server`](#server-1) | The settings of a server. |
+| [`self_signed`](#self_signed) | A certificate for these names and addresses, and its key, to try things out with. |
 
 ## Connection
 
@@ -109,7 +116,7 @@ waiting(ms: Int := 0): Bool
 ```
 
 Whether `read` has an answer without waiting: something has come, or the end. With `ms` it
-waits so long for that, and can come back earlier.
+waits so long for that, and can come back earlier; below 0 it waits for ever.
 
 ## Connection.close
 
@@ -161,6 +168,8 @@ tls.Server(options: Dict)
 ```
 
 What a server needs for all its connections, with the files read. `server` makes it, once.
+`trouble` is `none`, or says why the newest files of its certificates are not in use: they cannot be
+read or do not fit together.
 
 ## Server.engine
 
@@ -169,6 +178,15 @@ engine(): servers.Server
 ```
 
 The engine for one client, for programs that move the bytes themselves.
+
+## Server.over
+
+```omg
+over(c, engine): Connection
+```
+
+The connection for an engine whose handshake is done, on top of the one that its bytes came from. For
+programs that moved the bytes themselves so far.
 
 ## Server.start
 
@@ -194,3 +212,24 @@ The settings of a server.
 | `protocols` | what it can talk (ALPN), the best first |
 | `client_ca` | the authority whose certificates visitors have to show |
 | `versions` | `["TLS 1.3", "TLS 1.2"]`, or one of them |
+
+The files are looked at again every 5 seconds, when a client comes. So a renewed certificate is
+used without a new start. Until its files are whole and fit together, the old one stays.
+
+## self_signed
+
+```omg
+tls.self_signed(names: [String] := ["localhost", "127.0.0.1", "::1"], days: Int := 365): Dict
+```
+
+A certificate for these names and addresses, and its key, to try things out with. Nobody but
+itself has signed it, so no client believes it unless it is told to, with one of the options
+`ca: me.cert` or `trust: me.fingerprint`. A browser warns of it.
+
+```omg
+alloc me := tls.self_signed(["localhost"])
+dict_keys(me)                              # ["cert", "key", "fingerprint"]
+alloc settings := tls.server({cert: me.cert, key: me.key})
+
+alloc c := tls.connect("localhost", 8443, {ca: me.cert})
+```

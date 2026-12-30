@@ -146,12 +146,14 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
 | `src/compiler.omg` | Lexer, parser, code generator, `.omgb` writer. One file, no imports, no `try`, no closures, by design |
 | `src/vm.omg` | The bytecode interpreter behind `omg --vm`, the REPL and every system without x86-64 code |
 | `src/diagnostics.omg` | Shows a syntax error with its line, a marker and a hint, and finds the ones after it |
+| `src/format.omg` | The one style of OMG: `omg --fmt`, the language server and `tools/dev/omg-fmt.omg` ([ADR 104](docs/adr/0104-one-way-to-write-a-program.md)) |
 | `src/types.omg` | Finds wrong kinds of values for `omg --check`, from types that are written and from what is stored where |
 | `src/flow.omg` | The same for the whole program: follows every value from the line that makes it to those that use it |
+| `src/outdated.omg` | What a program uses that will go away, for `omg --check` |
 | `src/profile.omg` | Watches a program for `omg --profile` and writes the report |
 | `src/cover.omg` | Adds up which statements ran for `omg --cover` and writes the report |
 | `src/bytecode.omg` | Reads `.omgb` back in for the back ends and `--disasm` |
-| `src/backends/` | `native-x64.omg` (machine code, ELF and PE writers) with `arm64.omg` (its instructions for ARM), `native-c.omg`, `native-js.omg`, `raw-c.omg` (raw mode as C, for other processors), `backend.omg` (shared scope analysis), `needed.omg` (leaves out the procs that nothing can reach), `asks.omg` (leaves out the questions if an operator meets an object), `kinds.omg` (what variables and lists can hold, for certain), `sources.omg` (which lists hold bytes, a guess), `homes.omg` (which variables of raw mode get a register), `inline.omg` (small procs of raw mode without a call), `rows.omg` (rows of tests as one jump), `dwarf.omg` (debug information) |
+| `src/backends/` | `native-x64.omg` (machine code, ELF and PE writers) with `arm64.omg` (its instructions for ARM), `native-c.omg`, `native-js.omg`, `raw-c.omg` (raw mode as C, for other processors), `backend.omg` (shared scope analysis), `needed.omg` (leaves out the procs that nothing can reach), `asks.omg` (leaves out the questions if an operator meets an object), `kinds.omg` (what variables and lists can hold, for certain), `sources.omg` (which lists hold bytes, a guess), `homes.omg` (which variables of raw mode get a register), `inline.omg` (small procs of raw mode without a call), `rows.omg` (rows of tests as one jump), `digests.omg` and `ciphers.omg` with `kernels.omg` (the inner loops of `std/crypto`), `dwarf.omg` (debug information) |
 | `src/runtime/` | What a built program carries: `x64/*.omg` (runtime in raw-mode OMG), `omg_rt.h`, `omg_rt.js`, `raw_rt.h` (raw mode through C) |
 | `src/browser/` | Entry points of the two web bundles (playground, explorer) |
 | `bin/` | The built toolchain and installed runtime copies. Generated |

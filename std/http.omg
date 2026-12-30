@@ -33,9 +33,10 @@
 # The answer is a dict as well, `{status: 200, headers: {...}, body: ...}` with a text or a byte
 # list as its body, and `text`, `html`, `json`, `send_file` and the others here make one.
 #
-# The server is one loop. Clients that are slow or say nothing hold up nobody, but handlers
-# run one after the other: one that computes for a second holds up everybody for a
-# second. One that has to wait for something returns `pending()` and answers later.
+# A handler may wait, for another server, a program or the time: the others go on meanwhile, because
+# each request is a task of `std/tasks`. What two handlers share can change while one of them waits, and
+# at no other time. One that computes for a second, or asks a database in a file, does not
+# wait: it holds up everybody for that second. `workers.copies` runs the server once for each processor.
 #
 # `docs/09-http-server.md` tells it from the beginning.
 
@@ -127,14 +128,34 @@ proc send_file(req: Dict, path: String, options: Dict := {}): Dict { return _fil
 #     })
 proc pending(): Dict { return {pending: true} }
 
-# An answer in pieces: the head goes out now, `app.send` sends a piece, and `app.finish` ends it.
+# An answer in pieces, for what is too large for the memory or comes bit by bit. The head goes out
+# first, and then `work` runs and writes the pieces, each a text or bytes:
+#
+#     # (not run)
+#     app.get("/numbers", proc(req) {
+#         return http.stream(200, {"Content-Type": "text/csv"}, proc(out) {
+#             for row in db.query("SELECT * FROM numbers") { out.write(f"{row.id},{row.n}\n") }
+#         })
+#     })
+#
+# `out.write` waits while the visitor has not taken what came before, so a slow one costs no memory.
+# When the visitor has gone, `out.write` is a NetError.Closed, and if `work` waits for something else at
+# that time, that is a CancelledError; you need not catch either. Any other error in `work` is written to
+# the log and ends the connection, so that the client sees that something is missing. `work`
+# needs a server that runs with `app.listen()`.
+#
+# Without `work`, `app.send` sends the pieces, from wherever you like, and `app.finish` ends the answer:
 #
 #     # (not run)
 #     app.get("/clock", proc(req) {
 #         app.every(1000, proc() { app.send(req, f"{time_ms()}\n") })
 #         return http.stream(200, {"Content-Type": "text/plain"})
 #     })
-proc stream(status: Int, headers: Dict := {}): Dict { return {status: status, headers: headers, stream: true} }
+proc stream(status: Int, headers: Dict := {}, work: Proc? := none): Dict {
+    alloc res := {status: status, headers: headers, stream: true}
+    if work != none { res.work := work }
+    return res
+}
 
 # --- requests ----------------------------------------------------------------------------------
 
@@ -275,6 +296,7 @@ proc reason(status: Int): String { return _answers.reason(status) }
 # | --- | --- | --- |
 # | `host` | `"127.0.0.1"` | Only this computer. `"0.0.0.0"`: all others as well, `"::"`: by IPv6, too. |
 # | `port` | `8080` | 0: one that is free, see `app.port`. |
+# | `listener` | `none` | A socket that listens already, in place of `host` and `port`: from `workers.listen` or `net.listen`. |
 # | `tls` | `none` | HTTPS: what `tls.server({cert: ..., key: ...})` of `std/tls` gives. |
 # | `compress` | `none` | `{gzip: gzip, zstd: zstd}`, the modules: pack answers. See below. |
 # | `hosts` | `none` | The names it goes by, `["example.org"]`. Requests for others are a 421. |
@@ -287,7 +309,7 @@ proc reason(status: Int): String { return _answers.reason(status) }
 # | `header_timeout_ms` | `10000` | From the first byte of a request to the end of its headers, or it is a 408. |
 # | `body_timeout_ms` | `30000` | To the end of its body, or it is a 408. |
 # | `write_timeout_ms` | `30000` | For a client that does not take its answer. |
-# | `handler_timeout_ms` | `60000` | For a `pending()` that nobody answers. It is a 503 then. |
+# | `handler_timeout_ms` | `60000` | For a handler that waits, or a `pending()` that nobody answers. It is a 503 then, and the handler ends where it waits, with a CancelledError. |
 # | `shutdown_timeout_ms` | `10000` | How long a stop waits for requests that are being answered. |
 # | `handle_signals` | `true` | Stop in good order on Ctrl-C and SIGTERM. |
 # | `server_name` | `"omg-http"` | The header `Server`; `""`: none. |
@@ -373,18 +395,28 @@ class Server {
 
     # --- running
 
-    # Serves until the server is stopped: by `stop`, by Ctrl-C or by SIGTERM.
+    # Serves until the server is stopped: by `stop`, by Ctrl-C or by SIGTERM. Each request has a task, so
+    # its handler, the hooks and the proc for the log may wait. With several processors, one
+    # copy of the server for each:
+    #
+    #     # (not run)
+    #     app.start()
+    #     workers.copies(proc(i) { app.listen() })
+    #
+    # They share the port and nothing else: what a handler keeps in a variable, only its copy knows.
     proc listen(): Bool {
         self.start()
         alloc o := self._loop.o
         alloc host := str_find(o.host, ":") >= 0 and o.host[:5] != "unix:" ? f"[{o.host}]" : o.host
         self._loop.note(f"listening on {o.tls == none ? "http" : "https"}://{host}:{self._loop.port}")
-        loop self._loop.turn(1000) { }
+        self._loop.serve()
         return true
     }
 
     # For programs that do something else as well: `start()` begins to listen, and each
-    # `poll(ms)` serves for up to so long. It is false once the server has stopped.
+    # `poll(ms)` serves for up to so long. It is false once the server has stopped. Without tasks:
+    # handlers run one after the other, and while one waits nobody is served. So a `stream` with
+    # `work` and `websocket.answer` are a 500 here.
     #
     #     # (not run)
     #     app.start()
@@ -393,11 +425,20 @@ class Server {
     # Serves for up to `ms`, see `start`.
     proc poll(ms: Int): Bool { return self._loop.turn(ms) }
 
-    # Ends the server in good order: nobody new comes in, connections without a request are
-    # closed, and requests that have come in by now have `within_ms` (the option
-    # `shutdown_timeout_ms`) to be answered. A second call ends it at once.
+    # Ends the server in good order: nobody new comes in, and requests that have come in by now have
+    # `within_ms` (the option `shutdown_timeout_ms`) to be answered. Connections that are open
+    # without a request have half a second for one more, whose answer says that it is the last. So a client that asks at this
+    # very moment loses nothing. A second call ends it at once.
+    #
+    # A server whose listening socket was closed by somebody else stops by itself in the same way. That
+    # is how `workers.copies` changes the version of a program while it runs:
+    #
+    #     # (not run)
+    #     alloc app := http.server({listener: workers.listen("0.0.0.0", 8080)})
+    #     app.start()
+    #     workers.copies(proc(i) { app.listen() }, none, {renew: "HUP"})
     proc stop(within_ms: Int? := none): Bool {
-        if self._loop.draining { return self._loop.halt() }
+        if self._loop.draining and not self._loop.left { return self._loop.halt() }
         self._loop.clock()
         return self._loop.drain(within_ms == none ? self._loop.o.shutdown_timeout_ms : within_ms)
     }
@@ -420,9 +461,9 @@ class Server {
     # wait until this has gone down.
     proc backlog(req: Dict): Int { return self._loop.backlog(req) }
 
-    # Calls `work()` once, in `ms`. Gives a number for `cancel`.
+    # Calls `work()` once, in `ms`. Gives a number for `cancel`. With `listen` it may wait.
     proc timer(ms: Int, work: Proc): Int { return self._loop.add_timer(ms, work, false) }
-    # Calls `work()` every `ms`.
+    # Calls `work()` every `ms`. If it is still at work when it is time again, that time is left out.
     proc every(ms: Int, work: Proc): Int { return self._loop.add_timer(ms, work, true) }
     # Ends a timer.
     proc cancel(id: Int): Bool { return self._loop.cancel_timer(id) }

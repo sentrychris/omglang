@@ -1,0 +1,866 @@
+;;;omg
+
+# src/format.omg
+#
+# One way to write OMG: `omg --fmt`, the language server and tools/dev/omg-fmt.omg
+# (ADR 104, docs/adr/0104-one-way-to-write-a-program.md).
+#
+# Where a line ends is up to who writes the program. What this decides is how
+# deep a line begins, the spaces in it, and where empty lines are too many. It reads
+# tokens and no tree, so it knows from its neighbours what a sign means: whether
+# `-` has a left side, whether `{` begins a block, whether `:` is one of a type, of
+# a slice or of `a ? b : c`.
+#
+#     alloc text := format.formatted(string_bytes(source), "    ")
+#
+# formatted() gives none for a text with a string or a comment that has no end. It
+# does not look whether the rest is a program; who writes files asks same_program().
+
+import "compiler.omg" as cc
+
+# --- tokens ---
+
+# Signs of more than one letter, the longest first.
+alloc THREE := freeze({"<<=": true, ">>=": true, "//=": true, "..=": true})
+alloc TWO := freeze({
+    ":=": true, "==": true, "!=": true, "<=": true, ">=": true, "<<": true, ">>": true, "//": true, "..": true, "**": true,
+    "|>": true, "??": true, "+=": true, "-=": true, "*=": true, "/=": true, "%=": true, "&=": true, "|=": true, "^=": true
+})
+alloc CLOSED_BY := freeze({"{": "}", "(": ")", "[": "]"})
+alloc CLOSERS := freeze({"}": true, ")": true, "]": true})
+
+# A token: what it is, where it is in the text, the line that it begins in and the column
+# there. `kind` is the sign or the keyword itself, or one of "name", "number", "string", "note"
+# (`# ...`) and "remark" (`/* ... */`).
+class Token {
+    alloc place := ""           # what a sign means: see meanings()
+    alloc last := 0             # the line that it ends in
+    proc init(kind, from, to, line, column) {
+        self.kind := kind
+        self.from := from
+        self.to := to
+        self.line := line
+        self.column := column
+    }
+}
+
+proc is_letter(c: Int): Bool { return c >= 97 and c <= 122 or c >= 65 and c <= 90 or c >= 48 and c <= 57 or c == 95 or c >= 128 }
+proc is_digit(c: Int): Bool { return c >= 48 and c <= 57 }
+proc is_blank(c: Int): Bool { return c == 32 or c == 9 or c == 10 or c == 13 }
+
+# Behind the string that begins at `i`, or -1. `inside` says whether its `{ }` hold expressions.
+proc behind_string(b: Bytes, i: Int, inside: Bool): Int {
+    alloc n := length(b)
+    i += 1
+    loop i < n {
+        alloc c := b[i]
+        if c == 34 { return i + 1 }
+        if c == 92 {
+            # The braces of `\u{e9}` hold no expression.
+            i += 2
+            if i < n and b[i - 1] == 117 and b[i] == 123 { loop i < n and b[i] != 125 and b[i] != 34 { i += 1 } }
+        } elif inside and c == 123 {
+            if i + 1 < n and b[i + 1] == 123 { i += 2 } else {
+                i := behind_braces(b, i)
+                if i < 0 { return -1 }
+            }
+        } else { i += 1 }
+    }
+    return -1
+}
+# Behind the `{ }` in an f-string that begins at `i`, or -1.
+proc behind_braces(b: Bytes, i: Int): Int {
+    alloc n := length(b)
+    alloc deep := 0
+    loop i < n {
+        alloc c := b[i]
+        if c == 34 {
+            i := behind_string(b, i, b[i - 1] == 102 and not is_letter(b[i - 2]))
+            if i < 0 { return -1 }
+            continue
+        }
+        if c == 35 {
+            loop i < n and b[i] != 10 { i += 1 }
+            continue
+        }
+        if c == 47 and i + 1 < n and b[i + 1] == 42 {
+            i := behind_remark(b, i)
+            if i < 0 { return -1 }
+            continue
+        }
+        if c == 123 or c == 40 or c == 91 { deep += 1 } elif c == 125 or c == 41 or c == 93 {
+            deep -= 1
+            if deep == 0 { return i + 1 }
+        }
+        i += 1
+    }
+    return -1
+}
+proc behind_remark(b: Bytes, i: Int): Int {
+    i += 2
+    loop i + 1 < length(b) {
+        if b[i] == 42 and b[i + 1] == 47 { return i + 2 }
+        i += 1
+    }
+    return -1
+}
+proc behind_number(b: Bytes, i: Int): Int {
+    alloc n := length(b)
+    alloc whole := b[i] == 48 and i + 1 < n and (b[i + 1] | 32) in [120, 111, 98]
+    loop i < n and is_letter(b[i]) { i += 1 }
+    if whole { return i }
+    if i + 1 < n and b[i] == 46 and is_digit(b[i + 1]) {
+        i += 1
+        loop i < n and is_letter(b[i]) { i += 1 }
+    }
+    if i + 1 < n and (b[i] == 43 or b[i] == 45) and (b[i - 1] | 32) == 101 and is_digit(b[i + 1]) {
+        i += 1
+        loop i < n and is_letter(b[i]) { i += 1 }
+    }
+    return i
+}
+
+# All tokens behind `at`, or none if a string or a comment has no end.
+proc tokens(b: Bytes, at: Int, line: Int): [Token]? {
+    alloc out := []
+    alloc n := length(b)
+    alloc start := at           # of the line
+    alloc wide := 0             # bytes in it that are no letters of their own
+    alloc i := at
+    loop i < n {
+        alloc c := b[i]
+        if c == 10 {
+            i += 1
+            line += 1
+            start := i
+            wide := 0
+            continue
+        }
+        if is_blank(c) {
+            i += 1
+            continue
+        }
+        alloc from := i
+        alloc kind := ""
+        if is_letter(c) {
+            if is_digit(c) {
+                i := behind_number(b, i)
+                kind := "number"
+            } else {
+                loop i < n and is_letter(b[i]) { i += 1 }
+                if i < n and b[i] == 34 and i == from + 1 and c == 102 {
+                    i := behind_string(b, i, true)
+                    kind := "string"
+                } else {
+                    alloc word := bytes_to_string(b[from:i])
+                    # Behind a dot any word is a name.
+                    kind := has_key(cc.CC_KEYWORDS, word) and (length(out) == 0 or out[-1].kind != ".") ? word : "name"
+                }
+            }
+        } elif c == 34 {
+            i := behind_string(b, i, false)
+            kind := "string"
+        } elif c == 35 {
+            loop i < n and b[i] != 10 { i += 1 }
+            loop i > from and is_blank(b[i - 1]) { i -= 1 }
+            kind := "note"
+        } elif c == 47 and i + 1 < n and b[i + 1] == 42 {
+            i := behind_remark(b, i)
+            kind := "remark"
+        } else {
+            kind := i + 2 < n ? chr(c) + chr(b[i + 1]) + chr(b[i + 2]) : ""
+            if not has_key(THREE, kind) {
+                kind := i + 1 < n ? chr(c) + chr(b[i + 1]) : ""
+                if not has_key(TWO, kind) { kind := chr(c) }
+            }
+            i += length(kind)
+        }
+        if i < 0 { return none }
+        append(out, Token(kind, from, i, line, from - start - wide))
+        for k in from..i {
+            if b[k] == 10 {
+                line += 1
+                start := k + 1
+                wide := 0
+            } elif b[k] & 0xC0 == 0x80 { wide += 1 }
+        }
+        out[-1].last := line
+    }
+    return out
+}
+
+# --- what a sign means ---
+
+# Behind one of these an expression can have ended.
+alloc ENDS := freeze({
+    "name": true, "number": true, "string": true, ")": true, "]": true, "}": true,
+    "true": true, "false": true, "none": true, "self": true, "super": true
+})
+
+# The tokens without comments, while their meaning is looked for.
+alloc all: [Token] := []
+
+proc kind_at(i: Int): String { return i >= 0 and i < length(all) ? all[i].kind : "" }
+
+# Marks the type that begins at token `i`, and gives the token behind it:
+# `Int?`, `[String] | none`, `m.Dog`, `proc(a: Int, [Int]): Bool`.
+proc type_from(i: Int): Int {
+    loop true {
+        alloc kind := kind_at(i)
+        if has_key(CLOSED_BY, kind) {
+            all[i].place := "tight"
+            i := type_from(i + 1)
+            if kind_at(i) == CLOSED_BY[kind] {
+                all[i].place := "tight"
+                i += 1
+            }
+        } elif kind == "proc" {
+            i := header_from(i + 1, true)
+        } elif kind == "name" or kind == "none" {
+            i += 1
+            loop kind_at(i) == "." { i += 2 }
+            # `Box[Int]`
+            if kind_at(i) == "[" and all[i].line == all[i - 1].line {
+                loop kind_at(i) == "[" or kind_at(i) == "," { i := type_from(i + 1) }
+                if kind_at(i) == "]" { i += 1 }
+            }
+        } else { return i }
+        loop kind_at(i) == "?" {
+            all[i].place := "type"
+            i += 1
+        }
+        if kind_at(i) != "|" { return i }
+        i += 1
+    }
+}
+# Marks `: TYPE` at token `i`, if there is one, and gives the token behind it.
+proc typed_from(i: Int): Int {
+    if kind_at(i) != ":" { return i }
+    all[i].place := "type"
+    return type_from(i + 1)
+}
+# The type parameters of a proc or a class, `[T, U: Shape]`, and the token behind them.
+proc parameters_from(i: Int): Int {
+    if kind_at(i) != "[" { return i }
+    loop kind_at(i) == "[" or kind_at(i) == "," { i := typed_from(i + 2) }
+    return kind_at(i) == "]" ? i + 1 : i
+}
+# The parameters of a proc and what it gives back, from the `(` on. In a type a parameter may
+# have no name.
+proc header_from(i: Int, in_type: Bool): Int {
+    if kind_at(i) != "(" { return i }
+    alloc deep := 0
+    loop i < length(all) {
+        alloc kind := all[i].kind
+        if has_key(CLOSED_BY, kind) { deep += 1 } elif has_key(CLOSERS, kind) {
+            deep -= 1
+            if deep == 0 { return typed_from(i + 1) }
+        }
+        i += 1
+        if deep == 1 and (kind == "(" or kind == ",") {
+            if kind_at(i) == "name" and kind_at(i + 1) == ":" { i := typed_from(i + 1) } elif in_type { i := type_from(i) }
+        }
+    }
+    return i
+}
+# The names of `alloc` or `for` that begin at token `i`: `a: Int`, `[a: Int, [b, _]]`.
+proc names_from(i: Int): Int {
+    if kind_at(i) == "name" { return typed_from(i + 1) }
+    if kind_at(i) != "[" { return i }
+    all[i].place := "first"
+    i += 1
+    loop kind_at(i) == "name" or kind_at(i) == "[" {
+        i := names_from(i)
+        if kind_at(i) == "," { i += 1 }
+    }
+    return kind_at(i) == "]" ? i + 1 : i
+}
+
+# Says in `place` what the signs mean that can mean more than one thing:
+#
+#     sign   -x "one"        `+`, `-`, `*`, `**`, `~` with nothing on the left
+#            {} "block"      the braces of a block
+#            {} "tight"      those of a dict and of a type
+#            :  "type"       with a type or a value behind it, `a: Int`, `{a: 1}`
+#            :  "slice"      of `a[1:n]`
+#            :  "choice"     of `a ? b : c`, and its `?`
+#            ?  "type"       of `Int?`
+#            (  "call"       behind what is called, and `[` behind what it is taken from
+#            yield "word"    with a value behind it
+#            [  "first"      where a new statement begins with `[a, b] := ...`, or its names
+proc meanings(tokens: [Token]) {
+    all := [t for t in tokens if t.kind != "note" and t.kind != "remark"]
+    alloc n := length(all)
+    for i in 0..n {
+        alloc kind := all[i].kind
+        if kind == "proc" { header_from(kind_at(i + 1) == "name" ? parameters_from(i + 2) : i + 1, false) }
+        elif kind == "alloc" { names_from(i + 1) }
+        elif kind == "for" {
+            alloc next := names_from(i + 1)
+            if kind_at(next) == "," { names_from(next + 1) }
+        } elif kind == "class" { parameters_from(i + 2) }
+        elif kind == "name" and kind_at(i + 1) == "name" and all[i].line == all[i + 1].line {
+            alloc word := word_of(all[i])
+            if word == "interface" { parameters_from(i + 2) }
+            elif word == "type" {
+                alloc next := parameters_from(i + 2)
+                if kind_at(next) == ":=" { type_from(next + 1) }
+            }
+        }
+    }
+    alloc open := []            # the brackets around, and how many `?` in them wait for their `:`
+    alloc choices := 0
+    for i, t in all {
+        alloc kind := t.kind
+        alloc before := kind_at(i - 1)
+        alloc ended := has_key(ENDS, before) and all[i - 1].place != "word" or before == "?" and all[i - 1].place == "type"
+        if kind == "name" and (ended or i == 0 or before == "{") and (length(open) == 0 or open[-1][0].place == "block") and is_yield(i) { t.place := "word" }
+        if has_key(CLOSED_BY, kind) {
+            if t.place == "" {
+                if kind == "{" { t.place := ended or before in ["else", "try", "finally", "except"] ? "block" : "tight" }
+                elif kind == "(" { t.place := ended or before == "proc" ? "call" : "" }
+                elif ended { t.place := is_pattern(i) ? "first" : "call" }
+            }
+            append(open, [t, choices])
+            choices := 0
+        } elif has_key(CLOSERS, kind) {
+            if length(open) > 0 {
+                alloc [opened, waiting] := list_pop(open)
+                if CLOSED_BY[opened.kind] == kind and kind == "}" { t.place := opened.place }
+                choices := waiting
+            }
+        } elif kind == "+" or kind == "-" or kind == "*" or kind == "**" or kind == "~" {
+            if not ended or before == "}" and all[i - 1].place == "block" { t.place := "one" }
+        } elif kind == "?" and t.place == "" {
+            t.place := "choice"
+            choices += 1
+        } elif kind == ":" and t.place == "" {
+            if choices > 0 {
+                t.place := "choice"
+                choices -= 1
+            } else { t.place := length(open) > 0 and open[-1][0].kind == "[" ? "slice" : "type" }
+        }
+    }
+    all := []
+}
+alloc source: Bytes := bytes_repeat(0, 0)
+proc word_of(t: Token): String { return bytes_to_string(source[t.from:t.to]) }
+
+# Is there a `:=` behind the `]` that closes the `[` at `i`, and something with a space before it?
+# Then `a [b, c] := [c, b]` are two statements.
+# Is the name at the beginning of a statement the word `yield` with a value behind it? It is one
+# if the program declares nothing of that name (ADR 84).
+proc is_yield(i: Int): Bool {
+    if word_of(all[i]) != "yield" or i + 1 == length(all) or all[i + 1].line != all[i].line { return false }
+    for k, t in all { if t.kind == "name" and kind_at(k - 1) in ["alloc", "proc", "for", "as", "(", "[", ","] and word_of(t) == "yield" { return false } }
+    return true
+}
+proc is_pattern(i: Int): Bool {
+    if all[i].line == all[i - 1].last and all[i - 1].place != "block" { return false }
+    alloc deep := 0
+    loop i < length(all) {
+        alloc kind := all[i].kind
+        if has_key(CLOSED_BY, kind) { deep += 1 } elif has_key(CLOSERS, kind) {
+            deep -= 1
+            if deep == 0 { return kind_at(i + 1) == ":=" }
+        }
+        i += 1
+    }
+    return false
+}
+
+# --- spaces ---
+
+alloc TIGHT_BEHIND := freeze({"(": true, "[": true, ".": true, "..": true, "..=": true})
+alloc TIGHT_BEFORE := freeze({")": true, "]": true, ",": true, ".": true, "..": true, "..=": true})
+
+# How many spaces belong between two tokens of a line?
+proc space_between(a: Token, b: Token): Int {
+    if b.kind == "note" { return 2 }
+    if a.kind == "remark" or b.kind == "remark" { return a.to == b.from ? 0 : 1 }
+    if has_key(TIGHT_BEHIND, a.kind) or has_key(TIGHT_BEFORE, b.kind) or a.place == "one" { return 0 }
+    if a.kind == "{" { return a.place == "block" ? 1 : 0 }
+    if b.kind == "}" { return b.place == "block" ? 1 : 0 }
+    if b.place == "call" { return 0 }
+    if a.place == "slice" or b.place == "slice" { return 0 }
+    if b.place == "type" and (b.kind == ":" or b.kind == "?") { return 0 }
+    return 1
+}
+
+# --- lines ---
+
+# What stands in a line, from the first token to the last. One that begins in the line where a
+# long string ends belongs to the line where that began.
+class Line {
+    alloc deep := 0             # how many units it is indented
+    alloc column := -1          # where it begins, if that is no matter of units
+    alloc sign := -1            # the token `:=` that sets a variable, if nothing long is before it
+    alloc sign_at := 0          # and where that is, counted from where the line begins
+    alloc wide := false         # is there more than one space before it?
+    alloc gaps := none          # the spaces before each token
+    alloc cells := []           # the tokens that stand below or above something with more spaces
+    alloc shift := 0            # how far the lines of its table move, if one of them is the first
+    alloc places := none        # the column of each token, as it will be
+    alloc again := false        # is it to be looked at once more?
+    alloc above := none         # the lines with code before and behind it, if there are only
+    alloc below := none         # comments in between
+    proc init(number, tokens) {
+        self.number := number
+        self.tokens := tokens
+    }
+}
+
+proc by_lines(tokens: [Token]): [Line] {
+    alloc out := []
+    alloc last := -1
+    for t in tokens {
+        if t.line != last { append(out, Line(t.line, [])) }
+        append(out[-1].tokens, t)
+        last := t.last
+    }
+    return out
+}
+
+# How deep does each line begin?
+#
+# - One unit deeper than the line with the bracket around it, however many brackets that one
+#   has opened. A line that begins by closing brackets is as deep as the one that opened them.
+# - What carries on an expression behind an operator at the end of a line is one unit deeper,
+#   unless a bracket indents it already.
+# - A block is as deep as the statement or the `proc` that it belongs to, also when the
+#   conditions before it take several lines.
+proc indent(lines: [Line]) {
+    alloc open := []            # [what closes it, how deep the line is that opened it, is it a block?]
+    alloc heads := [0]          # for each open bracket and the file: how deep that began to
+                                # which the next block in it belongs
+    alloc begun := 0            # how deep the line began that is carried on,
+    alloc around := 0           # and how many brackets were open there
+    alloc carried := false
+    for line in lines {
+        alloc deep := length(open) > 0 ? open[-1][1] + 1 : 0
+        if carried and length(open) <= around { deep := begun + 1 }
+        alloc leading := true
+        alloc last := ""
+        for t in line.tokens {
+            if leading and has_key(CLOSERS, t.kind) {
+                if length(open) > 0 and open[-1][0] == t.kind {
+                    deep := list_pop(open)[1]
+                    list_pop(heads)
+                }
+            } else {
+                if leading {
+                    leading := false
+                    if not carried {
+                        begun := deep
+                        around := length(open)
+                        if length(open) == 0 or open[-1][2] { heads[-1] := deep }
+                    }
+                }
+                if t.kind == "proc" {
+                    heads[-1] := deep
+                } elif has_key(CLOSED_BY, t.kind) {
+                    alloc block := t.place == "block"
+                    append(open, [CLOSED_BY[t.kind], block ? heads[-1] : deep, block])
+                    append(heads, deep)
+                } elif has_key(CLOSERS, t.kind) and length(open) > 0 and open[-1][0] == t.kind {
+                    list_pop(open)
+                    list_pop(heads)
+                }
+            }
+            if t.kind != "note" and t.kind != "remark" { last := t.kind }
+        }
+        line.deep := deep
+        if last != "" { carried := has_key(TWO_SIDED, last) }
+    }
+}
+# Behind one of these at the end of a line the expression goes on (`carries_on` in compiler.omg).
+alloc TWO_SIDED := freeze({
+    "and": true, "or": true, "??": true, "|>": true, "in": true, "is": true, "not": true, "..": true, "..=": true,
+    "==": true, "!=": true, "<": true, "<=": true, ">": true, ">=": true, "+": true, "-": true, "*": true, "/": true,
+    "//": true, "%": true, "**": true, "<<": true, ">>": true, "&": true, "|": true, "^": true
+})
+
+# --- columns ---
+#
+# One space is between two words, and so many places where somebody has put more are one
+# column of a table. These stay:
+#
+#   - `:=` below each other in lines that follow each other,
+#   - comments behind the code,
+#   - anything else that begins, or a number that ends, below or above something else.
+
+proc width(b: Bytes, t: Token): Int {
+    alloc out := 0
+    for i in t.from..t.to { if b[i] & 0xC0 != 0x80 { out += 1 } }
+    return out
+}
+# The spaces before token `i` as they were.
+proc gap_was(line: Line, i: Int): Int { return line.tokens[i].from - line.tokens[i - 1].to }
+# How wide the line is up to token `i`, from where it begins.
+proc wide_until(b: Bytes, line: Line, i: Int): Int {
+    alloc out := 0
+    for k in 0..i { out += line.gaps[k] + width(b, line.tokens[k]) }
+    return out
+}
+
+proc find_sign(line: Line) {
+    alloc deep := 0
+    for i, t in line.tokens {
+        if t.last != t.line or t.kind == "{" { return none }
+        if has_key(CLOSED_BY, t.kind) { deep += 1 } elif has_key(CLOSERS, t.kind) { deep -= 1 }
+        if t.kind == ":=" and deep == 0 {
+            line.sign := i
+            return none
+        }
+    }
+}
+
+# `:=` below each other stay below each other. `lines` set a variable each, equally deep, with nothing
+# but comments and empty lines between them. What has moved can come to stand below others: so
+# again, until nothing moves.
+proc align_signs(b: Bytes, lines: [Line]) {
+    alloc least := []           # where each can be at the earliest
+    for one in lines {
+        one.sign_at := one.tokens[one.sign].column - one.tokens[0].column
+        one.wide := gap_was(one, one.sign) > 1
+        append(least, wide_until(b, one, one.sign) + 1)
+    }
+    for turn in 0..20 { if not signs_moved(lines, least) { break } }
+    for k, one in lines { one.gaps[one.sign] := one.sign_at - least[k] + 1 }
+}
+proc signs_moved(lines: [Line], least: [Int]): Bool {
+    alloc n := length(lines)
+    alloc from := 0
+    alloc moved := false
+    loop from < n {
+        alloc column := lines[from].sign_at
+        alloc last := from
+        alloc k := from
+        # A line in between, or two, whose name has been changed belongs to them.
+        loop k < n and k - last <= 3 {
+            if lines[k].sign_at == column { last := k }
+            k += 1
+        }
+        alloc wide := false
+        alloc most := 0
+        for k in from..last + 1 {
+            if lines[k].wide { wide := true }
+            if least[k] > most { most := least[k] }
+        }
+        if most > column { column := most }
+        for k in from..last + 1 {
+            alloc at := last > from and wide ? column : least[k]
+            lines[k].wide := at > least[k]
+            if lines[k].sign_at != at {
+                lines[k].sign_at := at
+                moved := true
+            }
+        }
+        from := last + 1
+    }
+    return moved
+}
+
+# Where a line begins, now and before.
+proc start_now(line: Line, unit: Int): Int { return line.column >= 0 ? line.column : line.deep * unit }
+
+proc begins_with_number(line: Line): Bool {
+    return line.tokens[0].kind == "number" or line.tokens[0].kind == "-" and length(line.tokens) > 1 and line.tokens[1].kind == "number"
+}
+
+# Finds what may stand below or above something with more spaces than one before it: a number
+# also at the beginning of a list or of a line.
+proc find_cells(all_lines: [Line], unit: Int) {
+    alloc last := none
+    alloc number := -1
+    for line in all_lines {
+        if line.number > number + 1 { last := none }
+        number := line.number
+        if line.tokens[0].kind == "note" { continue }
+        if last != none {
+            last.below := line
+            line.above := last
+        }
+        last := line
+        for i in 1..length(line.tokens) {
+            alloc t := line.tokens[i]
+            if t.line != line.number { last := none }
+            if i == line.sign or t.kind == "note" or t.line != line.number { continue }
+            if gap_was(line, i) > (line.gaps[i] == 0 ? 0 : 1) and (line.gaps[i] == 1 or t.kind == "number" and line.tokens[i - 1].kind == "[") { append(line.cells, i) }
+        }
+    }
+    # Lines of a table: the one with the widest number says where they begin.
+    for line in all_lines {
+        if line.tokens[0].kind == "note" or line.above != none and in_table(line.above, line) { continue }
+        alloc table := [line]
+        alloc base := line.tokens[0].column
+        loop table[-1].below != none and in_table(table[-1], table[-1].below) {
+            append(table, table[-1].below)
+            if table[-1].tokens[0].column < base { base := table[-1].tokens[0].column }
+        }
+        for one in table {
+            if one.tokens[0].column > base { one.cells := [0] + one.cells }
+            one.shift := start_now(one, unit) - base
+        }
+    }
+}
+proc in_table(a: Line, b: Line): Bool { return a.deep == b.deep and begins_with_number(a) and begins_with_number(b) }
+
+# Where the tokens of a line come to stand, with its cells where they were.
+proc place(b: Bytes, line: Line, unit: Int) {
+    alloc column := start_now(line, unit)
+    alloc shift := column - line.tokens[0].column
+    alloc at := 0
+    if length(line.cells) > 0 and line.cells[0] == 0 {
+        shift := line.shift
+        column := line.tokens[0].column + shift
+        at := 1
+    }
+    line.places := []
+    for i, t in line.tokens {
+        alloc gap := line.gaps[i]
+        if at < length(line.cells) and line.cells[at] == i {
+            if t.column + shift > column + gap { gap := t.column + shift - column }
+            at += 1
+        }
+        append(line.places, column + gap)
+        column += gap + width(b, t)
+    }
+}
+# A number at the beginning of a list only stands apart from the bracket if a wider one is in its column.
+proc below_wider(b: Bytes, line: Line, i: Int): Bool {
+    alloc wide := width(b, line.tokens[i])
+    alloc end := line.places[i] + wide
+    for up in [true, false] {
+        alloc next := up ? line.above : line.below
+        loop next != none {
+            alloc found := 0
+            for k, o in next.tokens {
+                if k > 0 and o.kind == "number" and next.tokens[k - 1].kind == "[" and next.places != none and next.places[k] + width(b, o) == end { found := width(b, o) }
+            }
+            if found > wide { return true }
+            if found == 0 { break }
+            next := up ? next.above : next.below
+        }
+    }
+    return false
+}
+# Is there something in `other` that token `i` of the line stands below or above, before and now?
+proc stands_by(b: Bytes, line: Line, i: Int, other: Line?): Bool {
+    if other == none { return false }
+    alloc t := line.tokens[i]
+    alloc wide := width(b, t)
+    for k, o in other.tokens {
+        if t.kind == "number" and o.kind == "number" {
+            alloc more := width(b, o) - wide
+            if other.places[k] + more == line.places[i] and o.column + more == t.column { return true }
+        }
+        if i == 0 or k == 0 or other.places[k] != line.places[i] or o.column != t.column { continue }
+        # By chance it is there if the two have nothing else in common.
+        alloc before := line.tokens[i - 1].kind
+        if o.kind == t.kind or other.tokens[k - 1].kind == before and not has_key(ENDS, before) { return true }
+    }
+    return false
+}
+# Cells stay where they are if there is something above or below them in the end. One that
+# goes can take that from another, so again until all that are left have it.
+proc settle(b: Bytes, lines: [Line], unit: Int) {
+    alloc todo := [line for line in lines if length(line.cells) > 0]
+    for line in todo {
+        for one in [line.above, line, line.below] { if one != none and one.places == none { place(b, one, unit) } }
+    }
+    loop length(todo) > 0 {
+        for line in todo { line.again := false }
+        alloc again := []
+        for line in todo {
+            alloc stay := [i for i in line.cells if (stands_by(b, line, i, line.above) or stands_by(b, line, i, line.below)) and (i == 0 or line.gaps[i] == 1 or below_wider(b, line, i))]
+            if length(stay) == length(line.cells) { continue }
+            line.cells := stay
+            place(b, line, unit)
+            for one in [line.above, line, line.below] {
+                if one == none or length(one.cells) == 0 or one.again { continue }
+                one.again := true
+                append(again, one)
+            }
+        }
+        todo := again
+    }
+}
+
+# Leaves out the spaces that are too many, puts in those that are missing.
+proc space(b: Bytes, lines: [Line], unit: Int) {
+    for line in lines {
+        line.gaps := [i == 0 ? 0 : space_between(line.tokens[i - 1], t) for i, t in line.tokens]
+        find_sign(line)
+    }
+    alloc signs := []
+    for line in lines {
+        if line.tokens[0].kind == "note" { continue }
+        if length(signs) > 0 and (line.sign < 0 or line.deep != signs[0].deep) {
+            align_signs(b, signs)
+            signs := []
+        }
+        if line.sign > 0 { append(signs, line) }
+    }
+    align_signs(b, signs)
+    find_cells(lines, unit)
+    settle(b, lines, unit)
+    for line in lines {
+        if length(line.cells) == 0 { continue }
+        if line.cells[0] == 0 { line.column := line.places[0] }
+        for i in 1..length(line.tokens) { line.gaps[i] := line.places[i] - line.places[i - 1] - width(b, line.tokens[i - 1]) }
+    }
+}
+
+# The column of the comment behind the code of a line, or -1.
+proc note_column(line: Line): Int {
+    return length(line.tokens) > 1 and line.tokens[-1].kind == "note" and line.tokens[-1].line == line.number ? line.tokens[-1].column : -1
+}
+proc align_notes(b: Bytes, lines: [Line], unit: Int) {
+    alloc n := length(lines)
+    alloc from := 0
+    loop from < n {
+        alloc was := note_column(lines[from])
+        alloc to := from + 1
+        if was < 0 {
+            from := to
+            continue
+        }
+        loop to < n and lines[to].number == lines[to - 1].number + 1 and note_column(lines[to]) == was { to += 1 }
+        alloc column := 0
+        for k in from..to {
+            alloc line := lines[k]
+            alloc i := length(line.tokens) - 1
+            alloc begins := start_now(line, unit)
+            alloc least := begins + wide_until(b, line, i) + 2
+            if least > column { column := least }
+            alloc stays := was + begins - line.tokens[0].column
+            if (to > from + 1 or gap_was(line, i) > 2) and stays > column { column := stays }
+        }
+        for k in from..to {
+            alloc line := lines[k]
+            line.gaps[-1] := column - start_now(line, unit) - wide_until(b, line, length(line.tokens) - 1)
+        }
+        # It goes on in the lines below, if they begin nearer to it than to the code.
+        alloc half := (was + lines[to - 1].tokens[0].column) // 2
+        loop to < n and lines[to].number == lines[to - 1].number + 1 and length(lines[to].tokens) == 1 and
+            lines[to].tokens[0].kind == "note" and lines[to].tokens[0].column > half {
+            lines[to].column := column
+            to += 1
+        }
+        from := to
+    }
+}
+
+# --- the whole ---
+
+# What should be in the text, line by line: [the number of the line in the text, what
+# should be there]. A line that is missing is an empty one too many. none if a string or a
+# comment has no end.
+proc lines_of(b: Bytes, unit: String): [List]? {
+    alloc [at, first] := cc.strip_header(b)
+    alloc all_tokens := tokens(b, at, first)
+    if all_tokens == none { return none }
+    source := b
+    meanings(all_tokens)
+    source := bytes_repeat(0, 0)
+    alloc lines := by_lines(all_tokens)
+    indent(lines)
+    alloc unit_wide := unit == "\t" ? 1 : length(unit)
+    space(b, lines, unit_wide)
+    align_notes(b, lines, unit_wide)
+
+    alloc out := []
+    # The line `;;;omg`, without what is before it.
+    alloc from := cc.order_mark(b)
+    if at > from {
+        alloc number := 1
+        loop b[from] != 59 {
+            if b[from] == 10 { number += 1 }
+            from += 1
+        }
+        append(out, [number, trimmed(b, from, at)])
+    }
+    alloc last := first - 1
+    alloc opened := at == 0
+    for line in lines {
+        if line.number > last + 1 and not opened and not has_key(CLOSERS, line.tokens[0].kind) { append(out, [last + 1, ""]) }
+        alloc text := line.column >= 0 ? spaces(line.column) : list_join(list_repeat(unit, line.deep), "")
+        for i, t in line.tokens {
+            text += spaces(line.gaps[i])
+            text += t.kind == "remark" and t.last > t.line ? remark(b, t) : bytes_to_string(b[t.from:t.to])
+        }
+        last := line.number
+        for part in split_lines(text) {
+            append(out, [last, part])
+            last += 1
+        }
+        last -= 1
+        alloc behind := line.tokens[-1].kind == "note" and length(line.tokens) > 1 ? line.tokens[-2] : line.tokens[-1]
+        opened := has_key(CLOSED_BY, behind.kind)
+    }
+    return out
+}
+proc spaces(n: Int): String { return n <= 0 ? "" : list_join(list_repeat(" ", n), "") }
+# Without the blanks at the end.
+proc trimmed(b: Bytes, from: Int, to: Int): String {
+    loop to > from and is_blank(b[to - 1]) { to -= 1 }
+    return bytes_to_string(b[from:to])
+}
+# A comment of several lines keeps what is at the beginning of each.
+proc remark(b: Bytes, t: Token): String {
+    alloc out := []
+    alloc from := t.from
+    for i in t.from..t.to {
+        if b[i] == 10 {
+            append(out, trimmed(b, from, i))
+            from := i + 1
+        }
+    }
+    append(out, bytes_to_string(b[from:t.to]))
+    return list_join(out, "\n")
+}
+proc split_lines(text: String): [String] {
+    alloc out := []
+    alloc from := 0
+    loop true {
+        alloc to := str_find(text, "\n", from)
+        if to < 0 { break }
+        append(out, text[from:to])
+        from := to + 1
+    }
+    append(out, text[from:])
+    return out
+}
+
+# The whole text as it should be, or none (see lines_of).
+proc formatted(b: Bytes, unit: String): String? {
+    alloc lines := lines_of(b, unit)
+    if lines == none { return none }
+    return length(lines) == 0 ? "" : list_join([line[1] for line in lines], "\n") + "\n"
+}
+
+# Are these the same program with the same comments, but for spaces and empty lines?
+proc same_program(a: String, b: String): Bool { return same_letters(string_bytes(a), string_bytes(b)) and said(a) == said(b) }
+proc same_letters(a: Bytes, b: Bytes): Bool {
+    alloc i := cc.order_mark(a)
+    alloc j := cc.order_mark(b)
+    loop true {
+        loop i < length(a) and is_blank(a[i]) { i += 1 }
+        loop j < length(b) and is_blank(b[j]) { j += 1 }
+        if i == length(a) or j == length(b) { return i == length(a) and j == length(b) }
+        if a[i] != b[j] { return false }
+        i += 1
+        j += 1
+    }
+}
+# Its tokens without their places, and one end of a line for several.
+proc said(program: String): [List] {
+    alloc out := []
+    for [kind, value, _] in cc.tokenize(program, "") {
+        if kind == "NL" and (length(out) == 0 or out[-1][0] == "NL") { continue }
+        if kind == "EOF" and length(out) > 0 and out[-1][0] == "NL" { list_pop(out) }
+        append(out, [kind, kind == "FSTR" ? [part[:2] for part in value] : value])
+    }
+    return out
+}

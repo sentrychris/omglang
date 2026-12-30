@@ -6,7 +6,7 @@ them with the toolchain of today.
 
 `X.Y.Z.txt` names those that do something else now, each with the reason. Whoever breaks one has two ways:
 repair the change, or add the line here and the same to the changelog, under *Can break a program*. A line for a
-program that still does the same is a mistake too, so the list stays true.
+program that still does the same is a mistake too, so the list stays true. `NAME (not on Windows): ...` is for one that still does it there.
 
 The line that begins with `*:` is for all programs of the version: texts inside lists and dicts are shown in quotes since
 [ADR 103](../../docs/adr/0103-texts-in-lists-are-in-quotes.md), and nearly every program shows one. A
@@ -18,6 +18,13 @@ With each release:
 ```sh
 git archive --format=tar vX.Y.Z tests/conformance | gzip -9n > tests/kept/X.Y.Z.tar.gz
 echo '# Programs of X.Y.Z that do something else now, with the reason.' > tests/kept/X.Y.Z.txt
+```
+
+Before a release, all programs of the last one can be checked with the new `omg`, not only those of the conformance suite. They are not run.
+What is refused, and was not before, needs its line in the changelog:
+
+```sh
+tests/kept/after-upgrade.sh v0.3.0 bin/omg 3
 ```
 
 The programs stay in their archives, so that nothing else in the repository looks at old programs, and

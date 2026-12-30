@@ -80,6 +80,13 @@ proc looked at that nothing calls yet, write [types](03-language-tour.md#types-w
 for its parameters. In a file that is imported, a line behind a test may be
 meant for other programs, so less is said there.
 
+It also names the lines that use something which will go away, and what to write
+in its place. That is no mistake: the program works, and `--check` ends with 0.
+
+```
+File "shop.omg", line 9: list.min_val: Outdated since 0.4.0: use list.min(xs).
+```
+
 A syntax error comes with its line, the column (`12:18` is line 12,
 column 18, counted in characters) and often a hint. Errors further down
 are shown as well, so that one run is enough to mend several. When a `}`

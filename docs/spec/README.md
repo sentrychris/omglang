@@ -21,6 +21,7 @@ do not agree.
 | [11. Memory and limits](11-memory.md) | when something is given back, how much there may be of it |
 | [12. Built-in functions](12-builtins.md) | what holds for all of them |
 | [13. What differs](13-differences.md) | between machine code, the interpreter, C, JavaScript, and the systems |
+| [14. Tasks](14-tasks.md) | several things at once: when another goes on, how one is ended, where errors go |
 
 ## How it is written
 

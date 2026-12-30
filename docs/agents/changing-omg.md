@@ -77,6 +77,14 @@ lands in all four in one change, with a test that runs on all four.
    `tools/debugger/guest.omg`. Otherwise a program that waits there cannot
    be stopped by the debugger with the interpreter.
 
+**A private one**, for the library alone, has a name that begins with `_omg_`
+and stands in `cc_private_builtins` in place of `cc_builtins`. It needs
+no line in the pages for people, the specification and the editors (9 and 10), and
+only `std/` and its tests call it. Whatever works on a secret
+there takes the same steps for each: no `if`, no place in a list and no
+`/` or `%` depends on it, in none of the four runtimes
+([ADR 123](../adr/0123-secrets-in-constant-steps.md)).
+
 ### A new opcode
 
 1. `OP_<NAME>` with the next free number (58 is the first free one) in
@@ -210,6 +218,7 @@ the others. A suite for a new program also goes into the list `PROGRAMS` there.
 | `os-boot`, `os-net` | OMG-OS in an emulated machine, alone and on a network (needs `qemu-system-x86_64`) |
 | `ui` | the toolkit: widgets driven by events with no window, pictures of the gallery at two scales, a random user |
 | `edit` | the text editor: files, colours, finding, drafts, running programs, a random user, its window |
+| `fmt` | the formatter: what it makes of what, programs with other spaces come out the same |
 | `lsp` | the language server: what an editor asks for, the protocol, problems compared with the compiler on broken files, random typing, the text about every builtin, no false alarm in any program of the repository |
 | `debugger` | `omg-debug` with both engines, machine code and the interpreter: written-down sessions, an editor, programs at random gone through line by line. Notices a change to the layout of values, the names of the runtime, or how `vm.omg` calls procs and handles errors |
 | `term` | the terminal: compared with tmux, keys, pictures, `nano.omg` in it, a random program and user, its window |

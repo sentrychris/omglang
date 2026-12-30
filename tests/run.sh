@@ -50,6 +50,7 @@ BESIDE=(
     video
     builtins
     driver
+    fmt
     repl
     syntax
     types
@@ -115,7 +116,6 @@ BESIDE=(
     keep
     library
     kept
-    library
     parts
     keys
     lang

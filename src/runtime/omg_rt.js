@@ -140,6 +140,787 @@ function omg_bytes_copy(src, from, dst, to, count) {
     return null;
 }
 
+// ---- Digests -----------------------------------------------------------
+//
+// _omg_digest(what, state, data, from, count), for std/crypto: whole blocks of `data` go
+// into `state`. src/runtime/x64/ciphers.omg says what `what` is; 256 means nothing here.
+
+// The first 64 bits behind the point of the cube roots of the first 80 primes, as an upper and a
+// lower half each. SHA-256 takes the upper ones.
+const _OMG_ROOTS = _omg_words32(
+    '428a2f98d728ae227137449123ef65cdb5c0fbcfec4d3b2fe9b5dba58189dbbc3956c25bf348b53859f111f1b605d019923f82a4af194f9bab1c5ed5da6d8118' +
+    'd807aa98a303024212835b0145706fbe243185be4ee4b28c550c7dc3d5ffb4e272be5d74f27b896f80deb1fe3b1696b19bdc06a725c71235c19bf174cf692694' +
+    'e49b69c19ef14ad2efbe4786384f25e30fc19dc68b8cd5b5240ca1cc77ac9c652de92c6f592b02754a7484aa6ea6e4835cb0a9dcbd41fbd476f988da831153b5' +
+    '983e5152ee66dfaba831c66d2db43210b00327c898fb213fbf597fc7beef0ee4c6e00bf33da88fc2d5a79147930aa72506ca6351e003826f142929670a0e6e70' +
+    '27b70a8546d22ffc2e1b21385c26c9264d2c6dfc5ac42aed53380d139d95b3df650a73548baf63de766a0abb3c77b2a881c2c92e47edaee692722c851482353b' +
+    'a2bfe8a14cf10364a81a664bbc423001c24b8b70d0f89791c76c51a30654be30d192e819d6ef5218d69906245565a910f40e35855771202a106aa07032bbd1b8' +
+    '19a4c116b8d2d0c81e376c085141ab532748774cdf8eeb9934b0bcb5e19b48a8391c0cb3c5c95a634ed8aa4ae3418acb5b9cca4f7763e373682e6ff3d6b2b8a3' +
+    '748f82ee5defb2fc78a5636f43172f6084c87814a1f0ab728cc702081a6439ec90befffa23631e28a4506cebde82bde9bef9a3f7b2c67915c67178f2e372532b' +
+    'ca273eceea26619cd186b8c721c0c207eada7dd6cde0eb1ef57d4f7fee6ed17806f067aa72176fba0a637dc5a2c898a6113f9804bef90dae1b710b35131c471b' +
+    '28db77f523047d8432caab7b40c724933c9ebe0a15c9bebc431d67c49c100d4c4cc5d4becb3e42b6597f299cfc657e2a5fcb6fab3ad6faec6c44198c4a475817');
+// floor(2 ** 32 * |sin(i + 1)|)
+const _OMG_SINES = _omg_words32(
+    'd76aa478e8c7b756242070dbc1bdceeef57c0faf4787c62aa8304613fd469501698098d88b44f7afffff5bb1895cd7be6b901122fd987193a679438e49b40821' +
+    'f61e2562c040b340265e5a51e9b6c7aad62f105d02441453d8a1e681e7d3fbc821e1cde6c33707d6f4d50d87455a14eda9e3e905fcefa3f8676f02d98d2a4c8a' +
+    'fffa39428771f6816d9d6122fde5380ca4beea444bdecfa9f6bb4b60bebfbc70289b7ec6eaa127fad4ef308504881d05d9d4d039e6db99e51fa27cf8c4ac5665' +
+    'f4292244432aff97ab9423a7fc93a039655b59c38f0ccc92ffeff47d85845dd16fa87e4ffe2ce6e0a30143144e0811a1f7537e82bd3af2352ad7d2bbeb86d391');
+
+function _omg_words32(hex) {
+    const out = new Int32Array(hex.length / 8);
+    for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(8 * i, 8), 16);
+    return out;
+}
+
+function _omg_md5(h, b, p, count) {
+    const k = _OMG_SINES, w = new Int32Array(16);
+    let [h0, h1, h2, h3] = h;
+    for (; count > 0; count--, p += 64) {
+        for (let i = 0, q = p; i < 16; i++, q += 4) w[i] = b[q] | b[q + 1] << 8 | b[q + 2] << 16 | b[q + 3] << 24;
+        let a = h0, c = h1, d = h2, e = h3;            // a b c d of RFC 1321
+        for (let i = 0; i < 64; i++) {
+            let f, g, s;
+            if (i < 16) { f = e ^ (c & (d ^ e)); g = i; s = 0x16110C07; }
+            else if (i < 32) { f = d ^ (e & (c ^ d)); g = 5 * i + 1; s = 0x140E0905; }
+            else if (i < 48) { f = c ^ d ^ e; g = 3 * i + 5; s = 0x17100B04; }
+            else { f = d ^ (c | ~e); g = 7 * i; s = 0x150F0A06; }
+            s = s >>> ((i & 3) << 3) & 31;
+            const t = a + f + k[i] + w[g & 15] | 0;
+            a = e; e = d; d = c;
+            c = c + (t << s | t >>> 32 - s) | 0;
+        }
+        h0 = h0 + a | 0; h1 = h1 + c | 0; h2 = h2 + d | 0; h3 = h3 + e | 0;
+    }
+    h[0] = h0; h[1] = h1; h[2] = h2; h[3] = h3;
+}
+
+function _omg_sha1(h, b, p, count) {
+    const w = new Int32Array(80);
+    let [h0, h1, h2, h3, h4] = h;
+    for (; count > 0; count--, p += 64) {
+        for (let i = 0, q = p; i < 16; i++, q += 4) w[i] = b[q] << 24 | b[q + 1] << 16 | b[q + 2] << 8 | b[q + 3];
+        for (let i = 16; i < 80; i++) {
+            const t = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16];
+            w[i] = t << 1 | t >>> 31;
+        }
+        let a = h0, c = h1, d = h2, e = h3, f = h4;     // a b c d e of FIPS 180-4
+        for (let i = 0; i < 80; i++) {
+            const g = i < 20 ? (e ^ (c & (d ^ e))) + 0x5A827999 : i < 40 ? (c ^ d ^ e) + 0x6ED9EBA1 :
+                i < 60 ? (c & d | e & (c | d)) - 0x70E44324 : (c ^ d ^ e) - 0x359D3E2A;
+            const t = (a << 5 | a >>> 27) + g + f + w[i] | 0;
+            f = e; e = d; d = c << 30 | c >>> 2; c = a; a = t;
+        }
+        h0 = h0 + a | 0; h1 = h1 + c | 0; h2 = h2 + d | 0; h3 = h3 + e | 0; h4 = h4 + f | 0;
+    }
+    h[0] = h0; h[1] = h1; h[2] = h2; h[3] = h3; h[4] = h4;
+}
+
+function _omg_sha256(h, b, p, count) {
+    const k = _OMG_ROOTS, w = new Int32Array(64);
+    let [h0, h1, h2, h3, h4, h5, h6, h7] = h;
+    for (; count > 0; count--, p += 64) {
+        for (let i = 0, q = p; i < 16; i++, q += 4) w[i] = b[q] << 24 | b[q + 1] << 16 | b[q + 2] << 8 | b[q + 3];
+        for (let i = 16; i < 64; i++) {
+            const x = w[i - 15], y = w[i - 2];
+            w[i] = w[i - 16] + w[i - 7] + ((x >>> 7 | x << 25) ^ (x >>> 18 | x << 14) ^ x >>> 3) +
+                ((y >>> 17 | y << 15) ^ (y >>> 19 | y << 13) ^ y >>> 10) | 0;
+        }
+        let a = h0, c = h1, d = h2, e = h3, f = h4, g = h5, m = h6, n = h7;     // a to h
+        for (let i = 0; i < 64; i++) {
+            const t = n + ((f >>> 6 | f << 26) ^ (f >>> 11 | f << 21) ^ (f >>> 25 | f << 7)) + (m ^ f & (g ^ m)) + k[2 * i] + w[i] | 0;
+            const u = ((a >>> 2 | a << 30) ^ (a >>> 13 | a << 19) ^ (a >>> 22 | a << 10)) + (a & c | d & (a | c)) | 0;
+            n = m; m = g; g = f; f = e + t | 0; e = d; d = c; c = a; a = t + u | 0;
+        }
+        h0 = h0 + a | 0; h1 = h1 + c | 0; h2 = h2 + d | 0; h3 = h3 + e | 0;
+        h4 = h4 + f | 0; h5 = h5 + g | 0; h6 = h6 + m | 0; h7 = h7 + n | 0;
+    }
+    h[0] = h0; h[1] = h1; h[2] = h2; h[3] = h3; h[4] = h4; h[5] = h5; h[6] = h6; h[7] = h7;
+}
+
+// Words of 64 bits as an upper half and a lower one. The lower halves are added as numbers that
+// can be larger than 32 bits, and what is over goes into the upper sum.
+function _omg_sha512(h, b, p, count) {
+    const k = _OMG_ROOTS, w = new Int32Array(160);
+    const T = 4294967296;
+    for (; count > 0; count--, p += 128) {
+        for (let i = 0, q = p; i < 32; i++, q += 4) w[i] = b[q] << 24 | b[q + 1] << 16 | b[q + 2] << 8 | b[q + 3];
+        for (let i = 32; i < 160; i += 2) {
+            const xh = w[i - 30], xl = w[i - 29], yh = w[i - 4], yl = w[i - 3];
+            const l = (w[i - 31] >>> 0) + (w[i - 13] >>> 0) +
+                (((xl >>> 1 | xh << 31) ^ (xl >>> 8 | xh << 24) ^ (xl >>> 7 | xh << 25)) >>> 0) +
+                (((yl >>> 19 | yh << 13) ^ (yh >>> 29 | yl << 3) ^ (yl >>> 6 | yh << 26)) >>> 0);
+            w[i + 1] = l;
+            w[i] = w[i - 32] + w[i - 14] + ((xh >>> 1 | xl << 31) ^ (xh >>> 8 | xl << 24) ^ xh >>> 7) +
+                ((yh >>> 19 | yl << 13) ^ (yl >>> 29 | yh << 3) ^ yh >>> 6) + (l / T | 0);
+        }
+        let ah = h[0], al = h[1], bh = h[2], bl = h[3], ch = h[4], cl = h[5], dh = h[6], dl = h[7];
+        let eh = h[8], el = h[9], fh = h[10], fl = h[11], gh = h[12], gl = h[13], hh = h[14], hl = h[15];
+        for (let i = 0; i < 160; i += 2) {
+            const tl = (hl >>> 0) + (((el >>> 14 | eh << 18) ^ (el >>> 18 | eh << 14) ^ (eh >>> 9 | el << 23)) >>> 0) +
+                ((gl ^ el & (fl ^ gl)) >>> 0) + (k[i + 1] >>> 0) + (w[i + 1] >>> 0);
+            const th = hh + ((eh >>> 14 | el << 18) ^ (eh >>> 18 | el << 14) ^ (el >>> 9 | eh << 23)) +
+                (gh ^ eh & (fh ^ gh)) + k[i] + w[i] + (tl / T | 0) | 0;
+            const ul = (((al >>> 28 | ah << 4) ^ (ah >>> 2 | al << 30) ^ (ah >>> 7 | al << 25)) >>> 0) +
+                ((al & bl | cl & (al | bl)) >>> 0);
+            const uh = ((ah >>> 28 | al << 4) ^ (al >>> 2 | ah << 30) ^ (al >>> 7 | ah << 25)) + (ah & bh | ch & (ah | bh)) + (ul / T | 0) | 0;
+            hh = gh; hl = gl; gh = fh; gl = fl; fh = eh; fl = el;
+            const el2 = (dl >>> 0) + ((tl | 0) >>> 0);
+            el = el2 | 0; eh = dh + th + (el2 / T | 0) | 0;
+            dh = ch; dl = cl; ch = bh; cl = bl; bh = ah; bl = al;
+            const a = ((tl | 0) >>> 0) + ((ul | 0) >>> 0);
+            al = a | 0; ah = th + uh + (a / T | 0) | 0;
+        }
+        const s = [ah, al, bh, bl, ch, cl, dh, dl, eh, el, fh, fl, gh, gl, hh, hl];
+        for (let i = 0; i < 16; i += 2) {
+            const l = (h[i + 1] >>> 0) + (s[i + 1] >>> 0);
+            h[i] = h[i] + s[i] + (l / T | 0);
+            h[i + 1] = l;
+        }
+    }
+}
+
+// The bytes of a state as words, and back. Only MD5 has the lowest byte of a word first.
+function _omg_state(b, from, size, little) {
+    const h = new Int32Array(size / 4);
+    for (let i = 0, p = from; i < h.length; i++, p += 4) {
+        h[i] = little ? b[p] | b[p + 1] << 8 | b[p + 2] << 16 | b[p + 3] << 24 : b[p] << 24 | b[p + 1] << 16 | b[p + 2] << 8 | b[p + 3];
+    }
+    return h;
+}
+function _omg_state_out(h, b, to, size, little) {
+    for (let i = 0; i < size; i++) b[to + i] = h[i >> 2] >>> 8 * (little ? i & 3 : 3 - (i & 3));
+}
+
+function omg__omg_digest(what, state, data, from, count) {
+    if (!omg_is_int(what) || !(state instanceof OmgBytes) || !(data instanceof OmgBytes) || !omg_is_int(from) || !omg_is_int(count)) {
+        omg_panic('TypeError', '_omg_digest() expects (int, byte list, byte list, int, int)');
+    }
+    const kind = Number(what) & 15, turns = Number(what) & 16;
+    const size = [0, 16, 20, 32, 64][kind], block = kind === 4 ? 128 : 64, n = data.n;
+    if (!size || count < 0 || state.n !== (turns ? 2 * size : size) ||
+        (turns ? from != 0 || n & 7 || n === 0 || n > 2 * size : from < 0 || from > n || count > Math.floor((n - Number(from)) / block))) {
+        omg_panic('ValueError', '_omg_digest(): this does not fit together');
+    }
+    const run = [null, _omg_md5, _omg_sha1, _omg_sha256, _omg_sha512][kind], little = kind === 1;
+    if (!turns) {
+        const h = _omg_state(state.a, 0, size, little);
+        run(h, data.a, Number(from), Number(count));
+        _omg_state_out(h, state.a, 0, size, little);
+        return null;
+    }
+    // The block for the inner digest and the one for the outer: each takes the bytes that
+    // came before and has the same end every time.
+    const half = n / 2, b = new Uint8Array(block), bits = 8 * (block + half);
+    const inner = _omg_state(state.a, 0, size, little), outer = _omg_state(state.a, size, size, little), h = new Int32Array(size / 4);
+    b.set(data.a.subarray(0, half));
+    b[half] = 0x80;
+    if (little) { b[block - 8] = bits; b[block - 7] = bits >> 8; } else { b[block - 1] = bits; b[block - 2] = bits >> 8; }
+    const sum = data.a.subarray(half, n);
+    for (let i = Number(count); i > 0; i--) {
+        h.set(inner);
+        run(h, b, 0, 1);
+        _omg_state_out(h, b, 0, half, little);
+        h.set(outer);
+        run(h, b, 0, 1);
+        _omg_state_out(h, b, 0, half, little);
+        for (let j = 0; j < half; j++) sum[j] ^= b[j];
+    }
+    data.a.set(b.subarray(0, half));
+    return null;
+}
+
+// ---- Ciphers -----------------------------------------------------------
+//
+// _omg_cipher(what, context, data, from, count), for std/crypto: `count` bytes of `data` are
+// enciphered, deciphered, sealed or opened in place. src/runtime/x64/ciphers.omg says what
+// `what` is and what the first 32 bytes of the context are; 256 means nothing here. What
+// else belongs to a key is an object that the byte list has with it.
+//
+// AES is worked out with steps of logic, for two blocks at once, whose bits with the same number
+// lie in one word: a table would have to be looked into at places that depend on the key. The order
+// of the bits is that of BearSSL's aes_ct (Thomas Pornin), the steps for the table are those of
+// Boyar and Peralta (2009). Where Node.js has AES of its own, long pieces go there.
+const _OMG_AES_CTX = 1992;
+
+// The table of AES without the xor with 0x63 at its end: that is in the keys.
+function _omg_aes_table(q) {
+    const x0 = q[7], x1 = q[6], x2 = q[5], x3 = q[4], x4 = q[3], x5 = q[2], x6 = q[1], x7 = q[0];
+    const y14 = x3 ^ x5, y13 = x0 ^ x6, y9 = x0 ^ x3, y8 = x0 ^ x5, t0 = x1 ^ x2, y1 = t0 ^ x7, y4 = y1 ^ x3;
+    const y12 = y13 ^ y14, y2 = y1 ^ x0, y5 = y1 ^ x6, y3 = y5 ^ y8, t1 = x4 ^ y12, y15 = t1 ^ x5;
+    const y20 = t1 ^ x1, y6 = y15 ^ x7, y10 = y15 ^ t0, y11 = y20 ^ y9, y7 = x7 ^ y11, y17 = y10 ^ y11;
+    const y19 = y10 ^ y8, y16 = t0 ^ y11, y21 = y13 ^ y16, y18 = x0 ^ y16, t2 = y12 & y15;
+    const t4 = (y3 & y6) ^ t2, t6 = (y4 & x7) ^ t2, t7 = y13 & y16, t9 = (y5 & y1) ^ t7;
+    const t11 = (y2 & y7) ^ t7, t12 = y9 & y11, t14 = (y14 & y17) ^ t12, t16 = (y8 & y10) ^ t12;
+    const t21 = (t4 ^ t14) ^ y20, t22 = (t6 ^ t16) ^ y19, t23 = (t9 ^ t14) ^ y21, t24 = (t11 ^ t16) ^ y18;
+    const t25 = t21 ^ t22, t26 = t21 & t23, t27 = t24 ^ t26, t29 = (t25 & t27) ^ t22, t30 = t23 ^ t24;
+    const t31 = t22 ^ t26, t33 = (t31 & t30) ^ t24, t34 = t23 ^ t33, t35 = t27 ^ t33, t36 = t24 & t35;
+    const t37 = t36 ^ t34, t38 = t27 ^ t36, t40 = t25 ^ (t29 & t38), t41 = t40 ^ t37, t42 = t29 ^ t33;
+    const t43 = t29 ^ t40, t44 = t33 ^ t37, t45 = t42 ^ t41, z0 = t44 & y15, z1 = t37 & y6, z2 = t33 & x7;
+    const z3 = t43 & y16, z4 = t40 & y1, z5 = t29 & y7, z6 = t42 & y11, z7 = t45 & y17, z8 = t41 & y10;
+    const z9 = t44 & y12, z10 = t37 & y3, z11 = t33 & y4, z12 = t43 & y13, z13 = t40 & y5, z14 = t29 & y2;
+    const z15 = t42 & y9, z16 = t45 & y14, z17 = t41 & y8, t46 = z15 ^ z16, t47 = z10 ^ z11, t48 = z5 ^ z13;
+    const t49 = z9 ^ z10, t50 = z2 ^ z12, t51 = z2 ^ z5, t52 = z7 ^ z8, t53 = z0 ^ z3, t54 = z6 ^ z7;
+    const t55 = z16 ^ z17, t56 = z12 ^ t48, t57 = t50 ^ t53, t58 = z4 ^ t46, t59 = z3 ^ t54, t60 = t46 ^ t57;
+    const t61 = z14 ^ t57, t62 = t52 ^ t58, t63 = t49 ^ t58, t64 = z4 ^ t59, t65 = t61 ^ t62, t66 = z1 ^ t63;
+    const s0 = t59 ^ t63, s6 = t56 ^ t62, s7 = t48 ^ t60, t67 = t64 ^ t65, s3 = t53 ^ t66, s4 = t51 ^ t66;
+    const s5 = t47 ^ t65, s1 = t64 ^ s3, s2 = t55 ^ t67;
+    q[0] = s7; q[1] = s6; q[2] = s5; q[3] = s4; q[4] = s3; q[5] = s2; q[6] = s1; q[7] = s0;
+}
+
+function _omg_aes_straight(q) {
+    const [a, b, c, d, e, f, g, h] = q;
+    q[0] = h ^ f ^ c; q[1] = a ^ g ^ d; q[2] = b ^ h ^ e; q[3] = c ^ a ^ f;
+    q[4] = d ^ b ^ g; q[5] = e ^ c ^ h; q[6] = f ^ d ^ a; q[7] = g ^ e ^ b;
+}
+
+function _omg_aes_shift(q, back) {
+    for (let i = 0; i < 8; i++) {
+        const x = q[i];
+        q[i] = back
+            ? x & 0xFF | (x & 0x3F00) << 2 | (x & 0xC000) >>> 6 | (x & 0xF0000) << 4 | (x & 0xF00000) >>> 4 | (x & 0x3000000) << 6 | (x & 0xFC000000) >>> 2
+            : x & 0xFF | (x & 0xFC00) >>> 2 | (x & 0x300) << 6 | (x & 0xF0000) << 4 | (x & 0xF00000) >>> 4 | (x & 0xC0000000) >>> 6 | (x & 0x3F000000) << 2;
+    }
+}
+
+function _omg_aes_mix(q) {
+    const [a, b, c, d, e, f, g, h] = q;
+    const an = a >>> 8 | a << 24, bn = b >>> 8 | b << 24, cn = c >>> 8 | c << 24, dn = d >>> 8 | d << 24;
+    const en = e >>> 8 | e << 24, fn = f >>> 8 | f << 24, gn = g >>> 8 | g << 24, hn = h >>> 8 | h << 24;
+    const at = a ^ an, bt = b ^ bn, ct = c ^ cn, dt = d ^ dn, et = e ^ en, ft = f ^ fn, gt = g ^ gn, ht = h ^ hn;
+    q[0] = ht ^ an ^ (at >>> 16 | at << 16);
+    q[1] = at ^ ht ^ bn ^ (bt >>> 16 | bt << 16);
+    q[2] = bt ^ cn ^ (ct >>> 16 | ct << 16);
+    q[3] = ct ^ ht ^ dn ^ (dt >>> 16 | dt << 16);
+    q[4] = dt ^ ht ^ en ^ (et >>> 16 | et << 16);
+    q[5] = et ^ fn ^ (ft >>> 16 | ft << 16);
+    q[6] = ft ^ gn ^ (gt >>> 16 | gt << 16);
+    q[7] = gt ^ hn ^ (ht >>> 16 | ht << 16);
+}
+
+// The same backwards is the same forwards after this.
+function _omg_aes_unmix(q) {
+    const d = q.map((v) => v ^ (v >>> 16 | v << 16));
+    q[0] ^= d[6]; q[1] ^= d[6] ^ d[7]; q[2] ^= d[0] ^ d[7]; q[3] ^= d[1] ^ d[6];
+    q[4] ^= d[2] ^ d[6] ^ d[7]; q[5] ^= d[3] ^ d[7]; q[6] ^= d[4]; q[7] ^= d[5];
+}
+
+// Eight words of two blocks <-> eight with a bit of each of their bytes.
+function _omg_aes_places(q) {
+    for (let step = 1, mask = 0x55555555; step < 8; step <<= 1, mask = step === 2 ? 0x33333333 : 0x0F0F0F0F) {
+        for (let i = 0; i < 8; i++) {
+            if (i & step) continue;
+            const t = (q[i] >>> step ^ q[i + step]) & mask;
+            q[i + step] ^= t;
+            q[i] ^= t << step;
+        }
+    }
+}
+
+// The blocks of the words w: 0 2 4 6 are the first, 1 3 5 7 the second.
+function _omg_aes_two(keys, rounds, q, back) {
+    let k = back ? 8 * rounds : 0;
+    const way = back ? -8 : 8;
+    _omg_aes_places(q);
+    for (let i = 0; i < 8; i++) q[i] ^= keys[k + i];
+    for (let r = 1; r <= rounds; r++) {
+        k += way;
+        _omg_aes_shift(q, back);
+        if (back) { _omg_aes_straight(q); _omg_aes_table(q); _omg_aes_straight(q); } else _omg_aes_table(q);
+        if (!back && r < rounds) _omg_aes_mix(q);
+        for (let i = 0; i < 8; i++) q[i] ^= keys[k + i];
+        if (back && r < rounds) { _omg_aes_unmix(q); _omg_aes_mix(q); }
+    }
+    _omg_aes_places(q);
+}
+
+// `w` has whole blocks as words, the lowest byte first; an odd one is done with an empty one.
+function _omg_aes_words(c, w, n, back) {
+    const q = c.work;
+    for (let i = 0; i < n; i += 2) {
+        for (let k = 0; k < 4; k++) {
+            q[2 * k] = w[4 * i + k];
+            q[2 * k + 1] = i + 1 < n ? w[4 * i + 4 + k] : 0;
+        }
+        _omg_aes_two(c.keys, c.rounds, q, back);
+        for (let k = 0; k < 4; k++) {
+            w[4 * i + k] = q[2 * k];
+            if (i + 1 < n) w[4 * i + 4 + k] = q[2 * k + 1];
+        }
+    }
+    q.fill(0);
+}
+
+function _omg_words_in(b, p, n) {
+    const w = new Int32Array(n);
+    for (let i = 0; i < n; i++, p += 4) w[i] = b[p] | b[p + 1] << 8 | b[p + 2] << 16 | b[p + 3] << 24;
+    return w;
+}
+function _omg_words_out(w, b, p, n) {
+    for (let i = 0; i < n; i++, p += 4) {
+        const v = w[i];
+        b[p] = v; b[p + 1] = v >> 8; b[p + 2] = v >> 16; b[p + 3] = v >> 24;
+    }
+}
+
+function _omg_aes_blocks(c, b, p, n, back) {
+    const w = _omg_words_in(b, p, 4 * n);
+    _omg_aes_words(c, w, n, back);
+    _omg_words_out(w, b, p, 4 * n);
+}
+
+function _omg_aes_word(w) {
+    const q = new Int32Array(8);
+    q[0] = w;
+    _omg_aes_places(q);
+    _omg_aes_table(q);
+    _omg_aes_places(q);
+    return q[0] ^ 0x63636363;
+}
+
+function _omg_aes_key(state, b, p, count) {
+    const words = count / 4, rounds = words + 6, keys = new Int32Array(8 * (rounds + 1));
+    const w = new Int32Array(4 * (rounds + 1));
+    w.set(_omg_words_in(b, p, words));
+    for (let i = words, more = 1; i < w.length; i++) {
+        let v = w[i - 1];
+        if (i % words === 0) {
+            v = _omg_aes_word(v >>> 8 | v << 24) ^ more;
+            more = more << 1 ^ (more >> 7) * 0x11B;
+        } else if (words === 8 && i % words === 4) v = _omg_aes_word(v);
+        w[i] = w[i - words] ^ v;
+    }
+    for (let r = 0; r <= rounds; r++) {
+        const q = new Int32Array(8);
+        for (let k = 0; k < 4; k++) q[2 * k] = q[2 * k + 1] = w[4 * r + k];
+        _omg_aes_places(q);
+        for (let i = 0; i < 8; i++) keys[8 * r + i] = r > 0 && 0x63 >> i & 1 ? ~q[i] : q[i];
+    }
+    state.a.fill(0, 0, state.n);
+    const c = { rounds, keys, work: new Int32Array(8), hash: null, extra: null, key: b.slice(p, p + count) };
+    // The key of GCM's hash is 16 zeros, enciphered.
+    const h = new Uint8Array(16);
+    _omg_aes_blocks(c, h, 0, 1, false);
+    c.hash = _omg_ghash_parts(_omg_be32(h, 12), _omg_be32(h, 8), _omg_be32(h, 4), _omg_be32(h, 0), new Int32Array(18));
+    state.cipher = c;
+}
+
+function _omg_be32(b, p) { return b[p] << 24 | b[p + 1] << 16 | b[p + 2] << 8 | b[p + 3]; }
+function _omg_put_be32(b, p, v) { b[p] = v >> 24; b[p + 1] = v >> 16; b[p + 2] = v >> 8; b[p + 3] = v; }
+function _omg_xor_bytes(to, p, from, q, n) { for (let i = 0; i < n; i++) to[p + i] ^= from[q + i]; }
+
+// The enciphered count over the bytes. All 128 bits count.
+function _omg_aes_count(c, s, b, p, count) {
+    const at = [0, 4, 8, 12].map((i) => _omg_be32(s, i));
+    for (; count > 0; count -= 512, p += 512) {
+        const some = Math.min(count, 512), n = some + 15 >> 4, w = new Int32Array(4 * n);
+        for (let i = 0; i < n; i++) {
+            for (let k = 0; k < 4; k++) {
+                const v = at[k];
+                w[4 * i + k] = v >>> 24 | v >>> 8 & 0xFF00 | v << 8 & 0xFF0000 | v << 24;
+            }
+            for (let k = 3; k >= 0; k--) {
+                at[k] = at[k] + 1 | 0;
+                if (at[k] !== 0) break;
+            }
+        }
+        _omg_aes_words(c, w, n, false);
+        const whole = some >> 2;
+        for (let i = 0, q = p; i < whole; i++, q += 4) {
+            const v = w[i];
+            b[q] ^= v; b[q + 1] ^= v >> 8; b[q + 2] ^= v >> 16; b[q + 3] ^= v >> 24;
+        }
+        for (let i = 4 * whole; i < some; i++) b[p + i] ^= w[i >> 2] >> 8 * (i & 3);
+    }
+    for (let k = 0; k < 4; k++) _omg_put_be32(s, 4 * k, at[k]);
+}
+
+function _omg_aes_chain(c, s, b, p, n, write) {
+    for (; n > 0; n--, p += 16) {
+        _omg_xor_bytes(s, 16, b, p, 16);
+        _omg_aes_blocks(c, s, 16, 1, false);
+        if (write) b.set(s.subarray(16, 32), p);
+    }
+}
+
+function _omg_aes_unchain(c, s, b, p, n) {
+    for (; n > 0; n -= 32, p += 512) {
+        const some = 16 * Math.min(n, 32), kept = b.slice(p, p + some);
+        _omg_aes_blocks(c, b, p, some / 16, true);
+        _omg_xor_bytes(b, p, s, 16, 16);
+        _omg_xor_bytes(b, p + 16, kept, 0, some - 16);
+        s.set(kept.subarray(some - 16), 16);
+    }
+}
+
+function _omg_aes_xts(c, s, b, p, n, back) {
+    const t = _omg_words_in(s, 0, 4);
+    for (; n > 0; n -= 32, p += 512) {
+        const some = 4 * Math.min(n, 32), w = _omg_words_in(b, p, some), tweaks = new Int32Array(some);
+        for (let i = 0; i < some; i += 4) {
+            tweaks.set(t, i);
+            const over = t[3] >> 31;
+            t[3] = t[3] << 1 | t[2] >>> 31;
+            t[2] = t[2] << 1 | t[1] >>> 31;
+            t[1] = t[1] << 1 | t[0] >>> 31;
+            t[0] = t[0] << 1 ^ over & 0x87;
+        }
+        for (let i = 0; i < some; i++) w[i] ^= tweaks[i];
+        _omg_aes_words(c, w, some / 4, back);
+        for (let i = 0; i < some; i++) w[i] ^= tweaks[i];
+        _omg_words_out(w, b, p, some);
+    }
+    _omg_words_out(t, s, 0, 4);
+}
+
+// The lower half of a product without carries. In each part of the numbers only every fourth bit is
+// used, so no carry gets to the next one that counts. The upper half is the lower one of both
+// turned round. (As in BearSSL's ghash_ctmul32.)
+function _omg_product_low(a, b) {
+    const a0 = a & 0x11111111, a1 = a & 0x22222222, a2 = a & 0x44444444, a3 = a & 0x88888888;
+    const b0 = b & 0x11111111, b1 = b & 0x22222222, b2 = b & 0x44444444, b3 = b & 0x88888888;
+    return (Math.imul(a0, b0) ^ Math.imul(a1, b3) ^ Math.imul(a2, b2) ^ Math.imul(a3, b1)) & 0x11111111 |
+        (Math.imul(a0, b1) ^ Math.imul(a1, b0) ^ Math.imul(a2, b3) ^ Math.imul(a3, b2)) & 0x22222222 |
+        (Math.imul(a0, b2) ^ Math.imul(a1, b1) ^ Math.imul(a2, b0) ^ Math.imul(a3, b3)) & 0x44444444 |
+        (Math.imul(a0, b3) ^ Math.imul(a1, b2) ^ Math.imul(a2, b1) ^ Math.imul(a3, b0)) & 0x88888888;
+}
+function _omg_bits_back(v) {
+    v = (v & 0x55555555) << 1 | v >>> 1 & 0x55555555;
+    v = (v & 0x33333333) << 2 | v >>> 2 & 0x33333333;
+    v = (v & 0x0F0F0F0F) << 4 | v >>> 4 & 0x0F0F0F0F;
+    return v >>> 24 | v >>> 8 & 0xFF00 | v << 8 & 0xFF0000 | v << 24;
+}
+
+// The nine sums of four words (the lowest first) that Karatsuba's way multiplies, and the same turned round.
+function _omg_ghash_parts(a, b, c, d, out) {
+    for (let i = 0; i < 18; i += 9) {
+        out[i] = a; out[i + 1] = b; out[i + 2] = a ^ b;
+        out[i + 3] = c; out[i + 4] = d; out[i + 5] = c ^ d;
+        out[i + 6] = a ^ c; out[i + 7] = b ^ d; out[i + 8] = a ^ b ^ c ^ d;
+        a = _omg_bits_back(a); b = _omg_bits_back(b); c = _omg_bits_back(c); d = _omg_bits_back(d);
+    }
+    return out;
+}
+
+// GCM's hash: the bytes go into the sum, with zeros behind them up to a whole block.
+function _omg_ghash(c, s, b, p, count) {
+    let y3 = _omg_be32(s, 16), y2 = _omg_be32(s, 20), y1 = _omg_be32(s, 24), y0 = _omg_be32(s, 28);
+    const h = c.hash, y = new Int32Array(18), low = new Int32Array(9), high = new Int32Array(9), z = new Int32Array(8);
+    for (; count > 0; count -= 16, p += 16) {
+        if (count < 16) {
+            const last = new Uint8Array(16);
+            last.set(b.subarray(p, p + count));
+            b = last;
+            p = 0;
+        }
+        _omg_ghash_parts(y0 ^ _omg_be32(b, p + 12), y1 ^ _omg_be32(b, p + 8), y2 ^ _omg_be32(b, p + 4), y3 ^ _omg_be32(b, p), y);
+        for (let i = 0; i < 9; i++) {
+            low[i] = _omg_product_low(y[i], h[i]);
+            high[i] = _omg_bits_back(_omg_product_low(y[i + 9], h[i + 9])) >>> 1;
+        }
+        // Four words from each three of them: those of the lower half, the upper one, and both in the middle.
+        for (let i = 0; i < 9; i += 3) {
+            low[i + 2] ^= low[i] ^ low[i + 1] ^ high[i];
+            high[i + 2] ^= high[i] ^ high[i + 1] ^ low[i + 1];
+        }
+        z[0] = low[0]; z[1] = low[2]; z[2] = high[2]; z[3] = high[1];
+        z[4] = low[3]; z[5] = low[5]; z[6] = high[5]; z[7] = high[4];
+        const m0 = low[6] ^ z[0] ^ z[4], m1 = low[8] ^ z[1] ^ z[5], m2 = high[8] ^ z[2] ^ z[6], m3 = high[7] ^ z[3] ^ z[7];
+        z[2] ^= m0; z[3] ^= m1; z[4] ^= m2; z[5] ^= m3;
+        for (let i = 7; i > 0; i--) z[i] = z[i] << 1 | z[i - 1] >>> 31;
+        z[0] <<= 1;
+        for (let i = 0; i < 4; i++) {
+            const v = z[i];
+            z[i + 4] ^= v ^ v >>> 1 ^ v >>> 2 ^ v >>> 7;
+            z[i + 3] ^= v << 31 ^ v << 30 ^ v << 25;
+        }
+        y0 = z[4]; y1 = z[5]; y2 = z[6]; y3 = z[7];
+    }
+    _omg_put_be32(s, 16, y3); _omg_put_be32(s, 20, y2); _omg_put_be32(s, 24, y1); _omg_put_be32(s, 28, y0);
+}
+
+function _omg_gcm_tag(c, s, count) {
+    const work = new Uint8Array(16);
+    _omg_put_be32(work, 0, Math.floor(c.extra / 0x20000000));
+    _omg_put_be32(work, 4, c.extra << 3);
+    _omg_put_be32(work, 8, Math.floor(count / 0x20000000));
+    _omg_put_be32(work, 12, count << 3);
+    _omg_ghash(c, s, work, 0, 16);
+    _omg_put_be32(s, 12, 1);
+    work.set(s.subarray(0, 16));
+    _omg_aes_blocks(c, work, 0, 1, false);
+    _omg_xor_bytes(s, 16, work, 0, 16);
+}
+
+function _omg_other_tag(s, b, p) {
+    let differs = 0;
+    for (let i = 0; i < 16; i++) differs |= b[p + i] ^ s[16 + i];
+    return differs !== 0;
+}
+
+// ChaCha20 and Poly1305 (RFC 8439). The key is at 32 in the context, what belongs to the tag
+// in `poly` beside it.
+const _OMG_CHACHA_CTX = 128;
+
+// The sixteen words that a block begins with.
+function _omg_chacha_words(s) {
+    const w = new Int32Array(16);
+    w[0] = 0x61707865; w[1] = 0x3320646E; w[2] = 0x79622D32; w[3] = 0x6B206574;
+    w.set(_omg_words_in(s, 32, 8), 4);
+    w.set(_omg_words_in(s, 0, 4), 12);
+    return w;
+}
+
+// What a block becomes. `add`: with what it began with, as always but for HChaCha20.
+function _omg_chacha_block(w, out, add) {
+    let a0 = w[0], a1 = w[1], a2 = w[2], a3 = w[3], b0 = w[4], b1 = w[5], b2 = w[6], b3 = w[7];
+    let c0 = w[8], c1 = w[9], c2 = w[10], c3 = w[11], d0 = w[12], d1 = w[13], d2 = w[14], d3 = w[15];
+    for (let i = 0; i < 10; i++) {
+        a0 = a0 + b0 | 0; d0 ^= a0; d0 = d0 << 16 | d0 >>> 16; c0 = c0 + d0 | 0; b0 ^= c0; b0 = b0 << 12 | b0 >>> 20;
+        a0 = a0 + b0 | 0; d0 ^= a0; d0 = d0 << 8 | d0 >>> 24; c0 = c0 + d0 | 0; b0 ^= c0; b0 = b0 << 7 | b0 >>> 25;
+        a1 = a1 + b1 | 0; d1 ^= a1; d1 = d1 << 16 | d1 >>> 16; c1 = c1 + d1 | 0; b1 ^= c1; b1 = b1 << 12 | b1 >>> 20;
+        a1 = a1 + b1 | 0; d1 ^= a1; d1 = d1 << 8 | d1 >>> 24; c1 = c1 + d1 | 0; b1 ^= c1; b1 = b1 << 7 | b1 >>> 25;
+        a2 = a2 + b2 | 0; d2 ^= a2; d2 = d2 << 16 | d2 >>> 16; c2 = c2 + d2 | 0; b2 ^= c2; b2 = b2 << 12 | b2 >>> 20;
+        a2 = a2 + b2 | 0; d2 ^= a2; d2 = d2 << 8 | d2 >>> 24; c2 = c2 + d2 | 0; b2 ^= c2; b2 = b2 << 7 | b2 >>> 25;
+        a3 = a3 + b3 | 0; d3 ^= a3; d3 = d3 << 16 | d3 >>> 16; c3 = c3 + d3 | 0; b3 ^= c3; b3 = b3 << 12 | b3 >>> 20;
+        a3 = a3 + b3 | 0; d3 ^= a3; d3 = d3 << 8 | d3 >>> 24; c3 = c3 + d3 | 0; b3 ^= c3; b3 = b3 << 7 | b3 >>> 25;
+        a0 = a0 + b1 | 0; d3 ^= a0; d3 = d3 << 16 | d3 >>> 16; c2 = c2 + d3 | 0; b1 ^= c2; b1 = b1 << 12 | b1 >>> 20;
+        a0 = a0 + b1 | 0; d3 ^= a0; d3 = d3 << 8 | d3 >>> 24; c2 = c2 + d3 | 0; b1 ^= c2; b1 = b1 << 7 | b1 >>> 25;
+        a1 = a1 + b2 | 0; d0 ^= a1; d0 = d0 << 16 | d0 >>> 16; c3 = c3 + d0 | 0; b2 ^= c3; b2 = b2 << 12 | b2 >>> 20;
+        a1 = a1 + b2 | 0; d0 ^= a1; d0 = d0 << 8 | d0 >>> 24; c3 = c3 + d0 | 0; b2 ^= c3; b2 = b2 << 7 | b2 >>> 25;
+        a2 = a2 + b3 | 0; d1 ^= a2; d1 = d1 << 16 | d1 >>> 16; c0 = c0 + d1 | 0; b3 ^= c0; b3 = b3 << 12 | b3 >>> 20;
+        a2 = a2 + b3 | 0; d1 ^= a2; d1 = d1 << 8 | d1 >>> 24; c0 = c0 + d1 | 0; b3 ^= c0; b3 = b3 << 7 | b3 >>> 25;
+        a3 = a3 + b0 | 0; d2 ^= a3; d2 = d2 << 16 | d2 >>> 16; c1 = c1 + d2 | 0; b0 ^= c1; b0 = b0 << 12 | b0 >>> 20;
+        a3 = a3 + b0 | 0; d2 ^= a3; d2 = d2 << 8 | d2 >>> 24; c1 = c1 + d2 | 0; b0 ^= c1; b0 = b0 << 7 | b0 >>> 25;
+    }
+    out[0] = a0; out[1] = a1; out[2] = a2; out[3] = a3; out[4] = b0; out[5] = b1; out[6] = b2; out[7] = b3;
+    out[8] = c0; out[9] = c1; out[10] = c2; out[11] = c3; out[12] = d0; out[13] = d1; out[14] = d2; out[15] = d3;
+    if (add) for (let i = 0; i < 16; i++) out[i] = out[i] + w[i] | 0;
+}
+
+function _omg_chacha_over(s, b, p, count) {
+    const w = _omg_chacha_words(s), out = new Int32Array(16);
+    for (; count >= 64; count -= 64, p += 64) {
+        _omg_chacha_block(w, out, true);
+        for (let i = 0, k = p; i < 16; i++, k += 4) {
+            const v = out[i];
+            b[k] ^= v; b[k + 1] ^= v >> 8; b[k + 2] ^= v >> 16; b[k + 3] ^= v >> 24;
+        }
+        w[12]++;
+    }
+    if (count > 0) {
+        _omg_chacha_block(w, out, true);
+        for (let i = 0; i < count; i++) b[p + i] ^= out[i >> 2] >> 8 * (i & 3);
+        w[12]++;
+    }
+    _omg_words_out(w.subarray(12, 13), s, 0, 1);
+}
+
+// Numbers of 130 bits are in six parts of 22 bits, so that no sum of products has more than the
+// 53 bits that a number has here.
+function _omg_poly_begin(b, p) {
+    const k = _omg_words_in(b, p, 4);
+    k[0] &= 0x0FFFFFFF; k[1] &= 0x0FFFFFFC; k[2] &= 0x0FFFFFFC; k[3] &= 0x0FFFFFFC;
+    const r = new Float64Array(6);
+    _omg_poly_parts(k[0], k[1], k[2], k[3], r);
+    return { h: new Float64Array(6), r, pad: _omg_words_in(b, p + 16, 4), proved: 0 };
+}
+function _omg_poly_parts(a, b, c, d, to) {
+    to[0] = a & 0x3FFFFF;
+    to[1] = (a >>> 22 | b << 10) & 0x3FFFFF;
+    to[2] = (b >>> 12 | c << 20) & 0x3FFFFF;
+    to[3] = c >>> 2 & 0x3FFFFF;
+    to[4] = (c >>> 24 | d << 8) & 0x3FFFFF;
+    to[5] = d >>> 14;
+}
+
+// `n` blocks more. `above` is the 1 that stands above each, or 0 for one that has it in it.
+function _omg_poly_blocks(poly, b, p, n, above) {
+    const h = poly.h, r = poly.r, m = new Float64Array(6), up = 0x400000, down = 1 / up;
+    const r0 = r[0], r1 = r[1], r2 = r[2], r3 = r[3], r4 = r[4], r5 = r[5];
+    // Six parts are 132 bits: what is above them counts 4 * 5 times.
+    const m1 = 20 * r1, m2 = 20 * r2, m3 = 20 * r3, m4 = 20 * r4, m5 = 20 * r5;
+    let h0 = h[0], h1 = h[1], h2 = h[2], h3 = h[3], h4 = h[4], h5 = h[5];
+    for (; n > 0; n--, p += 16) {
+        _omg_poly_parts(b[p] | b[p + 1] << 8 | b[p + 2] << 16 | b[p + 3] << 24,
+            b[p + 4] | b[p + 5] << 8 | b[p + 6] << 16 | b[p + 7] << 24,
+            b[p + 8] | b[p + 9] << 8 | b[p + 10] << 16 | b[p + 11] << 24,
+            b[p + 12] | b[p + 13] << 8 | b[p + 14] << 16 | b[p + 15] << 24, m);
+        h0 += m[0]; h1 += m[1]; h2 += m[2]; h3 += m[3]; h4 += m[4]; h5 += m[5] + above * 0x40000;
+        let d0 = h0 * r0 + h1 * m5 + h2 * m4 + h3 * m3 + h4 * m2 + h5 * m1;
+        let d1 = h0 * r1 + h1 * r0 + h2 * m5 + h3 * m4 + h4 * m3 + h5 * m2;
+        let d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * m5 + h4 * m4 + h5 * m3;
+        let d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * m5 + h5 * m4;
+        let d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0 + h5 * m5;
+        let d5 = h0 * r5 + h1 * r4 + h2 * r3 + h3 * r2 + h4 * r1 + h5 * r0;
+        let over = Math.floor(d0 * down);
+        h0 = d0 - over * up;
+        d1 += over; over = Math.floor(d1 * down); h1 = d1 - over * up;
+        d2 += over; over = Math.floor(d2 * down); h2 = d2 - over * up;
+        d3 += over; over = Math.floor(d3 * down); h3 = d3 - over * up;
+        d4 += over; over = Math.floor(d4 * down); h4 = d4 - over * up;
+        d5 += over; over = Math.floor(d5 * down); h5 = d5 - over * up;
+        h0 += over * 20; over = Math.floor(h0 * down); h0 -= over * up;
+        h1 += over;
+    }
+    h[0] = h0; h[1] = h1; h[2] = h2; h[3] = h3; h[4] = h4; h[5] = h5;
+}
+
+// The bytes with zeros behind them up to a whole block; or, for `one`, with a 1 first.
+function _omg_poly_bytes(poly, b, p, count, one) {
+    const n = Math.floor(count / 16), rest = count % 16;
+    _omg_poly_blocks(poly, b, p, n, 1);
+    if (rest > 0) {
+        const last = new Uint8Array(16);
+        last.set(b.subarray(p + 16 * n, p + count));
+        if (one) last[rest] = 1;
+        _omg_poly_blocks(poly, last, 0, 1, one ? 0 : 1);
+    }
+}
+
+function _omg_poly_end(poly, s) {
+    // The parts fit into 32 bits now. The highest one has 20 bits of the 130.
+    const h = Int32Array.from(poly.h), g = new Int32Array(6);
+    let over = 0;
+    for (let turn = 0; turn < 2; turn++) {
+        for (let i = 0; i < 6; i++) {
+            h[i] += over;
+            over = h[i] >>> (i < 5 ? 22 : 20);
+            h[i] &= i < 5 ? 0x3FFFFF : 0xFFFFF;
+        }
+        over *= 5;
+    }
+    h[0] += over;
+    // Five more: is it 2 ** 130 then, that is it, without what is above.
+    over = 5;
+    for (let i = 0; i < 6; i++) {
+        g[i] = h[i] + over;
+        over = g[i] >>> (i < 5 ? 22 : 20);
+        g[i] &= i < 5 ? 0x3FFFFF : 0xFFFFF;
+    }
+    for (let i = 0; i < 6; i++) h[i] ^= (h[i] ^ g[i]) & -over;
+    const words = [h[0] | h[1] << 22, h[1] >>> 10 | h[2] << 12, h[2] >>> 20 | h[3] << 2 | h[4] << 24, h[4] >>> 8 | h[5] << 14];
+    let sum = 0;
+    for (let i = 0; i < 4; i++) {
+        sum += (words[i] >>> 0) + (poly.pad[i] >>> 0);
+        const v = sum | 0, k = 16 + 4 * i;
+        s[k] = v; s[k + 1] = v >> 8; s[k + 2] = v >> 16; s[k + 3] = v >> 24;
+        sum = Math.floor(sum / 0x100000000);
+    }
+}
+
+function _omg_chacha_tag(poly, s, count) {
+    const sizes = new Int32Array(4), last = new Uint8Array(16);
+    sizes[0] = poly.proved | 0; sizes[1] = poly.proved / 0x100000000;
+    sizes[2] = count | 0; sizes[3] = count / 0x100000000;
+    _omg_words_out(sizes, last, 0, 4);
+    _omg_poly_blocks(poly, last, 0, 1, 1);
+    _omg_poly_end(poly, s);
+}
+
+function _omg_chacha(op, state, data, p, size) {
+    const s = state.a, b = data.a, n = data.n;
+    let fits = state.n === _OMG_CHACHA_CTX && p >= 0 && size >= 0 && p <= n && size <= n - p && op <= 26;
+    if (fits) {
+        if (op === 20) fits = size === 32;
+        // The number of a block has 32 bits.
+        if (op === 21) fits = Math.ceil(size / 64) <= 0x100000000 - (_omg_words_in(s, 0, 1)[0] >>> 0);
+        if (op === 23 || op === 24) fits = state.poly && n - p - size >= 16 && size <= 0x3FFFFFFFC0;
+    }
+    if (!fits) omg_panic('ValueError', '_omg_cipher(): this does not fit together');
+    const number = v => { s[0] = v; s[1] = s[2] = s[3] = 0; };
+    switch (op) {
+        case 20: {
+            const key = b.slice(p, p + 32);
+            s.fill(0, 0, _OMG_CHACHA_CTX);
+            s.set(key, 32);
+            break;
+        }
+        case 21: _omg_chacha_over(s, b, p, size); break;
+        case 22: {
+            // The key for the tag is the block with the number 0.
+            const key = new Uint8Array(64);
+            number(0);
+            _omg_chacha_over(s, key, 0, 64);
+            state.poly = _omg_poly_begin(key, 0);
+            state.poly.proved = size;
+            _omg_poly_bytes(state.poly, b, p, size, false);
+            break;
+        }
+        case 23:
+            number(1);
+            _omg_chacha_over(s, b, p, size);
+            _omg_poly_bytes(state.poly, b, p, size, false);
+            _omg_chacha_tag(state.poly, s, size);
+            state.poly = null;
+            b.set(s.subarray(16, 32), p + size);
+            break;
+        case 24:
+            _omg_poly_bytes(state.poly, b, p, size, false);
+            _omg_chacha_tag(state.poly, s, size);
+            state.poly = null;
+            if (_omg_other_tag(s, b, p + size)) return 0;
+            number(1);
+            _omg_chacha_over(s, b, p, size);
+            break;
+        case 25: {
+            const poly = _omg_poly_begin(s, 32);
+            _omg_poly_bytes(poly, b, p, size, true);
+            _omg_poly_end(poly, s);
+            break;
+        }
+        default: {
+            const out = new Int32Array(16);
+            _omg_chacha_block(_omg_chacha_words(s), out, false);
+            _omg_words_out(out, s, 32, 4);
+            _omg_words_out(out.subarray(12), s, 48, 4);
+        }
+    }
+    return 1;
+}
+
+function omg__omg_cipher(what, state, data, from, count) {
+    if (!omg_is_int(what) || !(state instanceof OmgBytes) || !(data instanceof OmgBytes) || !omg_is_int(from) || !omg_is_int(count)) {
+        omg_panic('TypeError', '_omg_cipher() expects (int, byte list, byte list, int, int)');
+    }
+    const op = Number(what) & 255, c = state.cipher, n = data.n;
+    if (op >= 20) return _omg_chacha(op, state, data, Number(from), Number(count));
+    let fits = state.n === _OMG_AES_CTX && from >= 0 && count >= 0 && from <= n && count <= n - Number(from);
+    if (fits) {
+        if (op === 1) fits = count == 16 || count == 24 || count == 32;
+        else if (!c) fits = false;
+        else if (op === 11 || op === 12) fits = n - Number(from) - Number(count) >= 16;
+        else if (op !== 4 && op !== 10) fits = (Number(count) & 15) === 0 && op >= 2 && op <= 9;
+    }
+    if (!fits) omg_panic('ValueError', '_omg_cipher(): this does not fit together');
+    const s = state.a, b = data.a, p = Number(from), size = Number(count);
+    switch (op) {
+        case 1: _omg_aes_key(state, b, p, size); break;
+        case 2: case 3: _omg_aes_blocks(c, b, p, size / 16, op === 3); break;
+        case 4: _omg_aes_count(c, s, b, p, size); break;
+        case 5: case 7: _omg_aes_chain(c, s, b, p, size / 16, op === 5); break;
+        case 6: _omg_aes_unchain(c, s, b, p, size / 16); break;
+        case 8: case 9: _omg_aes_xts(c, s, b, p, size / 16, op === 9); break;
+        case 10:
+            s.fill(0, 16, 32);
+            c.extra = size;
+            _omg_ghash(c, s, b, p, size);
+            break;
+        case 11:
+            _omg_put_be32(s, 12, 2);
+            _omg_aes_count(c, s, b, p, size);
+            _omg_ghash(c, s, b, p, size);
+            _omg_gcm_tag(c, s, size);
+            b.set(s.subarray(16, 32), p + size);
+            break;
+        default:
+            _omg_ghash(c, s, b, p, size);
+            _omg_gcm_tag(c, s, size);
+            if (_omg_other_tag(s, b, p + size)) return 0;
+            _omg_put_be32(s, 12, 2);
+            _omg_aes_count(c, s, b, p, size);
+    }
+    return 1;
+}
+
 // bytes_find(b, what), bytes_find(b, what, from): where a byte, some bytes or a text
 // stand first, or -1. As in the other runtimes: the first byte is looked for, and
 // when that has been in vain too often, one byte after the other.
@@ -431,12 +1212,12 @@ function omg_as_int(v) {
     if (v instanceof OmgFloat) {
         return omg_raw_int(v.v);
     }
-    if (typeof v === 'string') {
-        const n = omg_parse_int(v);
-        if (n === null) throw new OmgError('TypeError', "cannot make an Int of '" + v + "'");
-        return n;
-    }
-    throw new OmgError('TypeError', _omg_a_kind(v) + ' is not a number');
+    _omg_no_number(v);
+}
+
+// A text is no number either, whatever is in it (docs/adr/0106).
+function _omg_no_number(v) {
+    throw new OmgError('TypeError', _omg_a_kind(v) + ' is not a number' + (typeof v === 'string' ? ': int() and float() make one of it' : ''));
 }
 
 // A value in an error: "an Int", "none".
@@ -461,15 +1242,7 @@ function omg_as_float(v) {
     if (typeof v === 'number') return v;
     if (typeof v === 'bigint') return Number(v);
     if (typeof v === 'boolean') return v ? 1 : 0;
-    if (typeof v === 'string') {
-        const f = omg_parse_float(v);
-        if (f === null) {
-            throw new OmgError('TypeError',
-                "cannot make a Float of '" + v + "'");
-        }
-        return f;
-    }
-    throw new OmgError('TypeError', _omg_a_kind(v) + ' is not a number');
+    _omg_no_number(v);
 }
 
 function omg_truthy(v) {
@@ -722,13 +1495,13 @@ function omg_quoted(s) {
     return '"' + s.replace(/["\\\x00-\x1f\x7f]/g, (c) => OMG_ESCAPED[c] || '\\x' + c.charCodeAt(0).toString(16).padStart(2, '0')) + '"';
 }
 function omg_inside(v, seen) {
-    return v === null ? 'none' : typeof v === 'string' ? omg_quoted(v) : omg_to_string(v, seen);
+    return typeof v === 'string' ? omg_quoted(v) : omg_to_string(v, seen);
 }
 
 // Mirrors omg_rt.h's omg_value_to_cstr / omg_print_value. Used by
 // `emit` and by string concatenation when one side is non-string.
 function omg_to_string(v, seen) {
-    if (v === null) return '';
+    if (v === null) return 'none';
     if (typeof v === 'boolean') return v ? 'true' : 'false';
     if (typeof v === 'string') return v;
     if (typeof v === 'number' || typeof v === 'bigint') return v.toString();
@@ -1081,6 +1854,10 @@ function omg_raw_log(x) {
     return Math.log(x);
 }
 function omg_raw_pow(x, y) {
+    if (x === 0 && y < 0) omg_panic('ZeroDivisionError', '0 to a power below 0');
+    if (x < 0 && Number.isFinite(x) && Number.isFinite(y) && y !== Math.floor(y)) {
+        omg_panic('ValueError', 'a number below 0 to a power that is not whole');
+    }
     /* C's pow() gives 1 here, JavaScript's gives NaN. */
     return x === 1 || (x === -1 && Math.abs(y) === Infinity) ? 1 : Math.pow(x, y);
 }
@@ -1281,6 +2058,7 @@ function _omg_index_others(base, idx) {
         return base.a[_norm_idx(idx, base.n, 'list')];
     }
     if (base instanceof Map) {
+        if (idx === null) omg_panic('KeyError', 'none is no key');
         const key = (typeof idx === 'string') ? idx : omg_to_string(idx);
         return omg_dict_get(base, key);
     }
@@ -1310,6 +2088,12 @@ function omg_index_set(base, idx, val) {
     _omg_index_set_others(base, idx, val);
 }
 
+// The key that a value is in a store. `none` is none.
+function _omg_key(d, k) {
+    if (k === null && d.__omg_frozen !== true) omg_panic('TypeError', 'none is no key');
+    return omg_to_string(k);
+}
+
 function _omg_index_set_others(base, idx, val) {
     if (Array.isArray(base)) {
         if (!omg_is_int(idx)) _omg_bad_index(base, idx);
@@ -1324,7 +2108,7 @@ function _omg_index_set_others(base, idx, val) {
         return;
     }
     if (base instanceof Map) {
-        const key = (typeof idx === 'string') ? idx : omg_to_string(idx);
+        const key = (typeof idx === 'string') ? idx : _omg_key(base, idx);
         if (base.__omg_frozen !== undefined || key.charCodeAt(0) === 95) _omg_guard(base, key, val);
         base.set(key, val);
         return;
@@ -1462,10 +2246,10 @@ function omg_attr(base, name) {
 // there is `__static_types__`. __omg_gives of a class is the first of them. __omg_frozen of a
 // dict is `true`, or the one that whatever is stored into it has to fit.
 
-// Is `up` the class c, or one below it?
+// Is `up` the class c, or one below it? The class itself counts, not a copy of it.
 function _omg_is_below(up, c) {
     for (let steps = 0; up instanceof Map && steps < 100000; up = up.get('__parent__'), steps++) {
-        if (up === c || up.has('__id__') && up.get('__id__') === c.get('__id__')) return true;
+        if (up === c) return true;
     }
     return false;
 }
@@ -1635,14 +2419,14 @@ function omg_ascii(s) {
 }
 // A text is the right kind for int() and float(), and not for an operator: what it says is wrong.
 function omg_int(v) {
-    if (typeof v !== 'string') return v === null ? 0 : omg_as_int(v);
+    if (typeof v !== 'string') return omg_as_int(v);
     const n = omg_parse_int(v);
     if (n === null) omg_panic('ValueError', "cannot make an Int of '" + v + "'");
     return n;
 }
 function omg_float(v) {
     if (v instanceof OmgFloat) return v;
-    if (typeof v !== 'string') return new OmgFloat(v === null ? 0 : omg_as_float(v));
+    if (typeof v !== 'string') return new OmgFloat(omg_as_float(v));
     const f = omg_parse_float(v);
     if (f === null) omg_panic('ValueError', "cannot make a Float of '" + v + "'");
     return new OmgFloat(f);
@@ -1736,7 +2520,7 @@ function omg_dict_keys(d) {
 // and non-dict containers cleanly return false, so that any value can
 // be asked without a try/except around it.
 function omg_has_key(d, k) {
-    if (!(d instanceof Map)) return false;
+    if (!(d instanceof Map) || k === null) return false;
     const key_str = (typeof k === 'string') ? k : omg_to_string(k);
     return d.has(key_str) || omg_method_of(d, key_str) !== null;
 }
@@ -1764,6 +2548,7 @@ function omg_dict_delete(d, k) {
     if (d.__omg_frozen === true) {
         omg_panic('FrozenWriteError', 'cannot delete from a frozen dict');
     }
+    if (k === null) return false;
     const key = (typeof k === 'string') ? k : omg_to_string(k);
     if (d.__omg_frozen !== undefined || d.__omg_gives !== undefined) _omg_may_go(d, key);
     return d.delete(key);
@@ -2888,6 +3673,8 @@ const _omg_builtins = {
     shared_remove: omg_shared_remove,
     to_bytes: omg_to_bytes,
     bytes_copy: omg_bytes_copy,
+    _omg_digest: omg__omg_digest,
+    _omg_cipher: omg__omg_cipher,
     append: omg_append,
     list_pop: omg_list_pop,
     list_truncate: omg_list_truncate,
@@ -3479,7 +4266,7 @@ function omg_ffi_write(_ptr, _kind, _offset, _val) {
 function omg_ffi_callback(_sig, _fn) {
     omg_panic('SystemError.Unsupported', 'ffi_callback is not supported in the JS runtime');
 }
-function omg_fork() {
+function omg_fork(_keep) {
     omg_panic('ProcessError.Unsupported', 'fork is not supported in the JS runtime');
 }
 function omg_ffi_callback_free(_ptr) {
@@ -3519,8 +4306,8 @@ function omg_call_builtin(name, args) {
 _omg_builtins.call_builtin = omg_call_builtin;
 // How many of them may be left out, where that is any.
 const _omg_builtins_spare = new Map([
-    ['binary', 1], ['bytes_to_value', 1], ['co_make', 1], ['co_run', 1], ['file_info', 1], ['file_open', 1], ['file_read', 1],
-    ['file_set_times', 1], ['list_pop', 1], ['process_limit', 2], ['process_nice', 1],
+    ['binary', 1], ['bytes_to_value', 1], ['co_make', 1], ['co_run', 1], ['co_value', 1], ['file_info', 1], ['file_open', 1], ['file_read', 1],
+    ['file_set_times', 1], ['fork', 1], ['list_pop', 1], ['process_limit', 2], ['process_nice', 1],
     ['signal_action', 1], ['str_find', 1], ['bytes_find', 1], ['tcp_connect', 1], ['tcp_write', 1],
     ['terminal_group', 1], ['terminal_settings', 1], ['umask', 1], ['value_to_bytes', 1]
 ]);
@@ -3865,14 +4652,14 @@ function omg_co_going(c, how) {
 function omg_go_run(c, value = null) { return omg_co_going(c, omg_co_start(omg_co_of(c, 'co_run'), value, null, false)); }
 function omg_go_fail(c, text) { return omg_co_going(c, omg_co_start(omg_co_of(c, 'co_fail'), null, omg_co_failing(text), false)); }
 
-function omg_co_value(c) {
+function omg_co_value(c, more = '') {
     omg_co_of(c, 'co_value');
     if (c.state === OMG_CO_RUNS) omg_panic('RuntimeError', 'this coroutine runs, and has no value yet');
     if (c.state !== OMG_CO_FAILED) return c.value;
-    const e = omg_whole_error(c.value);
+    const e = omg_whole_error(c.value + more);
     if (c.trail !== null) {
         e.trail = [[omg_place, omg_frame_name(omg_depth)], ...c.trail];
-        omg_trail_text = c.value;
+        omg_trail_text = c.value + more;
     }
     throw e;
 }
@@ -3902,6 +4689,30 @@ function omg_go_wait(what) {
     return OMG_WAITS;
 }
 
+// A task that sleeps stands still, for whoever runs it.
+function omg_go_sleep(n) {
+    if (omg_co_task === null || !omg_is_int(n) || n <= 0) {
+        omg_is_gen = false;
+        return omg_sleep_ms(n);
+    }
+    const out = omg_co_slept(omg_go_wait(omg_clock_ms() + Number(n)));
+    omg_is_gen = true;
+    return out;
+}
+function* omg_co_slept(what) {
+    yield what;
+    return null;
+}
+
+// co_ready(ms): nothing here can wait for files.
+function omg_co_ready(ms) {
+    if (!omg_is_int(ms)) omg_panic('TypeError', 'co_ready() expects milliseconds');
+    if (omg_co_task !== null) omg_panic('RuntimeError', 'co_ready() in a task');
+    if (ms < 0) return null;
+    omg_sleep_ms(ms);
+    return [];
+}
+
 function* omg_co_yield(what) { return yield what; }
 function omg_go_builtin(name, args) {
     let out;
@@ -3915,6 +4726,7 @@ function omg_go_builtin(name, args) {
         omg_is_gen = true;
         return out;
     }
+    if (name === 'sleep_ms' && Array.isArray(args) && args.length === 1) return omg_go_sleep(args[0]);
     out = omg_call_builtin(name, args);
     omg_is_gen = false;
     return out;
@@ -3927,4 +4739,5 @@ Object.assign(_omg_builtins, {
     co_value: omg_co_value,
     co_rest: omg_co_rest,
     co_wait: omg_co_wait,
+    co_ready: omg_co_ready,
 });

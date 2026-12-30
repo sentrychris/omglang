@@ -64,6 +64,7 @@ never:
 | Words from other languages (`while`, `def`, `null`, ...) | with the OMG way to say it |
 | Values that cannot work: `"a" - 1`, a call of a number, an argument that is not of the type written there | a moment after you stop typing |
 | Unused variables, parameters and imports; code after a `return` | faded, not underlined |
+| Something of a module that will go away ("Outdated since ...") | struck through, with a quick fix where only the name changes |
 
 ![The same file in OMG Light with two mistakes and the problems reported for them](images/preview-light.png)
 
@@ -158,8 +159,9 @@ a million times
 
 ### And the small things
 
-- **Format Document**: fixes indentation and trailing spaces and touches
-  nothing else.
+- **Format Document**: writes the one style that OMG has, as `omg --fmt` does:
+  indentation, spaces and empty lines, also for some lines only. Where a line ends
+  stays as it is, and so does a file with a syntax error.
 - Snippets for every statement (`proc`, `if`, `ifelse`, `loop`, `for`,
   `try`, `import`, `main`, ...).
 - Typing `/**` and Enter continues a comment block; brackets and quotes

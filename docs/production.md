@@ -36,7 +36,7 @@ What stands between today and 1.0, the most important first. The number is the i
 | - | ------------------- | -------------- | ----- |
 | **1.0** | Every rule is written down once, and has a name | [`docs/spec/`](spec/README.md); the suite `spec` runs the examples of each rule in all four ways, and fails for a rule that has neither a test nor a reason | yes: 13 chapters and a grammar |
 | **1.0** | A program does the same on the interpreter, in machine code, through C and in JavaScript. What differs is in a list, and is allowed or a mistake | `conformance`, `parity`; random programs in `fuzz`; [the list](spec/13-differences.md) | yes: no mistake on the list is known that was not repaired |
-| **1.0** | A program of an older version runs, or the changelog says why not and what to write | `kept`: the programs of each released version, as they were | yes, since 0.2.0 |
+| **1.0** | A program of an older version runs, or the changelog says why not and what to write | `kept`: the programs of each released version, as they were; and `tests/kept/after-upgrade.sh` checks all of its programs with `omg --check` | yes, since 0.2.0. Of the 1,680 programs of 0.3.0, checked and not run, 40 are refused, for five mistakes in them that nobody had seen |
 | **1.0** | Nothing is left that is known to be wrong and can only be repaired by breaking programs | [The list below](#what-should-change-before-10) is empty | no |
 | **1.0** | An error can be told from another by its kind, on every system | `system_errors` and `error_kinds` in `conformance`; [ADR 93](adr/0093-kinds-of-errors-have-parts.md) | yes |
 | | Types can say what a program holds: fields, items of lists, procs, types with parameters | `types`; the modules of `std/` and the compiler carry them and `--check` finds nothing | partly |
@@ -60,7 +60,7 @@ What stands between today and 1.0, the most important first. The number is the i
 | | What has to be true | How it is seen | Today |
 | - | ------------------- | -------------- | ----- |
 | **1.0** | No program without `ffi_` and raw mode reads or writes memory that is not its own | `memory`; `sanitize` for C; random programs | yes for everything that was tried |
-| **1.0** | A server that has run for a week takes as much memory as after an hour, as many files, and answers as fast | `long`: a day before each release on each system, 20 seconds in every run | partly: an hour with 12 million calls on Linux, machine code and C |
+| **1.0** | A server that has run for a week takes as much memory as after an hour, as many files, and answers as fast | `long`: a day before each release on each system, 20 seconds in every run | partly: two and a half hours with 82 million calls on Linux, machine code and C, took no more memory at the end |
 | **1.0** | When memory, the disk, files, processes or connections run out, the program gets an error that it can catch, and works again when there is some | `long`; a limit on each of them | partly: files, disks, connections, programs, and lists that are asked for at once with a length. A program that takes the last memory bit by bit ends |
 | **1.0** | It uses all processors, and waits for many things at once, without a loop written by hand | [ADR 76](adr/README.md); a server with 10,000 connections | no: copies of the program (`std/workers`) and one loop over `tcp_poll` |
 | **1.0** | It stands still for no more than 5 ms to look for values that hold each other | `bench` with 1,000,000 values, and a service whose sessions and users come, go and know each other | no: 5 ms in machine code when the values stay, but up to 830 ms when 300,000 of them come and go; longer through C |
@@ -81,7 +81,7 @@ What stands between today and 1.0, the most important first. The number is the i
 | | What has to be true | How it is seen | Today |
 | - | ------------------- | -------------- | ----- |
 | **1.0** | What `omg --check` calls wrong is wrong | `types`: 15,040 lines of random programs that it called wrong did fail | yes |
-| **1.0** | The formatter changes no program and does nothing the second time | `fuzz` formats what it makes; all files of this repository | yes |
+| **1.0** | The formatter changes no program and does nothing the second time. There is one for the command, the editors and `tools/dev` | `fuzz` formats what it makes; `fmt` gives programs other spaces, and they have to come out the same; all files of this repository | yes |
 | | The debugger works on every system, for every program | `debug` on Linux, Windows, macOS, x86-64 and ARM | partly: at full speed on Linux with x86-64, through the interpreter elsewhere; not yet seen on a real Mac |
 | | An editor shows mistakes, names and help in less than 50 ms after a key, for a file of 10,000 lines | `lsp` | yes on Linux |
 | | `--profile` names the procs and lines that take the time, and `--test` runs tests beside each other | `driver` | partly |
@@ -138,16 +138,7 @@ and of `tests/kept` do.
 
 | Today | Better | Where it stands |
 | ----- | ------ | --------------- |
-| `"5" * 3` is 15 but `"5" + 2` is `"52"`, `"2" ** 3` is 8.0, `"3" & 1` is 1, `-"5"` is -5, and `sqrt("4")` is 2.0 where `floor("4")` is a TypeError: texts are numbers in some places | A TypeError. `int()` says what is meant | open; first count who uses it |
-| `int(none)` is 0, `+none` is `none`, `+[]` is `[]`, `+true` is `true` where `-true` is -1 and `true + 1` is 2 | A TypeError | open |
-| `["1", none]` is shown as `[1, ]`, so nobody sees what is a text and what is nothing | As it is written in a program: `["1", none]` | done ([ADR 103](adr/0103-texts-in-lists-are-in-quotes.md)) |
-| `"total: " + none` is `"total: "`, and `emit none` prints an empty line | `none` as a word, or a TypeError for `+` | open |
-| A file that is no UTF-8, one saved as Latin-1, compiles, and its texts have broken letters | A SyntaxError with the line | done |
-| Every key is a text: `d[none]` and `d[""]` are the same entry, and so are `d[1]` and `d["1"]`, `d[[1]]` and `d["[1]"]` | A key that is no text and no whole number is a TypeError, until there are maps with any key (ADR 89) | open |
-| `stdin_readline()`, `pty_read()` and `executable_path()` give `false` when there is nothing, `env_get()` and `udp_recv()` give `none` | `none` everywhere | open |
-| `type_of()` gives numbers | Names, as in types: `"Int"` | open |
-| `file_mtime`, `time_ms` count in ms, `file_info` has more; two ways to ask the same | One | open |
-| `0 ** -1` is `inf` and `(-8) ** 0.5` is `nan`, but `1 / 0` and `sqrt(-8)` are errors | A ZeroDivisionError and a ValueError | open |
-| `return`, `break` and `continue` in `finally` make an error disappear | A SyntaxError, as they are in `defer` already | open |
-| `ascii("ab")` and `bytes_to_string([300])` are a TypeError, `to_bytes([300])` a ValueError | A ValueError: the kind is right | open |
+| Nobody has looked at the names of the parameters in `std/`, and with [ADR 86](adr/README.md) callers can use them | One look at all of them, since they stay from 1.0 on | open, once ADR 86 is built |
+
+What was on this list and stays as it is, with the reasons: [ADR 106](adr/0106-what-becomes-an-error-before-1-0.md#what-stays).
 

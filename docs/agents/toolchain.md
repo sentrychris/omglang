@@ -31,7 +31,7 @@ starts another program (`cc`).
 | `omg --vm f.omg` | the same on the VM (`use_vm`); also `--vm f.omgb` and `--vm -e` |
 | `omg f.omgb` | `run_omgb` |
 | `omg -e` / `--eval` | `run_source_text(code, "<eval>", args)` |
-| `omg --fmt [--check]` | `fmt_files` → `fmt_source` (4-space brace/bracket/paren-aware formatter; `--check` exits 1 if any file differs) |
+| `omg --fmt [--check]` | `fmt_files` → `src/format.omg` (all of the one style, from tokens, [ADR 104](../adr/0104-one-way-to-write-a-program.md); `--check` exits 1 if any file differs) |
 | `omg --test [--only TEXT] [--all] [--timeout SECONDS] [path...]` | `run_tests` → `test_collect_files` finds the `*_test.omg` files, `test_names` their procs `test_*`. A file that has some runs in a process of its own through `omg -e` and `test_program`, a few lines that call `run` of `std/test` and note in a file which test runs, so that `test_wait` can name one that ends the program or takes longer than SECONDS (600); any other file runs as it is and counts as one test. `--cover`: [below](#srccoveromg-which-statements-ran) |
 | REPL | `run_repl`, `repl_compile_and_run` (globals persist: `compile_source_with_globals`) |
 | `--compile` | `compile_only` |
@@ -242,6 +242,14 @@ must be reported and no other; the programs of the repository, about which it ha
 to be silent (`tests/types.sh`); the fuzzer, whose reference interpreter complains
 when one of `failing_nodes()` goes well; and, by hand, a VM that notes the
 lines that run, against the lines that were never read here.
+
+### `src/outdated.omg`: what will go away?
+
+`omg --check` also names the lines that use something with a comment
+`# Outdated since 0.4.0: use list.min(xs).` above it ([ADR 83](../adr/0083-what-stays.md#how-outdated-things-are-marked)).
+The compiler notes every `module.name` while it checks (`cc_members_used`), so shadowed names are
+no trouble; this file reads the comments and picks those that are marked. The language server
+reads the same comments with `marks()`, and finds the uses itself.
 
 ## The bytecode (`.omgb`)
 
@@ -816,10 +824,11 @@ as C structs, with their sizes checked.
 
 `core.omg` (values, memory, strings, lists, dicts, errors), `float.omg`
 (parsing and printing floats, x87 maths), `builtins.omg` (every
-`bi_*` and `rt_bi_init`), `coroutines.omg` (procs with a stack of their
+`bi_*` and `rt_bi_init`), `ciphers.omg` (what `std/crypto` stands on), `coroutines.omg` (procs with a stack of their
 own that can stand still, for generators and tasks; the other back ends
 and the VM have theirs, [as told here](../engineering/2026-12-29-tasks.md)), and one system layer, `linux.omg` (with
-`macos.omg` on macOS) or `windows.omg` (`os_*` procs). They are joined and compiled on every
+`macos.omg` on macOS) or `windows.omg` (`os_*` procs). They are joined (`runtime_parts` in `native-x64.omg`
+says which, for everybody) and compiled on every
 `--build` (about 0.1 s) in **raw mode**: one untagged 64-bit word per
 value, wrapping arithmetic, UPPER_CASE top-level Int `alloc` as
 constants, memory and system calls through reserved names (`__peek64`,
@@ -840,7 +849,13 @@ their calls (`MOST` instructions, `MOST_WORK` of them more than reading a
 name), with their variables renamed (`name$3`), and `SETTLE` in front of a
 body that changes anything: what was read before it has to be loaded by
 then. [`rows.omg`](../../src/backends/rows.omg), which `kinds.omg` uses as
-well, turns rows of tests of numbers into a `SWITCH`. Only procs the
+well, turns rows of tests of numbers into a `SWITCH`. An intrinsic such as
+`__aes_there` is a whole loop, written by hand in
+[`ciphers.omg`](../../src/backends/ciphers.omg) or
+[`digests.omg`](../../src/backends/digests.omg) for both processors: it is
+code of its own that is called, takes RDI, RSI, RCX and RDX, and may
+change RAX, R11 and the first six vector registers (on ARM v0 to v5 and
+v16 to v31) besides ([ADR 123](../adr/0123-secrets-in-constant-steps.md)). Only procs the
 program reaches are linked. All the rules and intrinsics: [`docs/12-raw-mode.md`](../12-raw-mode.md).
 `omg --build --raw` builds a program of your own in it (`generate_raw`);
 `generate_bare` makes a kernel image.

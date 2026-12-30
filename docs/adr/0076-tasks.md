@@ -1,6 +1,7 @@
 # 76. Programs do several things at once with tasks, which are switched where they wait
 
-2026-12-29. Proposed. A prototype runs on Linux x86-64; the figures are from it.
+2026-12-29. Accepted. Built in all back ends and in the interpreter; what `omg --check` is to say about the builtins below is not. The
+figures are from the prototype.
 
 ## Context
 
@@ -37,7 +38,7 @@ alloc answer := tasks.within(2000, proc() { return fetch(slow) })     # or a Tim
 ```
 
 **Where another task can run** is a list: `sleep_ms`, `tcp_read`, `tcp_write`, `tcp_accept`, `tcp_connect`,
-`tcp_poll`, `udp_recv`, `dns_lookup`, `process_wait`, `process_event`, `pty_read`, `stdin_readline`, and in
+`tcp_poll`, `udp_recv`, `dns_lookup`, `process_wait`, `process_event`, `stdin_readline`, and in
 `std/tasks` whatever waits (`result`, `pause`, `group`, `within`, channels, locks). Each of them only when
 it has to wait or, for `pause`, always. Between two such calls nobody else changes a shared list. Everything else
 holds everybody up: files on a disk, `file_read` and `file_write` of anything, `emit`, and working something out.
@@ -54,9 +55,13 @@ error is lost:
   that proc returned.
 - The first error in a group, in one of its tasks or in that proc, cancels all the others. When they have ended,
   `group` raises that error, with its traceback. Errors that come after it are added to its text.
-- `tasks.serve(listener, handler)` has groups of one for its connections: an error ends that connection, and
-  goes to a proc that may be given, or to standard error.
-- When every task waits and nothing can wake them, that is a RuntimeError with the lines where they stand.
+- `tasks.serve(listener, handler, options)` does not end with an error of a connection: it ends that connection, and
+  goes to a proc that may be given, or to standard error. To end in order, close the listener, cancel the tasks of the connections
+  that have nothing to do (`tasks.current()`), and wait for the others.
+- When every task waits and nothing can wake them, that is a RuntimeError in the oldest that waits for something else than the
+  end of a task, with the line where it stands.
+- A task that was cancelled before it began begins all the same and gets the error at its first wait. What it was given, such as a
+  connection that it has to close, would be forgotten otherwise.
 
 **Cancelling is an error that is raised where the task waits**, of the kind `CancelledError`. `finally` runs.
 **An `except` without kinds does not take it**; one that names it does. Otherwise the 3,800 of them in this
@@ -71,11 +76,19 @@ raised in `finally` meanwhile takes the place of the cancelling, as elsewhere, a
 never began. After a `tcp_write` that was cancelled nobody knows how much was sent: close the connection.
 
 **Several processors stay copies.** `workers.crew(work)` keeps its copies, so that a job costs a message and
-not a start, and waiting for the answer is a wait like any other. `workers.copies(n, work)` is for servers:
-n copies accept from one listener, and one that crashes is started again. They share nothing else.
+not a start, and waiting for the answer is a wait like any other. `workers.copies(work, n)` is for servers:
+n copies accept from one listener, and one that crashes is started again. They share nothing else. In a task, `fork()` copies the
+program with that task alone; `fork(keep)` says which connections the copy has.
+
+**A running server becomes a newer version of itself without turning anybody away** (`renew` of `copies`). At a signal it starts its own
+program once more and hands it the listening sockets. The former copies leave when those of the new one are at work, and not before, so a
+version that cannot begin changes nothing. The first process stays as the parent of all later ones: whoever watches it, such as
+systemd, sees one service with one number. The other way, that the new process takes over and the old one ends, needs a file with the
+number and a manager that reads it. That two versions work beside each other for as long as the last requests take is a rule for whoever changes a database
+between them.
 
 **Underneath is one mechanism, coroutines,** which generators (decision 84) use as well.
-Builtins: `co_make(proc)`, `co_run(c)`, `co_fail(c, error)`, `co_value(c)`, `co_rest(value)`, `co_wait(until)`,
+Builtins: `co_make(proc)`, `co_run(c)`, `co_fail(c, error)`, `co_value(c[, more])`, `co_rest(value)`, `co_wait(until)`,
 `co_ready(ms)`. They belong to the runtime and `std/`, are not promised, and `omg --check` says so where a program uses them. The value is a proc (`type_of` 7) that equals only itself and cannot be written as bytes or JSON.
 The loop, timers, groups and channels are OMG, in `std/tasks`, once for all back ends. How each back end does it, and
 the answers to what was asked about it: [tasks, from the inside](../engineering/2026-12-29-tasks.md).
@@ -95,6 +108,11 @@ answers every request with 13 bytes, requests a second:
 Over to a coroutine and back: 66 to 87 ns (Lua 89, Go's `iter.Pull` 111, a generator in Python 133, in JavaScript 16). A
 task that waits takes 7 KB, and 15 with a connection and what the server keeps for it. A program without tasks
 gets one comparison in each builtin that waits.
+
+**What belongs to a part of the work** goes with `tasks.with_value(key, value, work)`: `tasks.value_of(key)` gives
+it in `work` and in the tasks of all groups that are opened there, and nowhere else. The number of a request
+stands in all that is logged for it, and a database knows whose transaction it is in. It is no variable that
+tasks change: an inner value hides the outer one until that `work` has ended.
 
 ## Why not something else
 

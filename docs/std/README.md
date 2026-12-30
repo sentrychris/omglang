@@ -38,6 +38,7 @@ this kind. In the pages a module has the name of its file: `str.trim` is `trim` 
 | [`std/bytes`](bytes.md) | Bytes as text (hex, Base64), and numbers in files and packets. |
 | [`std/text`](text.md) | Working with whole texts: what changed between two, the words of a command line, an order for names with numbers, the word that was probably meant, sizes and times for people. |
 | [`std/unicode`](unicode.md) | Letters of all scripts. |
+| [`std/charset`](charset.md) | Text that is not UTF-8: files of older programs, mails, web pages. |
 
 ## Files, programs and the terminal
 
@@ -67,11 +68,11 @@ this kind. In the pages a module has the name of its file: `str.trim` is `trim` 
 | --- | --- |
 | [`std/json`](json.md) | Reading and writing JSON (RFC 8259). |
 | [`std/yaml`](yaml.md) | The settings of many other programs, and any data that people should be able to read (YAML 1.2). |
+| [`std/csv`](csv.md) | Tables as text, as spreadsheets save and open them (CSV, RFC 4180). |
 | [`std/toml`](toml.md) | Settings that people write by hand (TOML 1.0). |
 | [`std/ini`](ini.md) | Settings in lines with `name = value` below `[section]`, as many programs have them. |
-| [`std/csv`](csv.md) | Tables as text, as spreadsheets save and open them (CSV, RFC 4180). |
 | [`std/url`](url.md) | Addresses of the web, taken apart and put together. |
-| [`std/crypto`](crypto.md) | Checksums, and proof that a message is from somebody who knows a secret. |
+| [`std/crypto`](crypto.md) | Secrets kept, checksums, and proof that a message is from somebody who knows a key. |
 | [`std/html`](html.md) | HTML, read as a browser reads it. |
 | [`std/template`](template.md) | Texts with places to fill in, for web pages, mails and configuration files. |
 

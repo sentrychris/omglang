@@ -1,0 +1,1814 @@
+;;;omg
+
+# std/xml.omg: XML, read and written: feeds, maps of sites, drawings, answers of older
+# services, and the files inside of documents.
+#
+#     import "std/xml" as xml
+#
+#     alloc feed := xml.parse("<rss><channel><item><title>One</title></item><item id='2'/></channel></rss>")
+#     [item.text_at("title", "?") for item in feed.find_all("channel/item")]    # ["One", "?"]
+#     feed.find("**/item").xml()                                                # "<item><title>One</title></item>"
+#
+#     alloc note := xml.Element("note", {to: "Ada"}, "Fish & chips")
+#     note.xml()                                                 # "<note to=\"Ada\">Fish &amp; chips</note>"
+#
+# parse() makes a tree of a text. Reader goes through a file piece by piece, however large it
+# is, and each() does that with one element after the other. stringify() and Writer write.
+#
+# **Strict.** What breaks a rule of XML 1.0 or of its namespaces is a ValueError that says the
+# line and the column, as the standard asks, and nothing is guessed. For pages of the web
+# there is `std/html`, which reads everything.
+#
+# **From strangers.** Nothing is ever loaded: no other file and no address. Of a DTD at the
+# front of the file only short texts are taken, `<!ENTITY name "text">`. An entity that is
+# made of others, that has elements in it or that lies somewhere else is a ValueError when it
+# is used, so a small file cannot become a large one. The other rules in a DTD are passed over.
+#
+# **Names** are as they are written in the file, with their prefix: "dc:creator". Whoever
+# wrote the file chose that prefix, and only the address behind it says what is meant. So a
+# program that reads files of others gives the option `names` with its own prefixes:
+#
+#     alloc atom := {names: {a: "http://www.w3.org/2005/Atom"}}
+#     alloc one := xml.parse("<feed xmlns='http://www.w3.org/2005/Atom'><id>7</id></feed>", atom)
+#     alloc two := xml.parse("<x:feed xmlns:x='http://www.w3.org/2005/Atom'><x:id>7</x:id></x:feed>", atom)
+#     [one.name, one.text_at("a:id"), two == one]                # ["a:feed", "7", true]
+#
+# With it a name whose address is not in `names` is written with the address, "{http://...}id",
+# and one without an address is just "id".
+#
+# **Bytes** may be UTF-8, UTF-16, ISO-8859-1, ISO-8859-15 or Windows-1252, as the file says at
+# its front. A String is text already, and what it says about bytes does not count.
+
+import "std/dict" as dict
+import "std/io" as io
+import "std/str" as str
+
+# --- what bytes mean --------------------------------------------------------------------------
+
+alloc _BEGIN := 1                       # a name can begin with it
+alloc _NAME := 2                        # it can stand in a name
+alloc _BLANK := 4
+alloc _LOOK := 8                        # an & in a text, and a < in a value
+alloc _LINE := 16                       # \r in a text; in a value \n and \t, too
+alloc _HIGH := 32                       # a part of a letter outside of ASCII
+alloc _NEVER := 64                      # not allowed anywhere
+alloc _MORE_THAN := 128                 # the sign >
+
+alloc _made := {texts: none, values: none}
+
+proc _table(value: Bool): Bytes {
+    alloc t := bytes_repeat(0, 256)
+    for c in 0..256 {
+        alloc k := 0
+        if c >= 65 and c <= 90 or c >= 97 and c <= 122 or c == 95 or c == 58 or c >= 128 { k := _BEGIN | _NAME }
+        if c >= 48 and c <= 57 or c == 45 or c == 46 { k := _NAME }
+        if c >= 128 { k := k | _HIGH }
+        if c < 32 { k := _NEVER }
+        if c == 32 or c == 9 or c == 10 or c == 13 { k := _BLANK }
+        if c == 13 or value and (c == 9 or c == 10) { k := k | _LINE }
+        if c == 38 or value and c == 60 { k := _LOOK }
+        if c == 62 { k := _MORE_THAN }
+        t[c] := k
+    }
+    return t
+}
+proc _texts(): Bytes {
+    if _made.texts == none { _made.texts := _table(false) }
+    return _made.texts
+}
+proc _values(): Bytes {
+    if _made.values == none { _made.values := _table(true) }
+    return _made.values
+}
+
+# May a letter outside of ASCII stand in a name, at its beginning or later?
+proc _in_name(c: Int, first: Bool): Bool {
+    if c < 0xC0 { return c == 0xB7 and not first }
+    if c < 0x300 { return c != 0xD7 and c != 0xF7 }
+    if c < 0x370 { return not first }
+    if c < 0x2000 { return c != 0x37E }
+    if c < 0x2070 { return c == 0x200C or c == 0x200D or not first and (c == 0x203F or c == 0x2040) }
+    if c < 0x3001 { return c < 0x2190 or c >= 0x2C00 and c < 0x2FF0 }
+    return c < 0xD800 or c >= 0xF900 and c < 0xFDD0 or c >= 0xFDF0 and c < 0xFFFE or c >= 0x10000 and c < 0xF0000
+}
+
+# The letter whose bytes begin at `at`, and how many they are, as one number: 8 * letter + count.
+# 0 when that is no UTF-8, or a letter that XML does not have.
+proc _letter(b: Bytes, at: Int, to: Int): Int {
+    alloc c := b[at]
+    if c < 0x80 { return c >= 32 or c == 9 or c == 10 or c == 13 ? c * 8 + 1 : 0 }
+    if c < 0xC2 or c > 0xF4 { return 0 }
+    alloc n := c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4
+    if at + n > to { return 0 }
+    alloc v := n == 2 ? c & 31 : n == 3 ? c & 15 : c & 7
+    for i in 1..n {
+        alloc d := b[at + i]
+        if d & 0xC0 != 0x80 { return 0 }
+        v := v << 6 | d & 63
+    }
+    if n == 3 and (v < 0x800 or v >= 0xD800 and v < 0xE000 or v >= 0xFFFE) or n == 4 and (v < 0x10000 or v > 0x10FFFF) { return 0 }
+    return v * 8 + n
+}
+
+proc _same(b: Bytes, from: Int, to: Int, known: Bytes): Bool {
+    if to - from != length(known) { return false }
+    alloc i := 0
+    loop from < to {
+        if b[from] != known[i] { return false }
+        i += 1
+        from += 1
+    }
+    return true
+}
+
+# Why these bytes are no name, or "".
+proc _no_name(b: Bytes, from: Int, to: Int, colons: Bool): String {
+    if from >= to { return "a name is missing" }
+    alloc colon := -1
+    alloc at := from
+    loop at < to {
+        alloc c := b[at]
+        alloc first := at == from or at == colon + 1
+        if c == 58 {
+            if first or colon >= 0 or not colons or at == to - 1 { return f"'{_shown(b, from, to)}' has a : in the wrong place" }
+            colon := at
+            at += 1
+        } elif c < 128 {
+            alloc letter := c >= 97 and c <= 122 or c >= 65 and c <= 90 or c == 95
+            if not letter and (first or c != 45 and c != 46 and (c < 48 or c > 57)) { return f"'{_shown(b, from, to)}' is no name" }
+            at += 1
+        } else {
+            alloc v := _letter(b, at, to)
+            if v == 0 { return "there are bytes that are no text" }
+            if not _in_name(v >> 3, first) { return f"'{_shown(b, from, to)}' is no name" }
+            at += v & 7
+        }
+    }
+    return ""
+}
+# A piece of the file for the text of an error.
+proc _shown(b: Bytes, from: Int, to: Int): String {
+    return bytes_to_string(to_bytes(_clean(b[from:to - from > 40 ? from + 40 : to]))) + (to - from > 40 ? "..." : "")
+}
+
+# The same with U+FFFD for all that is no UTF-8 and for letters that XML does not have.
+proc _clean(b: Bytes): Bytes {
+    alloc at := 0
+    alloc n := length(b)
+    loop at < n {
+        alloc v := b[at] < 128 and b[at] >= 32 ? 1 : _letter(b, at, n) & 7
+        if v == 0 { break }
+        at += v
+    }
+    if at == n { return b }
+    alloc out: Bytes := bytes_repeat(0, 3 * n)
+    alloc k := 0
+    at := 0
+    loop at < n {
+        alloc v := _letter(b, at, n)
+        if v == 0 {
+            k := _put(out, k, 0xFFFD)
+            at += b[at] == 0xEF and at + 2 < n and b[at + 1] == 0xBF and b[at + 2] >= 0xBE ? 3 : 1
+        } else {
+            k := _put(out, k, v >> 3)
+            at += v & 7
+        }
+    }
+    return out[:k]
+}
+
+# Puts a letter into `out` at `k`, and returns the place behind it.
+proc _put(out: Bytes, k: Int, c: Int): Int {
+    if c < 0x80 {
+        out[k] := c
+        return k + 1
+    }
+    if c < 0x800 {
+        out[k] := 0xC0 | c >> 6
+        out[k + 1] := 0x80 | c & 63
+        return k + 2
+    }
+    if c < 0x10000 {
+        out[k] := 0xE0 | c >> 12
+        out[k + 1] := 0x80 | c >> 6 & 63
+        out[k + 2] := 0x80 | c & 63
+        return k + 3
+    }
+    out[k] := 0xF0 | c >> 18
+    out[k + 1] := 0x80 | c >> 12 & 63
+    out[k + 2] := 0x80 | c >> 6 & 63
+    out[k + 3] := 0x80 | c & 63
+    return k + 4
+}
+
+# --- reading ----------------------------------------------------------------------------------
+
+alloc _XML := "http://www.w3.org/XML/1998/namespace"
+alloc _XMLNS := "http://www.w3.org/2000/xmlns/"
+alloc _READ := {names: none, comments: false, blanks: true, deepest: 1000, entities: none}
+alloc _MOST_ATTRIBUTES := 10_000        # of one element
+alloc _MOST_ADDED := 8_388_608          # bytes that the entities of a file may add to it
+alloc _NONE := to_bytes([])
+alloc _WORD_XML := to_bytes("xml")
+alloc _WORD_XMLNS := to_bytes("xmlns")
+alloc _DOCTYPE := to_bytes("<!DOCTYPE")
+alloc _CDATA := to_bytes("<![CDATA[")
+alloc _CLOSES := to_bytes("]]>")
+alloc _ASKS := to_bytes("?>")
+alloc _DASHES := to_bytes("--")
+
+# How a name that was met is called here.
+class _Word {
+    alloc hash: Int := 0
+    alloc bytes: Bytes := _NONE         # as the file writes it
+    alloc name: String := ""
+    alloc space: String := ""
+    alloc key: String := ""             # the same for two names that mean the same
+    alloc prefix: String? := none       # what an attribute like xmlns:a gives a meaning to
+}
+
+# Goes through XML from the front to the end, in any size: a file, a connection, bytes. It keeps
+# only the piece of the file that it stands at, 64 KB, or more where one text is longer.
+#
+#     alloc r := xml.Reader(to_bytes("<list><item id='1'>One</item><item id='2'>Two</item></list>"))
+#     alloc all := []
+#     loop r.next() != none {
+#         if r.kind == "start" and r.name == "item" { append(all, [r.get("id"), r.read_text()]) }
+#     }
+#     all                                    # [["1", "One"], ["2", "Two"]]
+#
+# What it stands at after next() is in its fields:
+#
+# - `kind`: "start" where an element begins, "end" where it ends, "text" between them. One like
+#   `<a/>` has a start and an end too
+# - `name`: of the element that begins or ends
+# - `space`: the address that its prefix stands for, "" without one
+# - `deep`: how many elements are open. At an "end" the one that ends does not count any more
+#
+# `source` is a path, bytes, a handle or an object with a proc read(most), as for `io.Reader`.
+# Options:
+#
+# - `names`: the program's own prefixes for addresses, `{a: "http://www.w3.org/2005/Atom"}`. An
+#   empty one, `{"": "http://..."}`, stands for names without a prefix. See the top of the page
+# - `blanks`: with `false`, texts of nothing but blanks and new lines are left out (`true`)
+# - `comments`: with `true` there are also the kinds "comment" and "instruction" (`false`). The
+#   `name` of `<?go fast?>` is "go", and its text "fast"
+# - `deepest`: how many elements may be inside of one another (1000)
+# - `entities`: texts for names like `&nbsp;` that a file uses without explaining them, as
+#   `{nbsp: "\u00A0"}`
+class Reader {
+    alloc kind: String := ""
+    alloc name: String := ""
+    alloc space: String := ""
+    alloc deep: Int := 0
+
+    alloc _who: String := ""
+    alloc _names: Dict? := none         # the program's prefixes: address -> prefix
+    alloc _comments: Bool := false
+    alloc _blanks: Bool := true
+    alloc _deepest: Int := 1000
+    alloc _source: Any := none
+    alloc _closes: Any := none
+    alloc _texts: Bytes := _NONE        # what the bytes mean in a text, and in a value
+    alloc _values: Bytes := _NONE
+    alloc _b: Bytes := _NONE            # what was read of the file and is needed yet
+    alloc _at: Int := 0                 # so far it is done
+    alloc _now: Int := 0                # here began what it stands at
+    alloc _last: Bool := false          # nothing comes behind _b
+    alloc _line: Int := 1               # of the first byte of _b, and
+    alloc _column: Int := 1
+    alloc _first: Bool := true          # at the front, where <?xml ... ?> may stand
+    alloc _root: Int := 0               # 0: no element was there yet, 1: it is open, 2: it is over
+    alloc _typed: Bool := false         # there was a <!DOCTYPE
+    alloc _empty: Bool := false         # the element that began just now is one like <a/>
+    alloc _text: String? := none        # the text, or none: it is what stands from.. to in _b
+    alloc _from: Int := 0
+    alloc _to: Int := 0
+    alloc _open: List := []             # the names of the elements that are open: _Word
+    alloc _said: List := []             # attributes: where their name and value begin and end
+    alloc _words: List := []            # their names, _Word
+    alloc _meant: List := []            # their values, or none: what stands there
+    alloc _many: Int := 0
+    alloc _prefixes: Dict := {xml: _XML}
+    alloc _elements: List? := none      # names that were met: rows of _Word
+    alloc _attributes: List? := none
+    alloc _scopes: List := []           # [deep, prefixes, elements, attributes] from before an element changed them
+    alloc _entities: Dict? := none      # name: its bytes, or false for one that is not taken
+    alloc _added: Int := 0
+
+    proc init(source: String | List | Int | Dict, options: Dict := {}) {
+        self._begin("xml.Reader", dict.options(options, _READ, "xml.Reader"))
+        alloc from := io.Reader(source)
+        if type_of(source) != 6 and type_of(source) != 2 { self._closes := from }
+        self._source := _in_utf8(from, self._who)
+    }
+
+    proc _begin(who: String, o: Dict) {
+        if type_of(o.deepest) != 2 or o.deepest < 1 { raise("ValueError", f"{who}: the option deepest is {o.deepest}") }
+        self._who := who
+        self._deepest := o.deepest
+        self._comments := o.comments
+        self._blanks := o.blanks
+        if o.names != none { self._names := {address: prefix for prefix, address in o.names} }
+        if o.entities != none { self._entities := {name: to_bytes(text) for name, text in o.entities} }
+        self._texts := _texts()
+        self._values := _values()
+    }
+
+    # Go on to what comes next. Returns its kind, or none behind the end.
+    proc next(): String? {
+        loop true {
+            alloc k := self._step()
+            if k == 1 { return self.kind }
+            if k == 2 { return none }
+            if k == 0 { self._more() }
+        }
+    }
+
+    # The value of an attribute of the element that began just now, or `other`.
+    #
+    #     alloc r := xml.Reader(to_bytes("<a size='3'/>"))
+    #     [r.next(), r.get("size"), r.get("colour"), r.get("colour", "red")]    # ["start", "3", none, "red"]
+    proc get(name: String, other: Any := none): Any {
+        for i in 0..self._many { if self._words[i].name == name { return self._value(i) } }
+        return other
+    }
+    proc _value(i: Int): String { return self._meant[i] ?? bytes_to_string(self._b[self._said[4 * i + 2]:self._said[4 * i + 3]]) }
+
+    # All attributes of the element that began just now. With the option `names`, those that
+    # say what prefixes mean (`xmlns:a`) are not among them.
+    #
+    #     alloc r := xml.Reader(to_bytes("<a size='3' colour='red'/>"))
+    #     [r.next(), r.attributes()]             # ["start", {size: "3", colour: "red"}]
+    proc attributes(): {String} {
+        alloc out := {}
+        for i in 0..self._many {
+            alloc w := self._words[i]
+            if self._names == none or w.prefix == none { out[w.name] := self._value(i) }
+        }
+        return out
+    }
+
+    # The text that it stands at, "" at a start or an end. One text can come in several pieces,
+    # where a comment is in it or a <![CDATA[...]]>. read_text() puts them together.
+    proc text(): String { return self._text ?? bytes_to_string(self._b[self._from:self._to]) }
+
+    # All the text in the element that began just now, also that of the elements in it, up to
+    # its end. A ValueError when it stands at no start.
+    #
+    #     alloc r := xml.Reader(to_bytes("<p>One <b>two</b> three</p>"))
+    #     [r.next(), r.read_text(), r.kind]      # ["start", "One two three", "end"]
+    proc read_text(): String {
+        alloc deep := self._start_of("read_text")
+        alloc out := []
+        loop true {
+            self.next()
+            if self.kind == "text" { append(out, self.text()) }
+            if self.deep < deep { return length(out) == 1 ? out[0] : list_join(out, "") }
+        }
+    }
+
+    # The element that began just now with all that is in it, up to its end. A ValueError when
+    # it stands at no start.
+    #
+    #     alloc r := xml.Reader(to_bytes("<list><item id='1'><name>Ada</name></item></list>"))
+    #     [r.next(), r.next()]                   # ["start", "start"]
+    #     r.read().text_at("name")               # "Ada"
+    proc read(): Element {
+        self._start_of("read")
+        alloc top := self._element()
+        alloc open := [top]
+        alloc into := top.children
+        loop true {
+            alloc k := self.next()
+            if k == "text" {
+                # what stands on both sides of a comment is one text
+                if length(into) > 0 and type_of(into[-1]) == 4 { into[-1] += self.text() } else { append(into, self.text()) }
+            } elif k == "end" {
+                list_pop(open)
+                if length(open) == 0 { return top }
+                into := open[-1].children
+            } elif k == "start" {
+                alloc e := self._element()
+                append(into, e)
+                append(open, e)
+                into := e.children
+            } else {
+                append(into, self._aside())
+            }
+        }
+    }
+    proc _element() {
+        alloc e := Element(self.name, self._many == 0 ? none : self.attributes())
+        e.space := self.space
+        return e
+    }
+    proc _aside() {
+        return self.kind == "comment" ? Element("#comment", none, self.text()) : Element("#instruction", {name: self.name}, self.text())
+    }
+
+    # Go to the end of the element that began just now. A ValueError when it stands at no start.
+    #
+    #     alloc r := xml.Reader(to_bytes("<a><b><c/>text</b><d/></a>"))
+    #     [r.next(), r.next(), r.name]           # ["start", "start", "b"]
+    #     r.skip()
+    #     [r.next(), r.name]                     # ["start", "d"]
+    proc skip() {
+        alloc deep := self._start_of("skip")
+        loop self.deep >= deep { self.next() }
+    }
+    proc _start_of(what: String): Int {
+        if self.kind != "start" { raise("ValueError", f"{self._who}.{what}: no element begins here") }
+        return self.deep
+    }
+
+    # The line in which what it stands at begins, from 1 on.
+    proc line(): Int { return self._place(self._now)[0] }
+
+    # Closes the file, when a path was given.
+    proc close() { if self._closes != none { self._closes.close() } }
+
+    # --- how it goes on ---
+
+    proc _place(at: Int): [Int] {
+        alloc b := self._b
+        alloc line := self._line
+        alloc column := self._column
+        for i in 0..at {
+            if b[i] == 10 {
+                line += 1
+                column := 1
+            } elif b[i] & 0xC0 != 0x80 {
+                column += 1
+            }
+        }
+        return [line, column]
+    }
+    proc _fail(at: Int, why: String) {
+        alloc [line, column] := self._place(at)
+        raise("ValueError", f"{self._who} (line {line}, column {column}): {why}")
+    }
+    # The end is too early: more has to come, or this is wrong.
+    proc _short(why: String): Int {
+        if self._last { self._fail(length(self._b), why) }
+        return 0
+    }
+
+    # Read on. What is not done stays.
+    proc _more() {
+        alloc [line, column] := self._place(self._at)
+        self._line := line
+        self._column := column
+        alloc b := self._b[self._at:]
+        self._at := 0
+        self._now := 0
+        # Something long has to grow by a quarter before it is looked at again.
+        alloc old := length(b)
+        alloc enough := old < 65536 ? old + 1 : old // 4 * 5
+        loop not self._last and length(b) < enough {
+            alloc piece := self._source.read(length(b) < 65536 ? 65536 : length(b))
+            self._last := length(piece) == 0
+            b := b + piece
+        }
+        self._b := b
+    }
+
+    # One step: 0 when more of the file is needed, 1 at something, 2 at the end, 3 when it has to go on.
+    proc _step(): Int {
+        self._text := ""
+        self._many := 0
+        self._now := self._at
+        if self._empty {
+            self._empty := false
+            return self._leave()
+        }
+        alloc b: Bytes := self._b
+        alloc n := length(b)
+        alloc at := self._at
+        if at >= n {
+            if not self._last { return 0 }
+            if self.deep > 0 { self._fail(at, f"<{bytes_to_string(self._open[-1].bytes)}> does not end") }
+            if self._root == 0 { self._fail(at, "there is no element in it") }
+            self.kind := ""
+            return 2
+        }
+        if b[at] != 60 { return self._words_at(b, at, n) }
+        if at + 1 >= n { return self._short("it ends behind a <") }
+        alloc c := b[at + 1]
+        if c == 47 { return self._close(b, at + 2, n) }
+        if c == 63 { return self._instruction(b, at, n) }
+        if c == 33 { return self._mark(b, at, n) }
+        return self._tag(b, at + 1, n)
+    }
+
+    # A text, up to the next <.
+    proc _words_at(b: Bytes, at: Int, n: Int): Int {
+        alloc kinds: Bytes := self._texts
+        alloc seen := 0
+        alloc end := at
+        loop end < n and b[end] != 60 {
+            seen := seen | kinds[b[end]]
+            end += 1
+        }
+        if end >= n and not self._last { return 0 }
+        self._first := false
+        if self.deep == 0 {
+            for i in at..end { if kinds[b[i]] & _BLANK == 0 { self._fail(i, "there is text outside of the element") } }
+            self._at := end
+            return 3
+        }
+        if end >= n { self._fail(n, f"<{bytes_to_string(self._open[-1].bytes)}> does not end") }
+        if not self._blanks and kinds[b[at]] & _BLANK != 0 {
+            alloc i := at
+            loop i < end and kinds[b[i]] & _BLANK != 0 { i += 1 }
+            if i == end {
+                self._at := end
+                return 3
+            }
+        }
+        if seen & _MORE_THAN != 0 {
+            alloc mark := bytes_find(b, _CLOSES, at)
+            if mark >= 0 and mark < end { self._fail(mark, "]]> stands in a text") }
+        }
+        return self._text_is(b, at, end, end, seen)
+    }
+    proc _text_is(b: Bytes, from: Int, to: Int, next: Int, seen: Int): Int {
+        self._from := from
+        self._to := to
+        self._text := seen & (_LOOK | _LINE | _HIGH | _NEVER) == 0 ? none : self._plain(b, from, to, seen, false)
+        self._at := next
+        if from == to or self._text == "" { return 3 }
+        self.kind := "text"
+        return 1
+    }
+
+    # What the bytes from.. to stand for: an & is replaced, and lines end in one way.
+    proc _plain(b: Bytes, from: Int, to: Int, seen: Int, value: Bool): String {
+        if seen & (_HIGH | _NEVER) != 0 {
+            alloc i := from
+            loop i < to {
+                alloc v := b[i] < 128 and b[i] >= 32 ? 1 : _letter(b, i, to) & 7
+                if v == 0 { self._fail(i, b[i] < 128 ? f"a character {b[i]} is not allowed in XML" : "there are bytes that are no text") }
+                i += v
+            }
+        }
+        if seen & (_LOOK | _LINE) == 0 { return bytes_to_string(b[from:to]) }
+        alloc out: Bytes := bytes_repeat(0, to - from)
+        alloc k := 0
+        alloc at := from
+        loop at < to {
+            alloc c := b[at]
+            at += 1
+            if c == 38 {
+                alloc end := at
+                loop end < to and b[end] != 59 and end < at + 200 { end += 1 }
+                if end >= to or b[end] != 59 or end == at { self._fail(at - 1, "an & has no name and ; behind it. The sign itself is &amp;") }
+                if b[at] == 35 {
+                    alloc v := _number(b, at + 1, end)
+                    if v < 0 { self._fail(at - 1, f"&{_shown(b, at, end)}; is no character of XML") }
+                    k := _put(out, k, v)
+                } else {
+                    alloc name := bytes_to_string(b[at:end])
+                    alloc few := name == "lt" ? 60 : name == "gt" ? 62 : name == "amp" ? 38 : name == "quot" ? 34 : name == "apos" ? 39 : 0
+                    if few != 0 {
+                        out[k] := few
+                        k += 1
+                    } else {
+                        alloc told := self._entity(name, at - 1, b, end)
+                        alloc need := k + length(told) + to - end
+                        if need > length(out) {
+                            alloc more := bytes_repeat(0, 2 * need)
+                            bytes_copy(out, 0, more, 0, k)
+                            out := more
+                        }
+                        bytes_copy(told, 0, out, k, length(told))
+                        if value { for i in k..k + length(told) { if out[i] < 32 { out[i] := 32 } } }
+                        k += length(told)
+                    }
+                }
+                at := end + 1
+            } elif c == 13 {
+                if at < to and b[at] == 10 { at += 1 }
+                out[k] := value ? 32 : 10
+                k += 1
+            } elif value and c < 64 and (c == 9 or c == 10 or c == 60) {
+                if c == 60 { self._fail(at - 1, "a < stands in a value. It is written &lt;") }
+                out[k] := 32
+                k += 1
+            } else {
+                out[k] := c
+                k += 1
+            }
+        }
+        return bytes_to_string(out[:k])
+    }
+    proc _entity(name: String, at: Int, b: Bytes, end: Int): Bytes {
+        alloc told := self._entities == none ? none : dict.get(self._entities, name)
+        if told == none { self._fail(at, f"&{_shown(b, at + 1, end)}; is explained nowhere") }
+        if told == false { self._fail(at, f"&{name}; stands for more than a short text, which is not taken") }
+        self._added += length(told)
+        if self._added > _MOST_ADDED { self._fail(at, "its entities make it too large") }
+        return told
+    }
+
+    # </name>
+    proc _close(b: Bytes, from: Int, n: Int): Int {
+        alloc kinds: Bytes := self._texts
+        alloc to := from
+        loop to < n and kinds[b[to]] & _NAME != 0 { to += 1 }
+        alloc at := to
+        loop at < n and kinds[b[at]] & _BLANK != 0 { at += 1 }
+        if at >= n { return self._short("it ends in the middle of </") }
+        if b[at] != 62 { self._fail(at, "a > is missing") }
+        if self.deep == 0 { self._fail(from - 2, "an element ends that did not begin") }
+        alloc known := self._open[-1]
+        if not _same(b, from, to, known.bytes) {
+            self._fail(from - 2, f"</{_shown(b, from, to)}> stands where <{bytes_to_string(known.bytes)}> has to end")
+        }
+        self._at := at + 1
+        return self._leave()
+    }
+    proc _leave(): Int {
+        alloc w := list_pop(self._open)
+        self.name := w.name
+        self.space := w.space
+        self.deep -= 1
+        if length(self._scopes) > 0 and self._scopes[-1][0] == self.deep {
+            alloc [_, prefixes, elements, attributes] := list_pop(self._scopes)
+            self._prefixes := prefixes
+            self._elements := elements
+            self._attributes := attributes
+        }
+        if self.deep == 0 { self._root := 2 }
+        self.kind := "end"
+        return 1
+    }
+
+    # <?name ...?>, and <?xml ...?> at the front.
+    proc _instruction(b: Bytes, at: Int, n: Int): Int {
+        alloc end := bytes_find(b, _ASKS, at + 2)
+        if end < 0 { return self._short("a <? has no ?>") }
+        alloc to := at + 2
+        loop to < end and self._texts[b[to]] & _NAME != 0 { to += 1 }
+        alloc why := _no_name(b, at + 2, to, false)
+        if why != "" { self._fail(at + 2, why) }
+        if to < end and self._texts[b[to]] & _BLANK == 0 { self._fail(to, "a blank is missing") }
+        if to - at == 5 and b[at + 2] | 32 == 120 and b[at + 3] | 32 == 109 and b[at + 4] | 32 == 108 {
+            if not self._first or not _same(b, at + 2, to, _WORD_XML) { self._fail(at, "<?xml stands only at the front of a file, and in small letters") }
+            why := _head(b[to:end])[0]
+            if why != "" { self._fail(at, why) }
+            self._first := false
+            self._at := end + 2
+            return 3
+        }
+        self._first := false
+        loop to < end and self._texts[b[to]] & _BLANK != 0 { to += 1 }
+        return self._beside("instruction", b, at + 2, to, end)
+    }
+    # A comment or an instruction, which most programs do not want to see.
+    proc _beside(kind: String, b: Bytes, name: Int, from: Int, to: Int): Int {
+        alloc kinds: Bytes := self._texts
+        alloc seen := 0
+        for i in from..to { seen := seen | kinds[b[i]] }
+        seen := seen & (_HIGH | _NEVER | _LINE)
+        alloc said := self._plain(b, from, to, seen & (_HIGH | _NEVER), false)
+        self._at := to + (kind == "comment" ? 3 : 2)
+        if not self._comments { return 3 }
+        self._text := seen & _LINE == 0 ? said : _one_way(said)
+        self.kind := kind
+        self.name := ""
+        self.space := ""
+        if kind == "instruction" {
+            alloc end := name
+            loop kinds[b[end]] & _NAME != 0 { end += 1 }
+            self.name := bytes_to_string(b[name:end])
+        }
+        return 1
+    }
+
+    # What begins with <!
+    proc _mark(b: Bytes, at: Int, n: Int): Int {
+        self._first := false
+        if at + 3 < n and b[at + 2] == 45 and b[at + 3] == 45 {
+            alloc end := bytes_find(b, _DASHES, at + 4)
+            if end < 0 or end + 2 >= n { return self._short("a comment does not end") }
+            if b[end + 2] != 62 { self._fail(end, "-- stands in a comment") }
+            return self._beside("comment", b, 0, at + 4, end)
+        }
+        if n - at < 9 and not self._last { return 0 }
+        if n - at >= 9 and _same(b, at, at + 9, _CDATA) {
+            if self.deep == 0 { self._fail(at, "there is text outside of the element") }
+            alloc end2 := bytes_find(b, _CLOSES, at + 9)
+            if end2 < 0 { return self._short("a <![CDATA[ does not end") }
+            alloc kinds: Bytes := self._texts
+            alloc seen := 0
+            for i in at + 9..end2 { seen := seen | kinds[b[i]] }
+            alloc k := self._text_is(b, at + 9, end2, end2 + 3, seen & (_HIGH | _NEVER))
+            if seen & _LINE != 0 { self._text := _one_way(self.text()) }
+            return k
+        }
+        if n - at >= 9 and _same(b, at, at + 9, _DOCTYPE) {
+            if self._root != 0 or self._typed { self._fail(at, "a <!DOCTYPE stands only once, in front of the element") }
+            return self._doctype(b, at + 9, n)
+        }
+        self._fail(at, "a <! is followed by something that XML does not have")
+        return 0
+    }
+
+    # An element, from the first letter of its name on.
+    proc _tag(b: Bytes, from: Int, n: Int): Int {
+        alloc kinds: Bytes := self._texts
+        alloc values: Bytes := self._values
+        alloc at := from
+        loop at < n and kinds[b[at]] & _NAME != 0 { at += 1 }
+        alloc to := at
+        if to == from { self._fail(from - 1, "a < has no name behind it. The sign itself is &lt;") }
+        alloc said: List := self._said
+        alloc many := 0
+        alloc spaces := false
+        alloc ended := false
+        alloc odd := false
+        loop true {
+            alloc blank := at
+            loop at < n and kinds[b[at]] & _BLANK != 0 { at += 1 }
+            if at >= n { return self._short("it ends in the middle of an element") }
+            alloc c := b[at]
+            if c == 62 { break }
+            if c == 47 {
+                if at + 1 >= n { return self._short("it ends in the middle of an element") }
+                if b[at + 1] != 62 { self._fail(at, "a / stands in the wrong place") }
+                ended := true
+                at += 1
+                break
+            }
+            alloc a := at
+            loop at < n and kinds[b[at]] & _NAME != 0 { at += 1 }
+            alloc z := at
+            loop at < n and kinds[b[at]] & _BLANK != 0 { at += 1 }
+            if at >= n { return self._short("it ends in the middle of an element") }
+            if z == a { self._fail(a, "this cannot stand in an element") }
+            if a == blank { self._fail(a, "a blank is missing") }
+            if b[at] != 61 { self._fail(a, f"the attribute '{_shown(b, a, z)}' has no value") }
+            at += 1
+            loop at < n and kinds[b[at]] & _BLANK != 0 { at += 1 }
+            if at >= n { return self._short("it ends in the middle of an element") }
+            alloc quote := b[at]
+            if quote != 34 and quote != 39 { self._fail(at, "a value has to stand in quotes") }
+            at += 1
+            alloc v := at
+            alloc seen := 0
+            loop at < n and b[at] != quote {
+                seen := seen | values[b[at]]
+                at += 1
+            }
+            if at >= n { return self._short("a value does not end") }
+            if many >= length(self._words) {
+                if many >= _MOST_ATTRIBUTES { self._fail(from - 1, "an element has too many attributes") }
+                for _ in 0..4 { append(said, 0) }
+                append(self._words, none)
+                append(self._meant, none)
+            }
+            said[many * 4] := a
+            said[many * 4 + 1] := z
+            said[many * 4 + 2] := v
+            said[many * 4 + 3] := at
+            self._meant[many] := seen & (_LOOK | _LINE | _HIGH | _NEVER) == 0 ? none : self._plain(b, v, at, seen, true)
+            many += 1
+            at += 1
+            if z - a >= 5 and b[a] == 120 and b[a + 1] == 109 and b[a + 2] == 108 and b[a + 3] == 110 and b[a + 4] == 115 { spaces := true }
+        }
+        if self._root == 2 { self._fail(from - 1, "there is a second element behind the first") }
+        if self.deep >= self._deepest { self._fail(from - 1, f"more than {self._deepest} elements are inside of one another") }
+        self._first := false
+        self._root := 1
+        if spaces { self._new_scope(b, many) }
+        for i in 0..many {
+            alloc w := self._word(b, said[i * 4], said[i * 4 + 1], true)
+            self._words[i] := w
+            if many < 9 {
+                for j in 0..i { if self._words[j].key == w.key { self._fail(said[i * 4], f"the attribute '{w.name}' is there twice") } }
+            }
+        }
+        if many >= 9 {
+            alloc all := {}
+            for i in 0..many {
+                alloc key := self._words[i].key
+                if has_key(all, key) { self._fail(said[i * 4], f"the attribute '{self._words[i].name}' is there twice") }
+                all[key] := true
+            }
+        }
+        alloc own := self._word(b, from, to, false)
+        append(self._open, own)
+        self.name := own.name
+        self.space := own.space
+        self.deep += 1
+        self.kind := "start"
+        self._many := many
+        self._empty := ended
+        self._at := at + 1
+        return 1
+    }
+    # The element says what prefixes mean.
+    proc _new_scope(b: Bytes, many: Int) {
+        append(self._scopes, [self.deep, self._prefixes, self._elements, self._attributes])
+        self._prefixes := {**self._prefixes}
+        self._elements := none
+        self._attributes := none
+        for i in 0..many {
+            alloc a: Int := self._said[4 * i]
+            alloc z: Int := self._said[4 * i + 1]
+            if not _same(b, a, a + 5, _WORD_XMLNS) or z > a + 5 and b[a + 5] != 58 { continue }
+            alloc w := self._new_word(b, a, z, true)
+            alloc address := self._value(i)
+            if w.prefix == "xmlns" or w.prefix == "xml" and address != _XML or w.prefix != "xml" and address in [_XML, _XMLNS] {
+                self._fail(a, f"'{w.name}' has a meaning that cannot be changed")
+            }
+            if address == "" and w.prefix != "" { self._fail(a, f"'{w.name}' says nothing") }
+            self._prefixes[w.prefix] := address
+        }
+    }
+
+    # What a name is called here: the bytes from.. to of an attribute or an element.
+    proc _word(b: Bytes, from: Int, to: Int, attribute: Bool): Dict {
+        alloc h := to - from
+        for i in from..to { h := h * 31 + b[i] & 0xFFFFFF }
+        alloc rows := attribute ? self._attributes : self._elements
+        if rows == none {
+            rows := list_repeat(none, 64)
+            if attribute { self._attributes := rows } else { self._elements := rows }
+        }
+        alloc row := rows[h & 63]
+        if row == none {
+            row := []
+            rows[h & 63] := row
+        }
+        for known in row { if known.hash == h and _same(b, from, to, known.bytes) { return known } }
+        alloc w := self._new_word(b, from, to, attribute)
+        w.hash := h
+        if length(row) < 50 { append(row, w) }
+        return w
+    }
+    proc _new_word(b: Bytes, from: Int, to: Int, attribute: Bool): Dict {
+        alloc why := _no_name(b, from, to, true)
+        if why != "" { self._fail(from, why) }
+        alloc w := _Word()
+        w.bytes := b[from:to]
+        alloc written := bytes_to_string(w.bytes)
+        w.name := written
+        w.key := written
+        alloc colon := str_find(written, ":")
+        alloc prefix := colon < 0 ? "" : written[:colon]
+        alloc bare := colon < 0 ? written : written[colon + 1:]
+        if prefix == "xmlns" or attribute and written == "xmlns" {
+            if not attribute { self._fail(from, f"an element cannot be called '{written}'") }
+            w.prefix := prefix == "" ? "" : bare
+            w.space := _XMLNS
+            return w
+        }
+        # an attribute without a prefix belongs to its element, and to no address
+        if prefix == "" and (attribute or not has_key(self._prefixes, "")) { return w }
+        if not has_key(self._prefixes, prefix) {
+            self._fail(from, f"nothing explains the prefix of '{written}', as xmlns:{prefix}=\"...\" would")
+        }
+        w.space := self._prefixes[prefix]
+        w.key := w.space + "}" + bare
+        if self._names != none and prefix != "xml" and w.space != "" {
+            if has_key(self._names, w.space) {
+                alloc own := self._names[w.space]
+                w.name := own == "" ? bare : own + ":" + bare
+            } else {
+                w.name := "{" + w.space + "}" + bare
+            }
+        }
+        return w
+    }
+
+    # <!DOCTYPE name SYSTEM "..." [ ... ]>, from behind the word on. All of it has to be there.
+    proc _doctype(b: Bytes, from: Int, n: Int): Int {
+        alloc kinds: Bytes := self._texts
+        alloc at := self._over(b, from, n)
+        if at >= n { return self._short("a <!DOCTYPE does not end") }
+        if at == from { self._fail(at, "a blank is missing") }
+        alloc name := at
+        loop at < n and kinds[b[at]] & _NAME != 0 { at += 1 }
+        alloc why := _no_name(b, name, at, true)
+        if at >= n { return self._short("a <!DOCTYPE does not end") }
+        if why != "" { self._fail(name, why) }
+        alloc behind := self._over(b, at, n)
+        if behind < n and b[behind] != 91 and b[behind] != 62 {
+            if behind == at { self._fail(at, "a blank is missing") }
+            at := self._elsewhere(b, behind, n)
+            if at < 0 { return self._short("a <!DOCTYPE does not end") }
+            behind := self._over(b, at, n)
+        }
+        at := behind
+        if at < n and b[at] == 91 {
+            at := self._rules(b, at + 1, n)
+            if at < 0 { return self._short("a <!DOCTYPE does not end") }
+            at := self._over(b, at, n)
+        }
+        if at >= n { return self._short("a <!DOCTYPE does not end") }
+        if b[at] != 62 { self._fail(at, "a > is missing") }
+        self._typed := true
+        self._at := at + 1
+        return 3
+    }
+    # Behind the blanks.
+    proc _over(b: Bytes, at: Int, n: Int): Int {
+        alloc kinds: Bytes := self._texts
+        loop at < n and kinds[b[at]] & _BLANK != 0 { at += 1 }
+        return at
+    }
+    # SYSTEM "where" or PUBLIC "what" "where", which nobody reads. Returns the place behind it, -1 when more is needed.
+    proc _elsewhere(b: Bytes, at: Int, n: Int): Int {
+        if n - at < 6 { return -1 }
+        alloc public := _same(b, at, at + 6, to_bytes("PUBLIC"))
+        if not public and not _same(b, at, at + 6, to_bytes("SYSTEM")) { self._fail(at, "neither SYSTEM nor PUBLIC stands here") }
+        at += 6
+        for i in 0..(public ? 2 : 1) {
+            alloc quote := self._over(b, at, n)
+            if quote >= n { return -1 }
+            if quote == at { self._fail(at, "a blank is missing") }
+            if b[quote] != 34 and b[quote] != 39 { self._fail(quote, "an address has to stand in quotes") }
+            at := bytes_find(b, b[quote], quote + 1)
+            if at < 0 { return -1 }
+            if public and i == 0 {
+                for k in quote + 1..at {
+                    if b[k] >= 128 or b[k] < 32 and b[k] != 10 and b[k] != 13 or b[k] in [34, 38, 60, 62, 91, 92, 93, 94, 96, 123, 124, 125, 126] {
+                        self._fail(k, "this cannot stand in what is PUBLIC")
+                    }
+                }
+            }
+            self._plain(b, quote + 1, at, _HIGH, false)
+            at += 1
+        }
+        return at
+    }
+    # What stands in the [ ] of a <!DOCTYPE. Of it the short texts are taken.
+    proc _rules(b: Bytes, at: Int, n: Int): Int {
+        alloc kinds: Bytes := self._texts
+        alloc known := self._entities == none ? {} : {**self._entities}
+        alloc all := true
+        loop true {
+            at := self._over(b, at, n)
+            if at >= n { return -1 }
+            alloc c := b[at]
+            if c == 93 {
+                self._entities := known
+                return at + 1
+            }
+            if c == 37 {
+                # Rules from elsewhere: whatever comes behind may have another meaning, so it is not taken.
+                alloc end := bytes_find(b, 59, at)
+                if end < 0 { return -1 }
+                alloc why := _no_name(b, at + 1, end, false)
+                if why != "" { self._fail(at, why) }
+                all := false
+                at := end + 1
+                continue
+            }
+            if c != 60 or at + 1 < n and b[at + 1] != 33 and b[at + 1] != 63 { self._fail(at, "this is no rule of a DTD") }
+            if at + 10 >= n { return -1 }
+            if b[at + 1] == 63 {
+                alloc end := bytes_find(b, _ASKS, at)
+                if end < 0 { return -1 }
+                self._plain(b, at, end, _HIGH, false)
+                at := end + 2
+                continue
+            }
+            if _same(b, at, at + 4, to_bytes("<!--")) {
+                alloc end := bytes_find(b, _DASHES, at + 4)
+                if end < 0 or end + 2 >= n { return -1 }
+                if b[end + 2] != 62 { self._fail(end, "-- stands in a comment") }
+                self._plain(b, at, end, _HIGH, false)
+                at := end + 3
+                continue
+            }
+            alloc entity := _same(b, at, at + 8, to_bytes("<!ENTITY"))
+            if not entity and not _same(b, at, at + 9, to_bytes("<!ELEMENT")) and not _same(b, at, at + 9, to_bytes("<!ATTLIST")) and
+                    not _same(b, at, at + 10, to_bytes("<!NOTATION")) {
+                self._fail(at, "this is no rule of a DTD")
+            }
+            # Up to its end, with all that stands in quotes.
+            alloc end := at + 8
+            loop end < n and b[end] != 62 {
+                if b[end] == 60 { self._fail(end, "a rule of the DTD does not end") }
+                if b[end] == 34 or b[end] == 39 {
+                    end := bytes_find(b, b[end], end + 1)
+                    if end < 0 { return -1 }
+                }
+                end += 1
+            }
+            if end >= n { return -1 }
+            if entity { self._rule(b, at + 8, end, all ? known : {}) }
+            at := end + 1
+        }
+    }
+    # <!ENTITY name "text">, from behind the word to its >.
+    proc _rule(b: Bytes, from: Int, end: Int, known: Dict) {
+        alloc kinds: Bytes := self._texts
+        alloc at := self._over(b, from, end)
+        if at == from { self._fail(at, "a blank is missing") }
+        alloc other := at < end and b[at] == 37     # one that only the DTD itself can use
+        if other {
+            alloc behind := self._over(b, at + 1, end)
+            if behind == at + 1 { self._fail(at, "a blank is missing") }
+            at := behind
+        }
+        alloc name := at
+        loop at < end and kinds[b[at]] & _NAME != 0 { at += 1 }
+        alloc why := _no_name(b, name, at, false)
+        if why != "" { self._fail(name, why) }
+        alloc called := bytes_to_string(b[name:at])
+        alloc quote := self._over(b, at, end)
+        if quote == at or quote == end { self._fail(at, "a blank and the text are missing") }
+        if b[quote] != 34 and b[quote] != 39 {
+            at := self._elsewhere(b, quote, end)
+            if at < 0 { self._fail(quote, "a rule of the DTD does not end") }
+            alloc behind := self._over(b, at, end)
+            if behind < end {
+                # NDATA name: a picture, or something else that is no text
+                if behind == at or other or end - behind < 7 or not _same(b, behind, behind + 5, to_bytes("NDATA")) { self._fail(behind, "this cannot stand here") }
+                alloc of := self._over(b, behind + 5, end)
+                at := of
+                loop at < end and kinds[b[at]] & _NAME != 0 { at += 1 }
+                why := of == behind + 5 ? "a blank is missing" : _no_name(b, of, at, false)
+                if why != "" { self._fail(of, why) }
+                if self._over(b, at, end) != end { self._fail(at, "this cannot stand here") }
+            }
+            if not other and not has_key(known, called) { known[called] := false }
+            return none
+        }
+        at := bytes_find(b, b[quote], quote + 1)
+        if self._over(b, at + 1, end) != end { self._fail(at + 1, "a > is missing") }
+        self._plain(b, quote + 1, at, _HIGH, false)
+        alloc text: Bytes := bytes_repeat(0, at - quote)
+        alloc k := 0
+        alloc i := quote + 1
+        alloc short := true
+        loop i < at {
+            alloc c := b[i]
+            if c == 37 { self._fail(i, "a % cannot stand here. The sign itself is &#37;") }
+            if c == 38 {
+                alloc to := bytes_find(b, 59, i)
+                if to < 0 or to > at { self._fail(i, "an & has no name and ; behind it") }
+                if b[i + 1] == 35 {
+                    alloc v := _number(b, i + 2, to)
+                    if v < 0 { self._fail(i, f"&{_shown(b, i + 1, to)}; is no character of XML") }
+                    if v == 38 or v == 60 { short := false }
+                    k := _put(text, k, v)
+                } else {
+                    why := _no_name(b, i + 1, to, false)
+                    if why != "" { self._fail(i, why) }
+                    short := false
+                }
+                i := to + 1
+                continue
+            }
+            if c == 60 { short := false }
+            text[k] := c
+            k += 1
+            i += 1
+        }
+        # The first rule for a name counts.
+        if not other and not has_key(known, called) { known[called] := short ? text[:k] : false }
+    }
+}
+
+# The number of a &#...; or -1.
+proc _number(b: Bytes, from: Int, to: Int): Int {
+    alloc big := from < to and b[from] == 120
+    if big { from += 1 }
+    if from >= to { return -1 }
+    alloc n := 0
+    for i in from..to {
+        alloc c := b[i]
+        alloc v := c >= 48 and c <= 57 ? c - 48 : big and c >= 65 and c <= 70 ? c - 55 : big and c >= 97 and c <= 102 ? c - 87 : -1
+        if v < 0 { return -1 }
+        n := n * (big ? 16 : 10) + v
+        if n > 0x10FFFF { return -1 }
+    }
+    return n < 32 and n != 9 and n != 10 and n != 13 or n >= 0xD800 and n < 0xE000 or n == 0xFFFE or n == 0xFFFF ? -1 : n
+}
+
+# Lines that all end in "\n".
+proc _one_way(s: String): String {
+    alloc b := string_bytes(s)
+    alloc out := bytes_repeat(0, length(b))
+    alloc k := 0
+    for i, c in b {
+        if c == 10 and i > 0 and b[i - 1] == 13 { continue }
+        out[k] := c == 13 ? 10 : c
+        k += 1
+    }
+    return bytes_to_string(out[:k])
+}
+
+# --- bytes that are no UTF-8 ------------------------------------------------------------------
+
+# What <?xml ...?> says, from behind the word on: [why it is wrong or "", the name of the set of letters].
+proc _head(b: Bytes): [String] {
+    alloc set := ""
+    alloc at := 0
+    alloc n := length(b)
+    alloc step := 0
+    loop true {
+        alloc blank := at
+        at := _behind_blanks(b, at)
+        if at == n { return [step == 0 ? "<?xml does not say its version" : "", set] }
+        if blank == at { return ["a blank is missing in <?xml", set] }
+        alloc name := at
+        loop at < n and b[at] > 32 and b[at] != 61 { at += 1 }
+        alloc said := bytes_to_string(b[name:at])
+        at := _behind_blanks(b, at)
+        if at < n and b[at] == 61 { at += 1 } else { return ["a = is missing in <?xml", set] }
+        at := _behind_blanks(b, at)
+        alloc end := at < n and (b[at] == 34 or b[at] == 39) ? bytes_find(b, b[at], at + 1) : -1
+        if end < 0 { return ["a value in <?xml has to stand in quotes", set] }
+        alloc value := bytes_to_string(b[at + 1:end])
+        at := end + 1
+        if said == "version" and step == 0 {
+            if length(value) < 3 or value[:2] != "1." { return [f"the version of XML is '{value}'", set] }
+            for c in string_bytes(value[2:]) { if c < 48 or c > 57 { return [f"the version of XML is '{value}'", set] } }
+            step := 1
+        } elif said == "encoding" and step == 1 {
+            for i, c in string_bytes(value) {
+                if not (c >= 65 and c <= 90 or c >= 97 and c <= 122 or i > 0 and (c >= 48 and c <= 57 or c == 45 or c == 46 or c == 95)) {
+                    return [f"'{value}' is no name of a set of letters", set]
+                }
+            }
+            if value == "" { return ["the set of letters has no name", set] }
+            set := value
+            step := 2
+        } elif said == "standalone" and (step == 1 or step == 2) {
+            if value != "yes" and value != "no" { return [f"standalone is '{value}', not yes or no", set] }
+            step := 3
+        } else {
+            return [f"'{said}' cannot stand here in <?xml", set]
+        }
+    }
+}
+proc _behind_blanks(b: Bytes, at: Int): Int {
+    loop at < length(b) and (b[at] == 32 or b[at] == 9 or b[at] == 10 or b[at] == 13) { at += 1 }
+    return at
+}
+
+alloc _SETS := {
+    "utf-8": 0, "utf8": 0, "us-ascii": 0, "ascii": 0, "iso-8859-1": 1, "iso8859-1": 1, "latin1": 1, "latin-1": 1, "windows-1252": 1,
+    "cp1252": 1, "iso-8859-15": 2, "iso8859-15": 2, "latin-9": 2, "utf-16": 3, "utf-16le": 3, "utf-16be": 3
+}
+# Where Windows-1252 is other than ISO-8859-1, which says that it is it as often as not.
+alloc _AT_128 := [0x20AC, 0x81, 0x201A, 0x192, 0x201E, 0x2026, 0x2020, 0x2021, 0x2C6, 0x2030, 0x160, 0x2039, 0x152, 0x8D, 0x17D, 0x8F,
+    0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x2DC, 0x2122, 0x161, 0x203A, 0x153, 0x9D, 0x17E, 0x178]
+alloc _LATIN_9 := {"164": 0x20AC, "166": 0x160, "168": 0x161, "180": 0x17D, "184": 0x17E, "188": 0x152, "189": 0x153, "190": 0x178}
+
+proc _small(s: String): String {
+    alloc b := string_bytes(s)[:]
+    for i, c in b { if c >= 65 and c <= 90 { b[i] := c + 32 } }
+    return bytes_to_string(b)
+}
+
+# A source of the same text in UTF-8, by what stands at its front.
+proc _in_utf8(from: io.Reader, who: String): Dict {
+    alloc b := from.peek(4)
+    alloc n := length(b)
+    if n >= 3 and b[0] == 0xEF and b[1] == 0xBB and b[2] == 0xBF {
+        from.skip(3)
+        return from
+    }
+    if n >= 2 and (b[0] == 0xFF and b[1] == 0xFE or b[0] == 0xFE and b[1] == 0xFF) {
+        from.skip(2)
+        return _Other(from, b[0] == 0xFF ? 3 : 4, who)
+    }
+    if n >= 2 and b[0] == 60 and b[1] == 0 { return _Other(from, 3, who) }
+    if n >= 2 and b[0] == 0 and b[1] == 60 { return _Other(from, 4, who) }
+    if n < 4 or not _same(b, 0, 4, to_bytes("<?xm")) { return from }
+    # Only as much as is needed: more may come only when somebody has answered this.
+    loop n < 300 and bytes_find(b, _ASKS) < 0 {
+        n += 1
+        b := from.peek(n)
+        if length(b) < n { break }
+    }
+    alloc end := bytes_find(b, _ASKS)
+    if end < 0 { return from }
+    alloc set := _head(b[5:end])[1]
+    alloc known := set == "" ? 0 : dict.get(_SETS, _small(set))
+    if known == none { raise("ValueError", f"{who}: the file is in {set}, which is not known here") }
+    if known == 3 { raise("ValueError", f"{who}: the file says that it is in {set}, and it is not") }
+    return known == 0 ? from : _Other(from, known, who)
+}
+
+class _Other {
+    # set: 1 Windows-1252, 2 ISO-8859-15, 3 UTF-16 with the small byte first, 4 with the large one
+    proc init(from: io.Reader, set: Int, who: String) {
+        self._reader := from
+        self._set := set
+        self._rest := _NONE
+    }
+    proc read(most: Int): Bytes {
+        alloc out := _NONE
+        loop length(out) == 0 {
+            alloc piece := self._reader.read(most)
+            if length(piece) == 0 {
+                # half a letter: the reader refuses it
+                out := length(self._rest) > 0 ? to_bytes([255]) : _NONE
+                self._rest := _NONE
+                return out
+            }
+            out := self._set < 3 ? self._bytes(piece) : self._pairs(self._rest + piece)
+        }
+        return out
+    }
+    proc _bytes(b: Bytes): Bytes {
+        alloc out: Bytes := bytes_repeat(0, 3 * length(b))
+        alloc k := 0
+        for c in b {
+            if c < 128 {
+                out[k] := c
+                k += 1
+            } else {
+                alloc letter := self._set == 1 ? (c < 160 ? _AT_128[c - 128] : c) : has_key(_LATIN_9, f"{c}") ? _LATIN_9[f"{c}"] : c
+                k := _put(out, k, letter)
+            }
+        }
+        return out[:k]
+    }
+    proc _pairs(b: Bytes): Bytes {
+        alloc low := self._set == 3 ? 0 : 1
+        alloc n := length(b)
+        alloc out: Bytes := bytes_repeat(0, n // 2 * 3 + 3)
+        alloc k := 0
+        alloc at := 0
+        loop at + 1 < n {
+            alloc c := b[at + low] | b[at + 1 - low] << 8
+            if c >= 0xD800 and c < 0xE000 {
+                if c >= 0xDC00 {
+                    out[k] := 255
+                    k += 1
+                    at += 2
+                    continue
+                }
+                if at + 3 >= n { break }
+                alloc d := b[at + 2 + low] | b[at + 3 - low] << 8
+                if d < 0xDC00 or d >= 0xE000 {
+                    out[k] := 255
+                    k += 1
+                    at += 2
+                    continue
+                }
+                c := 0x10000 + (c - 0xD800 << 10) + (d - 0xDC00)
+                at += 2
+            }
+            k := _put(out, k, c)
+            at += 2
+        }
+        self._rest := b[at:]
+        return out[:k]
+    }
+}
+
+# --- trees ------------------------------------------------------------------------------------
+
+# An element with all that is in it. parse() makes them, and a program can make its own.
+#
+# - `name`, as it is written: "dc:creator"
+# - `attributes`: a dict of texts
+# - `children`: a list of what is in it, elements and texts (String), in their order
+# - `space`: the address that the prefix of the name stands for, "" without one
+#
+# All of them can be changed. Two elements are equal when all of that is.
+#
+#     alloc list := xml.Element("list")
+#     list.add(xml.Element("item", {id: 1}, "One"))
+#     list.children[0].attributes.new := "yes"
+#     list.xml()                             # "<list><item id=\"1\" new=\"yes\">One</item></list>"
+#
+# With the option `comments` a comment is an element "#comment" with a text in it, and
+# `<?go fast?>` is one "#instruction" with the attribute `name`, "go".
+class Element {
+    # `children` is a list, or one text or element.
+    proc init(name: String, attributes: Dict? := none, children: List | String | Element := []) {
+        self.name := name
+        self.space := ""
+        self.attributes := attributes ?? {}
+        self.children := type_of(children) == 5 ? children[:] : [children]
+    }
+
+    # The value of an attribute, or `other` when there is none of that name.
+    #
+    #     alloc link := xml.parse("<a href='/news'/>")
+    #     [link.get("href"), link.get("title"), link.get("title", "")]    # ["/news", none, ""]
+    proc get(name: String, other: Any := none): Any { return has_key(self.attributes, name) ? self.attributes[name] : other }
+
+    # All the text in it, also that of the elements in it. Comments do not count.
+    #
+    #     xml.parse("<p>One <b>two</b> three</p>").text()    # "One two three"
+    proc text(): String {
+        if length(self.children) == 1 and type_of(self.children[0]) == 4 { return self.children[0] }
+        alloc out := []
+        alloc open := [[self.children, 0]]
+        loop length(open) > 0 {
+            alloc last := open[-1]
+            if last[1] == length(last[0]) {
+                list_pop(open)
+                continue
+            }
+            alloc c := last[0][last[1]]
+            last[1] += 1
+            if type_of(c) == 4 { append(out, c) } elif not _is_aside(c) { append(open, [c.children, 0]) }
+        }
+        return list_join(out, "")
+    }
+
+    # The first element in this one that a way leads to, or none. A way has the names of
+    # elements with "/" between them. `*` is one of any name, and `**` stands for any number of
+    # them, none too.
+    #
+    #     alloc shop := xml.parse("<shop><shelf><tea price='3'/></shelf><tea price='4'/></shop>")
+    #     shop.find("shelf/tea").get("price")                    # "3"
+    #     shop.find("tea").get("price")                          # "4"
+    #     [t.get("price") for t in shop.find_all("**/tea")]      # ["3", "4"]
+    #     shop.find("*").name                                    # "shelf"
+    #     shop.find("coffee")                                    # none
+    proc find(way: String): Element? {
+        alloc found := _find(self, way, true)
+        return length(found) == 0 ? none : found[0]
+    }
+
+    # All elements in this one that a way leads to, in the order of the file. See find().
+    #
+    #     alloc list := xml.parse("<list><item>1</item><item>2</item></list>")
+    #     [e.text() for e in list.find_all("item")]              # ["1", "2"]
+    #     list.find_all("shelf")                                 # []
+    proc find_all(way: String): [Element] { return _find(self, way, false) }
+
+    # The text of the first element that a way leads to, or `other` when there is none.
+    #
+    #     alloc item := xml.parse("<item><title>Tea</title><note/></item>")
+    #     [item.text_at("title"), item.text_at("note"), item.text_at("price"), item.text_at("price", "0")]    # ["Tea", "", none, "0"]
+    proc text_at(way: String, other: Any := none): Any {
+        alloc found := _find(self, way, true)
+        return length(found) == 0 ? other : found[0].text()
+    }
+
+    # Put an element or a text into this one, at its end. Returns this one.
+    #
+    #     xml.Element("p").add("One ").add(xml.Element("b", {}, "two")).xml()    # "<p>One <b>two</b></p>"
+    proc add(child: Element | String): Element {
+        append(self.children, child)
+        return self
+    }
+
+    # The element as XML, without `<?xml ...?>` in front of it. For the options see Writer.
+    #
+    #     xml.parse("<a><b/><c>1</c></a>").xml({indent: 2})      # "<a>\n  <b/>\n  <c>1</c>\n</a>"
+    proc xml(options: Dict := {}): String {
+        alloc o := dict.options(options, _WRITE, "xml.Element.xml")
+        return stringify(self, {**o, declaration: dict.get(options, "declaration", false)})
+    }
+}
+proc _is_aside(e: Element): Bool { return e.name == "#comment" or e.name == "#instruction" }
+
+# The parts of a way: [names, which are **].
+proc _way(way: String): [String] {
+    alloc parts := []
+    alloc from := 0
+    alloc deep := 0
+    alloc b := string_bytes(way + "/")
+    for i, c in b {
+        if c == 123 { deep += 1 }
+        if c == 125 { deep -= 1 }
+        if c == 47 and deep <= 0 {
+            append(parts, bytes_to_string(b[from:i]))
+            from := i + 1
+        }
+    }
+    if "" in parts or length(parts) > 60 or deep != 0 { raise("ValueError", f"xml: '{way}' is no way to an element") }
+    return parts
+}
+# A way is followed with a number for where in it we may stand, one bit for each part.
+proc _behind(parts: [String], places: Int): Int {
+    for i, part in parts { if part == "**" and places >> i & 1 != 0 and i + 1 < length(parts) { places := places | 1 << i + 1 } }
+    return places
+}
+# The same behind an element of this name. The bit behind the last part says that this one is it.
+proc _on(parts: [String], places: Int, name: String): Int {
+    alloc next := 0
+    alloc last := length(parts) - 1
+    for i, part in parts {
+        if places >> i & 1 == 0 { continue }
+        if part == "**" { next := next | 1 << i | (i == last ? 1 << last + 1 : 0) } elif part == name or part == "*" { next := next | 1 << i + 1 }
+    }
+    return _behind(parts, next)
+}
+
+proc _find(e: Element, way: String, first: Bool): [Element] {
+    alloc found := []
+    if str_find(way, "*") < 0 {
+        _follow(e.children, str_find(way, "/") < 0 and way != "" ? [way] : _way(way), 0, found, first)
+        return found
+    }
+    alloc parts := _way(way)
+    alloc done := 1 << length(parts)
+    alloc open := [[e.children, 0, _behind(parts, 1)]]
+    loop length(open) > 0 {
+        alloc last := open[-1]
+        if last[1] == length(last[0]) {
+            list_pop(open)
+            continue
+        }
+        alloc c := last[0][last[1]]
+        last[1] += 1
+        if type_of(c) == 4 or _is_aside(c) { continue }
+        alloc places := _on(parts, last[2], c.name)
+        if places & done != 0 {
+            append(found, c)
+            if first { break }
+        }
+        if places & done - 1 != 0 { append(open, [c.children, 0, places & done - 1]) }
+    }
+    return found
+}
+
+# The same for a way of names alone.
+proc _follow(children: List, parts: List, i: Int, found: List, first: Bool) {
+    alloc name := parts[i]
+    alloc last := i + 1 == length(parts)
+    for c in children {
+        if type_of(c) == 6 and c.name == name {
+            if last { append(found, c) } else { _follow(c.children, parts, i + 1, found, first) }
+            if first and length(found) > 0 { return none }
+        }
+    }
+}
+
+# The tree of a text: its outermost element. The options are those of Reader. For a file:
+# `xml.parse(read_file("feed.xml"))`, or with bytes when it may be in another set of letters
+# than UTF-8. A ValueError says where something is wrong.
+#
+#     alloc page := xml.parse("<page lang='en'>Hello <b>you</b></page>")
+#     [page.name, page.get("lang"), page.children[0], page.children[1].name]    # ["page", "en", "Hello ", "b"]
+#     xml.parse("<a><b></a>")                # ValueError
+#     xml.parse("<a>Fish & chips</a>")       # ValueError
+proc parse(text: String | List, options: Dict := {}): Element {
+    alloc r := _Parser(text, dict.options(options, _READ, "xml.parse"))
+    loop r.next() != "start" {}
+    alloc top := r.read()
+    loop r.next() != none {}
+    return top
+}
+class _Parser extends Reader {
+    proc init(text: String | List, o: Dict) {
+        self._begin("xml.parse", o)
+        if type_of(text) == 4 {
+            alloc b := string_bytes(text)
+            self._b := length(b) >= 3 and b[0] == 0xEF and b[1] == 0xBB and b[2] == 0xBF ? b[3:] : b
+            self._last := true
+        } else {
+            self._source := _in_utf8(io.Reader(to_bytes(text)), self._who)
+        }
+    }
+}
+
+# Reads XML of any size and calls `fn` with each element that `way` leads to, one after the
+# other, without keeping them. The way begins with the outermost element, see Element.find().
+# When `fn` returns `false`, that was the last one. The source and the options are those of Reader.
+#
+#     alloc names := []
+#     xml.each(to_bytes("<shop><item><name>Tea</name></item><item><name>Cake</name></item></shop>"), "shop/item", proc(item) {
+#         append(names, item.text_at("name"))
+#     })
+#     names                                  # ["Tea", "Cake"]
+proc each(source: String | List | Int | Dict, way: String, fn: Proc | Dict, options: Dict := {}) {
+    alloc parts := _way(way)
+    alloc done := 1 << length(parts)
+    alloc r := Reader(source, dict.options(options, _READ, "xml.each"))
+    r._who := "xml.each"
+    try {
+        alloc places := [_behind(parts, 1)]
+        loop true {
+            alloc k := r.next()
+            if k == none { return none }
+            if k == "end" { list_pop(places) }
+            if k != "start" { continue }
+            alloc here := _on(parts, places[-1], r.name)
+            if here & done != 0 {
+                if fn(r.read()) == false { return none }
+            } elif here == 0 {
+                r.skip()
+            } else {
+                append(places, here)
+            }
+        }
+    } finally {
+        r.close()
+    }
+}
+
+# --- writing ----------------------------------------------------------------------------------
+
+alloc _WRITE := {indent: 0, declaration: true, names: none}
+
+# An element with all that is in it as a file: a text that parse() reads again as the same.
+# For the options see Writer.
+#
+#     alloc map := xml.Element("urlset", {xmlns: "http://www.sitemaps.org/schemas/sitemap/0.9"})
+#     map.add(xml.Element("url", {}, xml.Element("loc", {}, "https://example.com/?a=1&b=2")))
+#     xml.stringify(map)
+#     # "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\"><url><loc>https://example.com/?a=1&amp;b=2</loc></url></urlset>\n"
+proc stringify(e: Element, options: Dict := {}): String {
+    alloc w := Writer(none, dict.options(options, _WRITE, "xml.stringify"))
+    w.add(e)
+    return w.xml()
+}
+
+# Writes XML from the front to the end, for a file that is larger than the memory, or without
+# a tree. Texts are given as they are meant: `<`, `&` and quotes are written so that they
+# mean nothing. What no XML can hold, like the character 0, becomes U+FFFD.
+#
+#     alloc w := xml.Writer()
+#     w.start("feed", {version: 2})
+#     w.element("title", {lang: "en"}, "Fish & chips")
+#     w.element("empty")
+#     w.end()
+#     w.xml()    # "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<feed version=\"2\"><title lang=\"en\">Fish &amp; chips</title><empty/></feed>\n"
+#
+# `target` is a path, a handle or an object with a proc write(bytes), as for `io.Writer`; with
+# none it is kept for xml(). Options:
+#
+# - `indent`: with 2, each element stands in a line of its own, two blanks further in than the
+#   one that it is in. Where an element has a text in it, nothing is added (0: all in one line)
+# - `declaration`: with `true` it begins with `<?xml version="1.0" encoding="UTF-8"?>`
+# - `names`: prefixes for addresses, `{a: "http://www.w3.org/2005/Atom"}`. The outermost element
+#   says what they mean, and names with an address, "{http://www.w3.org/2005/Atom}id", are
+#   written with them. An address that is not in `names` gets a prefix where it is met
+class Writer {
+    alloc _parts: List := []
+    alloc _size: Int := 0
+    alloc _open: List := []             # for each open element: [its name as written, 0 nothing in it, 1 elements, 2 text too]
+    alloc _begun: Bool := false         # its <name is written, and not yet the >
+    alloc _over: Bool := false          # there was an outermost element
+    alloc _fine: Dict := {}             # names that were looked at
+    alloc _known: Dict := {}            # address: prefix, for names with an address
+    alloc _scopes: List := []           # [deep, _known] from before an element changed it
+    alloc _whole: Bool := true          # with <?xml ... ?>, so a file that ends with a line
+    alloc _made: Int := 0               # prefixes that were made up
+
+    proc init(target: String | List | Int | Dict | None := none, options: Dict := {}) {
+        alloc o := dict.options(options, _WRITE, "xml.Writer")
+        if type_of(o.indent) != 2 or o.indent < 0 { raise("ValueError", f"xml.Writer: the option indent is {o.indent}") }
+        self._to := io.Writer(target)
+        self._kept := target == none
+        self._indent := o.indent
+        self._names := o.names ?? {}
+        for prefix, address in self._names { self._known[address] := prefix }
+        self._whole := o.declaration
+        if o.declaration { self._put("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n") }
+    }
+
+    proc _put(s: String) {
+        append(self._parts, s)
+        self._size += length(s)
+        if self._size >= 65536 { self._pass_on() }
+    }
+    proc _pass_on() {
+        if length(self._parts) > 0 { self._to.write(list_join(self._parts, "")) }
+        self._parts := []
+        self._size := 0
+    }
+
+    # What comes next is put into the element that is open. kind: 1 an element or a comment, 2 a text.
+    proc _into(kind: Int) {
+        if self._begun {
+            self._put(">")
+            self._begun := false
+        }
+        alloc deep := length(self._open)
+        if deep == 0 {
+            if kind == 2 or self._over and kind == 1 { raise("ValueError", "xml.Writer: only one element can be the outermost, and nothing stands beside it") }
+            return none
+        }
+        alloc last := self._open[-1]
+        if last[1] != 2 { last[1] := kind }
+        if kind == 1 and last[1] == 1 and self._indent > 0 { self._new_line(deep) }
+    }
+    proc _new_line(deep: Int) { self._put("\n" + str.repeat(" ", deep * self._indent)) }
+
+    # Begin an element. An attribute that is `none` is left out, and others than texts are
+    # written as `emit` shows them. ValueError when a name is none in XML, and for a second
+    # element beside the outermost.
+    #
+    #     alloc w := xml.Writer(none, {declaration: false})
+    #     w.start("a", {n: 1, note: none})
+    #     w.start("b")
+    #     w.close()
+    #     w.xml()                                # "<a n=\"1\"><b/></a>"
+    #     xml.Writer().start("two words")        # ValueError
+    proc start(name: String, attributes: Dict? := none) {
+        self._into(1)
+        alloc outermost := length(self._open) == 0
+        self._over := outermost ? true : self._over
+        alloc declared := outermost and length(self._names) > 0 ? {(prefix == "" ? "xmlns" : f"xmlns:{prefix}"): address for prefix, address in self._names} : none
+        if name[:1] == "{" or attributes != none and self._has_addresses(attributes) {
+            append(self._scopes, [length(self._open), self._known])
+            self._known := {**self._known}
+            declared := declared ?? {}
+            name := self._own(name, declared, false)
+            attributes := attributes == none ? none : {(n[:1] == "{" ? self._own(n, declared, true) : n): v for n, v in attributes}
+        }
+        if not has_key(self._fine, name) { self._look_at(name) }
+        self._put("<" + name)
+        if declared != none { for n, v in declared { if attributes == none or not has_key(attributes, n) { self._put(f" {n}=\"{_safe(v, true)}\"") } } }
+        if attributes != none {
+            for n, v in attributes {
+                if v == none { continue }
+                if not has_key(self._fine, n) { self._look_at(n) }
+                self._put(f" {n}=\"{_safe(type_of(v) == 4 ? v : f"{v}", true)}\"")
+            }
+        }
+        append(self._open, [name, 0])
+        self._begun := true
+    }
+    proc _look_at(name: String) {
+        alloc b := string_bytes(name)
+        alloc why := _no_name(b, 0, length(b), true)
+        if why != "" { raise("ValueError", f"xml.Writer: {why}") }
+        if length(self._fine) < 10_000 { self._fine[name] := true }
+    }
+    proc _has_addresses(attributes: Dict): Bool {
+        for n in dict_keys(attributes) { if n[:1] == "{" { return true } }
+        return false
+    }
+    # "{http://...}name" with a prefix. A new one is put into `declared`.
+    proc _own(name: String, declared: Dict, attribute: Bool): String {
+        if name[:1] != "{" { return name }
+        alloc end := str_find(name, "}")
+        if end < 2 { raise("ValueError", f"xml.Writer: '{name}' has no address between the brackets") }
+        alloc address := name[1:end]
+        alloc bare := name[end + 1:]
+        alloc prefix := dict.get(self._known, address)
+        if address == _XML { prefix := "xml" }
+        if prefix == none or prefix == "" and attribute {
+            loop prefix == none or prefix == "" or has_key(self._names, prefix) {
+                self._made += 1
+                prefix := f"n{self._made}"
+            }
+            self._known[address] := prefix
+            declared[f"xmlns:{prefix}"] := address
+        }
+        return prefix == "" ? bare : f"{prefix}:{bare}"
+    }
+
+    # A text in the element that is open. ValueError when none is.
+    proc text(s: String) {
+        self._into(2)
+        self._put(_safe(s, false))
+    }
+
+    # End the element that was begun last. ValueError when none is open.
+    proc end() {
+        if length(self._open) == 0 { raise("ValueError", "xml.Writer.end: no element is open") }
+        alloc [name, inside] := list_pop(self._open)
+        if self._begun {
+            self._put("/>")
+            self._begun := false
+        } else {
+            if inside == 1 and self._indent > 0 { self._new_line(length(self._open)) }
+            self._put(f"</{name}>")
+        }
+        if length(self._scopes) > 0 and self._scopes[-1][0] == length(self._open) { self._known := list_pop(self._scopes)[1] }
+        if length(self._open) == 0 and self._whole { self._put("\n") }
+    }
+
+    # An element with nothing but a text in it, or with nothing at all.
+    proc element(name: String, attributes: Dict? := none, text: String := "") {
+        self.start(name, attributes)
+        if text != "" { self.text(text) }
+        self.end()
+    }
+
+    # A comment. "--" cannot stand in one and is written as "- -".
+    #
+    #     alloc w := xml.Writer(none, {declaration: false})
+    #     w.comment("made by hand")
+    #     w.element("a")
+    #     w.xml()                                # "<!--made by hand-->\n<a/>"
+    proc comment(text: String) {
+        if length(self._open) > 0 { self._into(1) }
+        alloc b := _clean(string_bytes(text))
+        alloc out := []
+        for i, c in b {
+            if c == 45 and (i > 0 and b[i - 1] == 45) { append(out, 32) }
+            append(out, c)
+        }
+        if length(out) > 0 and out[-1] == 45 { append(out, 32) }
+        self._put(f"<!--{bytes_to_string(to_bytes(out))}-->")
+        if length(self._open) == 0 { self._put("\n") }
+    }
+
+    # An element with all that is in it, or a text.
+    proc add(e: Element | String) {
+        if type_of(e) == 4 { return self.text(e) }
+        alloc open := [[self._children(e), 0]]
+        if not self._begin(e) { return none }
+        loop length(open) > 0 {
+            alloc last := open[-1]
+            if last[1] == length(last[0]) {
+                list_pop(open)
+                self.end()
+                continue
+            }
+            alloc c := last[0][last[1]]
+            last[1] += 1
+            if type_of(c) == 4 {
+                if c != "" { self.text(c) }
+            } elif self._begin(c) {
+                append(open, [self._children(c), 0])
+            }
+        }
+    }
+    # false for one that is written already: a comment or an instruction.
+    proc _begin(e: Element): Bool {
+        if e.name == "#comment" {
+            self.comment(e.text())
+            return false
+        }
+        if e.name == "#instruction" {
+            alloc name := string_bytes(e.get("name", ""))
+            alloc said := e.text()
+            alloc why := _no_name(name, 0, length(name), false)
+            if why != "" or _small(e.get("name", "")) == "xml" or str_find(said, "?>") >= 0 {
+                raise("ValueError", f"xml.Writer: an instruction cannot be written, {why == "" ? "for what is in it" : why}")
+            }
+            if length(self._open) > 0 { self._into(1) }
+            self._put(f"<?{bytes_to_string(name)}{said == "" ? "" : " "}{bytes_to_string(_clean(string_bytes(said)))}?>")
+            if length(self._open) == 0 { self._put("\n") }
+            return false
+        }
+        self.start(e.name, e.attributes)
+        return true
+    }
+    # When lines are put in, the blanks between elements from before are left out.
+    proc _children(e: Element): List {
+        if self._indent == 0 or dict.get(e.attributes, "xml:space") == "preserve" { return e.children }
+        alloc elements := false
+        for c in e.children {
+            if type_of(c) != 4 { elements := true } else { for b in string_bytes(c) { if b > 32 { return e.children } } }
+        }
+        return elements ? [c for c in e.children if type_of(c) != 4] : e.children
+    }
+
+    # All that was written, with the elements ended that are still open. ValueError when there
+    # was no element, and when it went to a file.
+    proc xml(): String {
+        if not self._kept { raise("ValueError", "xml.Writer.xml: it was written somewhere else and is not kept") }
+        self._finish()
+        if not self._over { raise("ValueError", "xml.Writer.xml: there is no element") }
+        return self._to.text()
+    }
+    proc _finish() {
+        loop length(self._open) > 0 { self.end() }
+        self._pass_on()
+    }
+
+    # Pass on to the file what was written so far.
+    proc flush() {
+        self._pass_on()
+        self._to.flush()
+    }
+
+    # End all elements that are still open, and close the file.
+    proc close() {
+        try { self._finish() } finally { if not self._kept { self._to.close() } }
+    }
+}
+
+# A text as it stands in XML, or in the quotes of a value.
+proc _safe(s: String, value: Bool): String {
+    alloc kinds: Bytes := _texts()
+    alloc b: Bytes := string_bytes(s)
+    alloc seen := 0
+    alloc n := length(b)
+    for i in 0..n {
+        seen := seen | kinds[b[i]]
+        if value and b[i] < 35 and b[i] != 32 or b[i] == 60 { seen := seen | _LOOK }
+    }
+    if seen & (_LOOK | _LINE | _HIGH | _NEVER | _MORE_THAN) == 0 { return s }
+    if seen & (_HIGH | _NEVER) != 0 { b := _clean(b) }
+    if seen & (_LOOK | _LINE | _MORE_THAN) == 0 { return bytes_to_string(b) }
+    alloc out := []
+    alloc from := 0
+    n := length(b)
+    for i in 0..n {
+        alloc c := b[i]
+        if c > 62 { continue }
+        alloc sign := c == 38 ? "&amp;" : c == 60 ? "&lt;" : c == 62 ? "&gt;" : c == 13 ? "&#13;" :
+            not value ? "" : c == 34 ? "&quot;" : c == 10 ? "&#10;" : c == 9 ? "&#9;" : ""
+        if sign == "" { continue }
+        if i > from { append(out, bytes_to_string(b[from:i])) }
+        append(out, sign)
+        from := i + 1
+    }
+    if from < n { append(out, bytes_to_string(b[from:])) }
+    return list_join(out, "")
+}

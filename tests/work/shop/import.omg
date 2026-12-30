@@ -3,12 +3,32 @@
 # Brings a price list (CSV, from a file or a pipe) into the shop: new products are added, known
 # ones changed, lines that are wrong are reported with their number and left out.
 
+import "std/charset" as charset
 import "std/cli" as cli
 import "std/csv" as csv
 import "std/regex" as regex
 import "std/str" as str
 import "lib/config.omg" as config
 import "lib/store.omg" as store
+
+# The file as the UTF-8 that std/csv reads, whatever it is in. What does not fit to its character set is an error, not a broken name.
+class Decoded {
+    proc init(path: String, set: String) {
+        self.file := file_open(path, "rb")
+        self.decoder := charset.Decoder(set)
+        self.ended := false
+    }
+    proc read(most: Int): Bytes {
+        loop not self.ended {
+            alloc some := file_read(self.file, most // 4 + 1)        # a character has 4 bytes at most
+            self.ended := length(some) == 0
+            alloc text := self.ended ? self.decoder.end() : self.decoder.add(some)
+            if text != "" { return string_bytes(text) }
+        }
+        return to_bytes([])
+    }
+    proc close() { file_close(self.file) }
+}
 
 alloc PRICE := regex.compile("([0-9]{1,9})(?:[.,]([0-9]{2}))?")
 
@@ -24,9 +44,12 @@ proc count_of(text: String): Int {
 
 alloc program := cli.Program("shop-import", "Brings a price list into the shop", "1.0")
 program.option("config", "the file with the settings", {short: "c", kind: "file", required: true})
+program.option("charset", "the character set of the list, windows-1252 for what Excel saves as CSV in Western Europe", {default: "UTF-8"})
+program.option("delimiter", "what stands between the columns", {short: "d", default: ","})
 program.flag("dry-run", "only say what is wrong", {short: "n"})
 program.argument("file", "the list, with the columns sku, name, price and stock", {kind: "file"})
 alloc given := program.read()
+if charset.name_of(given.charset) == none { exit_with_error(f"shop-import: there is no character set '{given.charset}' here") }
 
 alloc shop := store.Store(config.read(given.config).database)
 alloc began := clock_ms()
@@ -47,17 +70,23 @@ proc take(row: Dict, line: Int) {
     }
 }
 
-alloc table := csv.Reader(given.file)
-alloc head := [str.lower(str.trim(f)) for f in table.next() ?? []]
-alloc more := length(head) > 0
-loop more {
-    shop.db.transaction(proc() {
-        for _ in 0..5000 {
-            alloc row := table.next()
-            if row == none { more := false return none }
-            if row != [""] { take({name: row[i] ?? "" for i, name in head}, table.line) }
-        }
-    })
+proc read_all() {
+    alloc table := csv.Reader(Decoded(given.file, given.charset), {delim: given.delimiter})
+    alloc head := [str.lower(str.trim(f)) for f in table.next() ?? []]
+    alloc more := length(head) > 0
+    loop more {
+        shop.db.transaction(proc() {
+            for _ in 0..5000 {
+                alloc row := table.next()
+                if row == none { more := false return none }
+                if row != [""] { take({name: row[i] ?? "" for i, name in head}, table.line) }
+            }
+        })
+    }
+}
+try { read_all() } except err: ValueError {
+    # The 5,000 lines of this turn are not in the shop, those before them are. A second run with the right set repeats them.
+    exit_with_error(f"shop-import: {given.file} cannot be read as {given.charset}: {err}")
 }
 put.close()
 shop.close()

@@ -1400,7 +1400,7 @@ proc step_inner(): Bool {
             vm_push(vm_trail)
             return false
         }
-        if bname == "traceback" {
+        if bname == "traceback" and bargc == 0 {
             alloc places := list_join([vm_trace_line(pc, name) for [pc, name] in vm_trail], "")
             vm_push(length(vm_trail) == 0 ? "" : TRACEBACK_HEAD + places)
             return false
@@ -1416,6 +1416,18 @@ proc step_inner(): Bool {
         }
         if has_key(CO_BUILTINS, bname) {
             vm_coroutine(bname, bargs)
+            return false
+        }
+        if vm_co_task != none and bname == "sleep_ms" and length(bargs) == 1 and type_of(bargs[0]) == 2 and bargs[0] > 0 {
+            vm_coroutine("co_wait", [clock_ms() + bargs[0]])      # and others go on
+            return false
+        }
+        if vm_co_task != none and bname == "fork" {
+            vm_co_fork(bargs)
+            return false
+        }
+        if vm_co_task != none and vm_host != none and has_key(VM_WAITS, bname) {
+            vm_co_awaits(bname, bargs)
             return false
         }
         if bname == "error_trail_back" {
@@ -1485,7 +1497,8 @@ proc vm_state(): Dict {
     return {
         code: vm_code, globals: vm_globals, env: vm_env, envs: vm_env_stack, depth: vm_frames_top,
         frames: vm_frames, returns: vm_ret_stack, blocks: vm_block_stack, stack: vm_stack, top: vm_stack_top,
-        pc: vm_pc, err_pc: vm_err_pc, again: vm_again, halted: vm_halted
+        pc: vm_pc, err_pc: vm_err_pc, again: vm_again, halted: vm_halted,
+        co: vm_co_now == none ? 0 : vm_co_now.id, in_task: vm_co_task != none
     }
 }
 
@@ -1629,7 +1642,7 @@ proc vm_meet_error() {
 # As a value a coroutine is a closure of the host, like the procs of the program: calling it
 # gives ["", its dict].
 
-alloc CO_BUILTINS := freeze({co_make: [1, 2], co_run: [1, 2], co_fail: [2, 2], co_value: [1, 1], co_rest: [1, 1], co_wait: [1, 1]})
+alloc CO_BUILTINS := freeze({co_make: [1, 2], co_run: [1, 2], co_fail: [2, 2], co_value: [1, 2], co_rest: [1, 1], co_wait: [1, 1], co_ready: [1, 1]})
 
 alloc CO_NEW := 0
 alloc CO_RESTS := 1
@@ -1661,7 +1674,9 @@ proc vm_co_make(work, owner, is_task: Bool): Proc {
         id: vm_co_count, state: CO_NEW, work: work, owner: owner, is_task: is_task,
         value: vm_none, trail: [], has: [],
         back: none,           # who ran it
+        copy: 0,              # of a task that has called fork(), in the copy: 1 or 2, see vm_co_fork()
         inner: none,          # of a task that waits: the coroutine in it that does
+        going: none,          # and what it waits for in the host, see vm_co_awaits()
         outer: none           # of a task that runs: the one around it
     }]
     proc coroutine(object) { return info }
@@ -1731,11 +1746,63 @@ proc vm_co_run(co: Dict, value, fail: String) {
         vm_frames_top := 1
         return none
     }
+    alloc going := co.going
+    if going != none {
+        co.going := none
+        co.copy := 0
+        if fail == "" {
+            alloc err := vm_co_goes_on(co, going)
+            if err == none { return none }
+            fail := err
+        } else {
+            vm_host.fail(going, fail)
+        }
+    }
     if fail != "" {
         vm_pc := vm_pc - 1
         signal_error(fail)
     }
-    vm_push(value)
+    vm_push(co.copy == 1 ? 0 : value)
+    co.copy := 0
+}
+
+# --- builtins that wait ---
+# In a task of the program each of them runs in a task of the host. Where that stands still, the one of the
+# program does as well, and co_ready() asks the host which can go on.
+
+alloc VM_WAITS := freeze({
+    tcp_read: true, tcp_write: true, tcp_accept: true, tcp_connect: true, tcp_poll: true, udp_recv: true, dns_lookup: true,
+    process_wait: true, process_event: true, stdin_readline: true
+})
+
+# The coroutines of the host, {make, run, fail, value, ready}. With none those builtins hold up everybody. The
+# driver gives them and this file does not name them, or programs in JavaScript that have an
+# interpreter in them, such as the playground, would be twice as large.
+alloc vm_host := none
+
+proc vm_use_tasks(host: Dict) { vm_host := host }
+
+proc vm_co_awaits(name: String, bargs: List) {
+    alloc err := vm_co_goes_on(vm_co_task, vm_host.make(proc() { return call_builtin(name, bargs) }, vm_co_task))
+    if err != none { panic(err) }
+}
+
+# Runs that one on, and leaves its value if it has ended, or else the task stands still. Gives the error, or none.
+proc vm_co_goes_on(task: Dict, going): String? {
+    alloc waits := vm_host.run(going) == true
+    alloc value := none
+    try { value := vm_host.value(going) } except err { return err }
+    if waits == false {
+        vm_push(value)
+        return none
+    }
+    if vm_co_held_here() {
+        vm_host.fail(going, CO_HELD_TEXT)
+        return CO_HELD_TEXT
+    }
+    task.going := going
+    vm_coroutine("co_wait", [value])
+    return none
 }
 
 # The one that runs has ended.
@@ -1749,7 +1816,33 @@ proc vm_co_over(state: Int, value, trail: List) {
     co.has := []
     co.back := none
     co.outer := none
-    vm_push(false)
+    vm_push(co.copy == 0 ? false : 0)
+}
+
+# Can the task that runs not be left standing here?
+proc vm_co_held_here(): Bool {
+    alloc held := vm_co_held
+    alloc co := vm_co_now
+    loop held == false and co.id != vm_co_task.id {
+        co := co.back
+        held := co.has[11]
+    }
+    return held
+}
+
+# fork() in a task. In the copy that stands still at once, and co_run() gives 1 instead of true, which tells
+# whoever runs the tasks before the copy does anything. (On top of a call of C it cannot; then that is so the next
+# time that it stands still, or 0 instead of false when it ends.)
+proc vm_co_fork(bargs: List) {
+    alloc pid := call_builtin("fork", bargs)
+    if pid == 0 {
+        vm_co_task.copy := vm_co_held_here() ? 2 : 1
+        if vm_co_task.copy == 1 {
+            vm_coroutine("co_wait", [0])
+            return none
+        }
+    }
+    vm_push(pid)
 }
 
 alloc CO_HELD_TEXT := "RuntimeError: nobody can wait in a proc that C or the runtime has called"
@@ -1772,13 +1865,14 @@ proc vm_coroutine(name: String, given: List) {
             vm_push(co.value)
             return none
         }
+        alloc text := n == 2 ? co.value + given[1] : co.value
         vm_pc := vm_pc - 1
         if length(co.trail) > 0 {
             vm_trail := [[vm_pc, vm_frame_name(vm_frames_top)]] + co.trail
-            vm_trail_text := co.value
+            vm_trail_text := text
             vm_again := true
         }
-        signal_error(co.value)
+        signal_error(text)
     } elif name == "co_rest" {
         alloc co := vm_co_now
         if co == none or co.is_task { panic("RuntimeError: co_rest() outside of a coroutine") }
@@ -1788,16 +1882,22 @@ proc vm_coroutine(name: String, given: List) {
         vm_co_to(co.back)
         co.back := none
         vm_push(true)
+    } elif name == "co_ready" {
+        if type_of(given[0]) != 2 { panic("TypeError: co_ready() expects milliseconds") }
+        if vm_co_task != none { panic("RuntimeError: co_ready() in a task") }
+        if vm_host != none {
+            alloc those := vm_host.ready(given[0])
+            vm_push(those == none ? vm_none : [task.owner for task in those])
+        } elif given[0] < 0 {
+            vm_push(vm_none)
+        } else {
+            sleep_ms(given[0])
+            vm_push([])
+        }
     } else {
         alloc task := vm_co_task
         if task == none { panic("RuntimeError: co_wait() outside of a task") }
-        alloc held := vm_co_held
-        alloc co := vm_co_now
-        loop held == false and co.id != task.id {
-            co := co.back
-            held := co.has[11]
-        }
-        if held { panic(CO_HELD_TEXT) }
+        if vm_co_held_here() { panic(CO_HELD_TEXT) }
         task.value := given[0]
         task.state := CO_RESTS
         task.inner := vm_co_now
@@ -1805,7 +1905,7 @@ proc vm_coroutine(name: String, given: List) {
         vm_co_to(task.back)
         task.back := none
         task.outer := none
-        vm_push(true)
+        vm_push(task.copy == 0 ? true : 1)
     }
 }
 

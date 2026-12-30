@@ -5,6 +5,7 @@
 #
 # OMG is the toolchain, FOLDER an empty folder. Also on Windows, where there is no shell to do it.
 
+import "std/charset" as charset
 import "std/crypto" as crypto
 import "std/csv" as csv
 import "std/fetch" as fetch
@@ -94,6 +95,7 @@ alloc SETTINGS := in_place("shop.toml")
 
 alloc server := build("server", "shop/server.omg")
 alloc worker := build("worker", "shop/worker.omg")
+alloc worker_tasks := build("worker-tasks", "shop/worker-tasks.omg")
 alloc hook := build("hook", "shop/hook.omg")
 alloc importer := build("import", "shop/import.omg")
 alloc weblog := build("weblog", "weblog.omg")
@@ -117,14 +119,23 @@ alloc r := process.run([importer, "-c", SETTINGS, in_place("list.csv")], {stderr
 t.eq(r.code, 1, "the import says that lines were wrong")
 t.check(str.contains(r.stdout, f"{COUNT:,} lines, {COUNT // 1000} wrong"), "and how many: " + r.stdout[-200:])
 
+# A list as Excel saves it in Western Europe: with the right character set it comes in, without it is refused.
+files.save(in_place("excel.csv"), charset.encode("sku;name;price;stock\r\nexcel-1;Crème brûlée, 50 €;4,50;7\r\n", "windows-1252"))
+alloc excel := [importer, "-c", SETTINGS, "-d", ";", in_place("excel.csv")]
+alloc refused := process.run(excel, {stderr: "stdout"})
+t.check(refused.code != 0 and str.contains(refused.stdout, "cannot be read as UTF-8"), "a list in another character set is refused: " + refused.stdout[-200:])
+alloc taken := process.run(excel + ["--charset", "windows-1252"], {stderr: "stdout"})
+t.eq([taken.code, str.contains(taken.stdout, "1 lines, 0 wrong")], [0, true], "and comes in when the set is named: " + taken.stdout[-200:])
+
 # --- the service -------------------------------------------------------------
 
 alloc service := start([server, "-c", SETTINGS], "server")
 wait_for(API + "/health")
-t.eq(client.get(API + "/api/counts").json().products, COUNT - COUNT // 1000, "every product has arrived")
+t.eq(client.get(API + "/api/counts").json().products, COUNT - COUNT // 1000 + 1, "every product has arrived")
 t.eq(client.get(API + "/api/products/8").json().name, "Two\nlines \"7\", ä", "names come whole")
 t.eq(client.get(API + "/api/products", {query: {q: "Thing 1", count: 3}}).json().next, 12, "a search")
-t.eq(length(csv.parse_dicts(client.get(API + "/api/products.csv").text())), COUNT - COUNT // 1000, "the table has them all")
+t.eq(length(csv.parse_dicts(client.get(API + "/api/products.csv").text())), COUNT - COUNT // 1000 + 1, "the table has them all")
+t.eq([p.name for p in client.get(API + "/api/products", {query: {q: "Crème", count: 3}}).json().products], ["Crème brûlée, 50 €"], "also the one from Excel, with its letters")
 t.eq(client.get(API + "/api/products?count=x").status, 400, "what is no number is refused")
 t.eq(client.post(API + "/api/orders", {json: {customer: "x"}}).status, 401, "nobody orders without a key")
 t.eq(send("/api/orders", {customer: "x", lines: []}).status, 400, "an order without lines")
@@ -146,13 +157,16 @@ for i in 1..ORDERS {
     if send("/api/orders", {customer: f"c{i}", lines: [{sku: f"sku-{i}", amount: 1}]}).status != (i % 1000 == 999 ? 404 : 201) { bad += 1 }
 }
 t.eq(bad, 0, "orders, one after the other")
-alloc until := clock_ms() + 60_000
 alloc counts := {}
-loop true {
-    counts := client.get(API + "/api/counts").json()
-    if length(counts.jobs) == 0 or clock_ms() > until { break }
-    sleep_ms(100)
+proc jobs_done() {
+    alloc until := clock_ms() + 60_000
+    loop true {
+        counts := client.get(API + "/api/counts").json()
+        if length(counts.jobs) == 0 or clock_ms() > until { return none }
+        sleep_ms(100)
+    }
 }
+jobs_done()
 t.eq(counts.jobs, {}, "the worker has done all jobs")
 alloc got := ours.get(RECEIVER + "/").json()
 t.eq(got.orders, counts.orders, "the receiver knows every order")
@@ -221,6 +235,19 @@ proc copies_ended(name: String): Bool {
 }
 stop(working, "worker")
 t.check(copies_ended("worker"), "its two copies end, too")
+
+# The same work by one program that does forty jobs at once, each in a task.
+working := start([worker_tasks, "-c", SETTINGS, "-n", "40"], "worker-tasks")
+bad := 0
+for i in 1..ORDERS {
+    if send("/api/orders", {customer: f"t{i}", lines: [{sku: f"sku-{i}", amount: 1}]}).status != (i % 1000 == 999 ? 404 : 201) { bad += 1 }
+}
+jobs_done()
+t.eq([bad, counts.jobs], [0, {}], "a worker with tasks has done all jobs, too")
+got := ours.get(RECEIVER + "/").json()
+t.eq([got.orders, got.twice], [counts.orders, 0], "and the receiver knows every order, none twice")
+stop(working, "worker-tasks")
+
 working := start([worker, "-c", SETTINGS, "-n", "2"], "worker-2")
 sleep_ms(500)
 process_stop(working.process, true)
@@ -228,7 +255,7 @@ process_wait(working.process, -1)
 t.check(copies_ended("worker-2"), "also when it is killed and can tell them nothing")
 stop(service, "server")
 stop(receiver, "hook")
-for name in ["server.err", "server-2.err", "worker.err", "hook.err", "ship.err", "ship-2.err"] {
+for name in ["server.err", "server-2.err", "worker.err", "worker-tasks.err", "hook.err", "ship.err", "ship-2.err"] {
     alloc wrong := [line for line in str.split_lines(said(name)) if str.contains(line, "Traceback") or str.contains(line, "\"error\",\"message\"")]
     t.eq(wrong, [], f"{name} has no errors")
 }
@@ -257,9 +284,9 @@ alloc BOARD_PORT := free_port()
 alloc BOARD := f"https://localhost:{BOARD_PORT}"
 for name in ["pages", "look"] { files.copy(path.join_all([HERE, "board", name]), in_place(name)) }     # they lie beside the program
 for name in ["ada", "bob"] {
-    t.eq(process.run([board, "user", name, "--data", in_place("board-data"), "--turns", "1000"], {input: f"password of {name}\n"}).code, 0, f"{name} may log in")
+    t.eq(process.run([board, "user", name, "--data", in_place("board-data")], {input: f"password of {name}\n"}).code, 0, f"{name} may log in")
 }
-alloc wall := start([board, "serve", "--data", in_place("board-data"), "--port", f"{BOARD_PORT}", "--turns", "1000",
+alloc wall := start([board, "serve", "--data", in_place("board-data"), "--port", f"{BOARD_PORT}",
     "--cert", CERT, "--key", KEY], "board")
 wait_for(BOARD + "/login", ours)
 

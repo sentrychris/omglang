@@ -87,7 +87,7 @@ raise()                         # RuntimeError
 
 ## Taking
 
-**[errors.except]** `except e: K` takes an error whose kind is `K` or begins with `K` and a dot, `except e: K | L` those of both, and `except e` every one. Of several the first that fits takes it, and only that block is carried out. If none fits the error goes on. Behind an `except` that takes every error
+**[errors.except]** `except e: K` takes an error whose kind is `K` or begins with `K` and a dot, `except e: K | L` those of both, and `except e` every one but a CancelledError ([tasks](14-tasks.md)). Of several the first that fits takes it, and only that block is carried out. If none fits the error goes on. Behind an `except` that takes every error
 another is a SyntaxError.
 
 ```omg
@@ -142,14 +142,17 @@ finally
 [1, "caught"]
 ```
 
-**[errors.finally-leaves]** A `return`, `break` or `continue` that leads out of the block behind `finally`, or an error that does, takes the place of what was going on: an error that was under way is gone, and so is the value of a `return`. *This may change before 1.0*: do not leave a `finally`.
+**[errors.finally-leaves]** A `return`, `break` or `continue` that leads out of the block behind `finally` is a SyntaxError. An error that is raised there and goes out of it takes the place of what was going on: an error that was under way is gone, and so is the value of a `return`.
 
 ```omg
 ;;;omg
-proc f() { try { panic("lost") } finally { return 1 } }
 proc g() { try { panic("lost") } finally { raise("SecondError", "") } }
-emit f()                        # 1
 g()                             # SecondError
+```
+
+```omg
+;;;omg
+proc f() { try { panic("lost") } finally { return 1 } }         # SyntaxError
 ```
 
 ## Errors of the system

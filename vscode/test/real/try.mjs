@@ -67,7 +67,8 @@ emit nth(2)
 `;
 const FILES = {
     'shop.omg': SHOP, 'stock.omg': STOCK, 'slips.omg': SLIPS, 'errors.omg': ERRORS,
-    'library.omg': ';;;omg\nimport "std/list" as list\nemit list.reverse([2, 1])\n'
+    'library.omg': ';;;omg\nimport "std/list" as list\nemit list.reverse([2, 1])\n',
+    'old.omg': ';;;omg\nimport "std/list" as list\nemit list.min_val([2, 1])\n'
 };
 
 // ---- The parts ----------------------------------------------------------------
@@ -91,6 +92,15 @@ const writing = {
         await w.command('Format Document');
         await w.wait('the text in order', async () => (await w.read('.view-lines'))[0].includes(' return n * 2'));
         assert.equal(await w.saved(at('slips.omg')), SLIPS.replace(', 2', '').replace('return n', '    return n'));
+    },
+    async 'what will go away'(w, at) {
+        await w.go('old.omg', 3, 12);
+        await w.see('.view-lines .squiggly-inline-deprecated', /^min_val$/);
+        await w.key('Control+.');
+        await w.see('.action-widget .monaco-list-row', /^Change to 'min'$/);
+        await w.key('Enter');
+        await w.wait('the other name', async () => (await w.read('.view-lines'))[0].includes('list.min([2, 1])'));
+        assert.equal(await w.saved(at('old.omg')), FILES['old.omg'].replace('min_val', 'min'));
     },
     async hover(w) {
         await w.go('shop.omg', 9, 32);
@@ -212,7 +222,7 @@ const debugging = {
         await w.key('F5');
         await w.ended();
         await w.command('Debug Console: Focus on Debug Console View');
-        await w.see('.repl .monaco-list-row', /\[one, two words\]/);
+        await w.see('.repl .monaco-list-row', /\["one", "two words"\]/);
     },
     async 'a program that runs already'(w, at) {
         const file = at('waits.omg');

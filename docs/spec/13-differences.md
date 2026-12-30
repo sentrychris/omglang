@@ -10,6 +10,7 @@ The third column says what is to become of a difference. One that *stays* belong
 | [The text of an error](#differs) | everywhere | stays |
 | [The last digit](#differs) of `sin`, `cos`, `tan`, `log`, `pow` and `**` | everywhere | stays, may become smaller |
 | [Bytes that are no text](#differs) | JavaScript | stays |
+| [What holds up all tasks](#differs) | through C, Windows, macOS | stays, may become less |
 | [How deep calls can go](#differs), calls at the end of a proc | everywhere, JavaScript | stays |
 | [How much fits into one value](#differs) | through C, JavaScript | stays |
 | [Paths of the program](#differs) | built programs, JavaScript | stays |
@@ -28,6 +29,10 @@ proc has(f) {
 alloc answer := has(proc() { tcp_close(tcp_listen("127.0.0.1", 0)) })
 emit answer == "here" or answer == "not here"   # true
 ```
+
+**[differs.waiting]** Looking up a name, by `dns_lookup` or in `tcp_connect`, lets other [tasks](14-tasks.md) go on on Linux in machine code and on the interpreter; through C, on Windows and on macOS it holds them up. So does a line that is typed at a console of Windows.
+
+Not tested: whether others go on meanwhile. That names are found in tasks is, in each of these ways.
 
 **[differs.errors]** The kind of an error is the same everywhere. The text behind it is not, nor is the number of the system in it. `omg FILE` and `--vm` show the lines of the source in a traceback; a built program and JavaScript have only the name of the file, the line and the column.
 

@@ -124,7 +124,7 @@ ft_build servers
 if ft_there node; then
     if ft_start "$FT_W/node.log" node tests/fetch/server.js 21003; then
         # Node learned zstd in 22.15.
-        if node -e 'process.exit(require("zlib").zstdCompressSync ? 0 : 1)'; then cp tests/fetch/servers.expected "$FT_W/node.want"; else grep -v '^\[zstd,' tests/fetch/servers.expected >"$FT_W/node.want"; fi
+        if node -e 'process.exit(require("zlib").zstdCompressSync ? 0 : 1)'; then cp tests/fetch/servers.expected "$FT_W/node.want"; else grep -v '^\["zstd",' tests/fetch/servers.expected >"$FT_W/node.want"; fi
         ft_same "Node's: chunks, packed answers, bodies, redirects, cookies, one connection" "$FT_W/node.want" "$FT_W/servers" http://127.0.0.1:21003 "$FT_W/files"
     fi
 else
@@ -132,7 +132,7 @@ else
 fi
 if ft_there go; then
     if (cd "$FT_W" && cp "$REPO_ROOT/tests/fetch/server.go" . && go build -o go-server server.go) >"$FT_W/go.log" 2>&1; then
-        grep -v '^\[zstd,' tests/fetch/servers.expected >"$FT_W/go.want"
+        grep -v '^\["zstd",' tests/fetch/servers.expected >"$FT_W/go.want"
         ft_start "$FT_W/go.log" "$FT_W/go-server" 21004 &&
             ft_same "Go's: the same" "$FT_W/go.want" "$FT_W/servers" http://127.0.0.1:21004 "$FT_W/files"
     else
@@ -153,9 +153,9 @@ hello
 407
 hello
 3
-[NetError.Tls, NetError]
-[-1, true]
-[NetError, NetError.Refused]" "$(http_proxy=http://127.0.0.1:21005 https_proxy=127.0.0.1:21005 within 60 "$FT_W/proxies" $FT_ARGS 2>&1 | tr -d '\r')"
+[\"NetError.Tls\",\"NetError\"]
+[-1,true]
+[\"NetError\",\"NetError.Refused\"]" "$(http_proxy=http://127.0.0.1:21005 https_proxy=127.0.0.1:21005 within 60 "$FT_W/proxies" $FT_ARGS 2>&1 | tr -d '\r')"
         assert_eq "what the first one was asked" "ready
 GET http://127.0.0.1:21003/hello?environment HTTP/1.1 | nobody
 GET http://127.0.0.1:21003/hello?named HTTP/1.1 | nobody
