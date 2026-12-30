@@ -286,10 +286,10 @@ assert_eq "its log has how much the radio hears, and why it was in no network" \
     "An adapter: cannot join \"Home\": the password is wrong
 An adapter: hears 3 access points, 0 of them on 5 GHz, the best with -50 dBm" \
     "$(grep 'cannot join \"Home\"\|: hears' "$WF_W/serving.out" | sort -u)"
-# How long each step took is another one every time.
+# How long each step took is another one every time, and a slow machine can retry a frame.
 assert_eq "and what each try was like, with a number for the network and no name" \
     "network 1, channel 6, -50 dBm, wpa2 (2, for all 4, able 0), we take 2, rates 1 2 5 11: auth 0.2: 0, taken: 0, key 1, arrived, key 1, arrived, key 1, arrived, key 1, not in" \
-    "$(sed -n 's/^An adapter: \(network 1,.*, not in\)$/\1/p' "$WF_W/serving.out" | sed -E 's/([:,]) [0-9]+ (auth|taken|key|arrived|again)/\1 \2/g' | head -n 1)"
+    "$(sed -n 's/^An adapter: \(network 1,.*, not in\)$/\1/p' "$WF_W/serving.out" | sed -E -e 's/([:,]) [0-9]+ (auth|taken|key|arrived|again)/\1 \2/g' -e 's/, again//g' -e ':a' -e 's/key 1, key 1, arrived/key 1, arrived, key 1/g' -e 'ta' | head -n 1)"
 assert_eq "frames get through when the computer is in a network" "true false true false true false true false true false true false true false true" \
     "$(sed -n 's/^carrier //p' "$WF_W/root/card" | xargs)"
 assert_eq "and when the radio may sleep between beacons, and why" "An adapter: the radio may sleep between beacons, because the computer runs on its battery

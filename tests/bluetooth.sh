@@ -273,6 +273,7 @@ bt_two() {
     bt_until "Mouse .*  connected"
     bt_do forget Mouse
     bt_do pair Mouse
+    chmod u+rwx "$dir/devices.json"         # the program has taken it for a file and made it private
     rm -r "$dir/devices.json"
     bt_do off
     bt_do

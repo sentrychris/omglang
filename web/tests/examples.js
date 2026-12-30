@@ -22,7 +22,7 @@ const plain = (html) =>
     .replace(/&quot;/g, '"')
     .replace(/&amp;/g, '&');
 
-const text = (html) => plain(html.replace(/<[^>]*>/g, ''));
+const text = (html) => plain(html.split('<').map((part, i) => (i ? part.slice(part.indexOf('>') + 1) : part)).join(''));
 
 const pages = [];
 (function walk(at) {

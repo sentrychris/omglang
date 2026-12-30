@@ -27,7 +27,7 @@ do_summary=$(printf '%s\n' "$do_out" | sed -n 's/^PASS \[documents\]: \([0-9]*\/
 if [ -n "$do_summary" ]; then
     pass "places, ways, text, locks, files that change, a random user, and from right to left: $do_summary checks"
 else
-    fail "places, ways, text, locks, files that change, a random user, and from right to left" "$(printf '%s\n' "$do_out" | tail -n 25)"
+    fail "places, ways, text, locks, files that change, a random user, and from right to left" "$(printf '%s\n' "$do_out" | grep -A 3 '^FAIL' | cut -c1-600 | head -n 40; printf '%s\n' "$do_out" | tail -n 25)"
 fi
 
 # The program itself: does it open its window with a document, and stay?
