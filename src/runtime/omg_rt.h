@@ -7206,6 +7206,17 @@ static void omg_sig_release(uint64_t ignore, int fresh) {
 #endif
 static sigset_t omg_quick_mask;
 
+static int omg_in_front(void) {
+#ifdef __linux__
+    pid_t pg = getpgrp();
+    for (int fd = 0; fd < 3; fd++) {
+        pid_t fg = 0;
+        if (ioctl(fd, TIOCGPGRP, &fg) == 0) return fg > 0 && fg == pg;
+    }
+#endif
+    return 0;
+}
+
 static void omg_quick_begin(void) {
     sigset_t all;
     sigfillset(&all);
@@ -7453,9 +7464,10 @@ static Value omg_builtin_subprocess(Value v) {
     fcntl(report[0], F_SETFD, FD_CLOEXEC);
     fcntl(report[1], F_SETFD, FD_CLOEXEC);
 
-    omg_quick_begin();
-    pid_t pid = OMG_VFORK();
-    if (pid != 0) omg_quick_over();
+    int quick = !omg_in_front();
+    if (quick) omg_quick_begin();
+    pid_t pid = quick ? OMG_VFORK() : fork();
+    if (quick && pid != 0) omg_quick_over();
     if (pid < 0) {
         int e = errno;
         close(report[0]);
@@ -7466,7 +7478,7 @@ static Value omg_builtin_subprocess(Value v) {
     if (pid == 0) {
         /* Child: exec replaces this process. */
         omg_sig_release(0, 0);
-        omg_quick_over();
+        if (quick) omg_quick_over();
         omg_exec(argv);
         int e = errno;
         ssize_t w = write(report[1], &e, sizeof(e));
@@ -12134,9 +12146,9 @@ static int omg_process_launch(OmgList *l, OmgIo *io, const OmgStartOptions *opt,
     int rd = omg_above(ends[0], 2), wr = omg_above(ends[1], top);
     int here[2] = {0, 0};
     pid_t child = -1;
-    /* One that gets the terminal can be halted before it is the program, and one that becomes
-     * another user opens files first: these have a copy of our memory. */
-    int quick = !user && opt->group != 2 && !opt->front;
+    /* One that gets or already has the terminal can be halted before it is the program, and one
+     * that becomes another user opens files first: these have a copy of our memory. */
+    int quick = !user && opt->group != 2 && !opt->front && !omg_in_front();
     extern char **environ;
     char **usual = environ, **changed = env ? omg_env_with(env) : NULL;
     if (changed) environ = changed;
