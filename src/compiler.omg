@@ -767,6 +767,7 @@ proc check_utf8(b: [Int], file: String) {
 }
 
 proc tokenize(src: String, file: String): [List] {
+    lexed_yields := may_yield(src)
     alloc b := string_bytes(src)
     check_utf8(b, file)
     alloc res := strip_header(b)
@@ -1272,6 +1273,7 @@ alloc parse_state := ["", []]
 proc set_parse_state(file: String, tokens: [List]?) {
     parse_state := [file, join_lines(tokens)]
     parse_deferred := false
+    parse_yields := -1
 }
 
 # Behind one of these a '(' calls something. Anywhere else it holds an
@@ -2005,6 +2007,53 @@ proc parse_type_declaration(i: Int): List {
     return [["type", name, r[0], line], r[1]]
 }
 
+# `interface Shape extends Named { alloc size: Int  proc area(): Float }`: what an object has to
+# have. ["interface", name, [the names behind `extends`, as in types], [[field, type, place]],
+# [[method, its parameters, [types, result, defaults], place]], place]
+proc parse_interface(i: Int): List {
+    alloc line := tok_place(i)
+    alloc name := parse_type_name(i, "An interface")
+    alloc j := i + 2
+    alloc above := []
+    if tok_kind(j) == "EXTENDS" {
+        loop j == i + 2 or tok_kind(j) == "COMMA" {
+            alloc at := skip_newlines(j + 1)
+            alloc r := tok_kind(at) == "ID" ? parse_one_type(at) : [[0, []], at]
+            if length(r[0][1]) != 1 or r[0][0] != 0 { syntax_error("Expected the name of an interface after 'extends'", at) }
+            append(above, r[0][1][0])
+            j := r[1]
+        }
+    }
+    j := skip_newlines(expect("LBRACE", skip_newlines(j)))
+    alloc fields := []
+    alloc methods := []
+    alloc seen := {}
+    loop tok_kind(j) != "RBRACE" {
+        alloc k := tok_kind(j)
+        if k == "EOF" { expect("RBRACE", j) }
+        if k != "ALLOC" and k != "FUNC" { syntax_error("An interface has only fields, 'alloc name: Type', and procs without a body, 'proc name(a: Type): Type'", j) }
+        if tok_kind(j + 1) != "ID" { syntax_error("Expected a name after '" + (k == "ALLOC" ? "alloc" : "proc") + "'", j + 1) }
+        alloc called := tok_val(j + 1)
+        alloc place := tok_place(j + 1)
+        if has_key(seen, called) { syntax_error("Duplicate name '" + called + "' in interface '" + name + "'", j + 1) }
+        seen[called] := true
+        if k == "ALLOC" {
+            alloc t := parse_type_behind(j + 2)
+            if t[0] == false { syntax_error("A field of an interface needs a type: alloc " + called + ": Any", j + 2) }
+            if tok_kind(t[1]) == "ASSIGN" { syntax_error("A field of an interface has no value, only the objects that fit it do", t[1]) }
+            append(fields, [called, t[0], place])
+            j := t[1]
+        } else {
+            alloc r := parse_params(j + 2)
+            if tok_kind(r[1]) == "LBRACE" { syntax_error("A proc of an interface has no body, only the objects that fit it do", r[1]) }
+            append(methods, [called, r[0], r[2] == false ? [{}, false, []] : r[2], place])
+            j := r[1]
+        }
+        j := skip_newlines(j)
+    }
+    return [["interface", name, above, fields, methods, line], j + 1]
+}
+
 # Types behind the names of a pattern or of a loop go into `types`, {name: type}.
 # That is false where names are not declared.
 proc parse_name_type(i: Int, types: Bool | Dict): Int {
@@ -2163,6 +2212,19 @@ proc types_in(node: List, at: Int): Bool | Dict {
     return length(node) > at + 1 ? node[at + 1] : false
 }
 
+# `[NAME]: VALUE` in a dict: the key is worked out, as in `d[NAME] := VALUE`. (In a
+# comprehension each key is, so brackets there are a list, as ever.)
+# Gives [key, value, behind it].
+proc parse_worked_out_key(i: Int): List {
+    alloc k := parse_expr(skip_newlines(i + 1))
+    alloc j := expect("COLON", skip_newlines(expect("RBRACK", skip_newlines(k[1]))))
+    alloc v := parse_expr(skip_newlines(j))
+    return [cc_key_of(k[0]), v[0], v[1]]
+}
+
+# In a dict the key of a pair is a text, or the expression that gives it.
+proc cc_key_of(node: List): String | List { return node[0] == "str" ? node[1] : node }
+
 proc parse_dict_comp_tail(key_node: List, val_node: List, for_idx: Int, line: Int): List {
     alloc j := skip_newlines(for_idx + 1)
     alloc types := {}
@@ -2198,7 +2260,7 @@ proc parse_fstr_part(part: List, file: String): List {
     alloc tokens := tokenize_at(string_bytes(part[1]), file, 0, line_in(part[2]))
     cc_text_base := 0
     cc_text_column := 1
-    set_parse_state(file, tokens)
+    parse_state := [file, join_lines(tokens)]       # in the same proc, `defer` and so on as before
     alloc i := skip_newlines(0)
     if tok_kind(i) == "EOF" {
         syntax_error("Empty expression in f-string", i)
@@ -2272,7 +2334,7 @@ proc parse_primary(i: Int): List {
     }
     if k == "FUNC" {
         alloc pr := parse_params(i + 1)
-        alloc body := parse_body(pr[1])
+        alloc body := parse_body(pr[1], "", pr)
         if pr[2] != false {
             return [["anon_func", pr[0], body[0], line, pr[2], line], body[1]]
         }
@@ -2432,10 +2494,20 @@ proc parse_primary(i: Int): List {
                 }
                 alloc vr := parse_expr(skip_newlines(cj + 1))
                 alloc after_v := skip_newlines(vr[1])
-                if tok_kind(after_v) != "FOR" {
-                    syntax_error("Invalid dict key", j)
+                if tok_kind(after_v) == "FOR" { return parse_dict_comp_tail(kr[0], vr[0], after_v, line) }
+                if key_tok_k != "LBRACK" { syntax_error("Invalid dict key", j) }
+                # What was read as a list with one item is a key that is worked out.
+                alloc is_one := kr[0][0] == "list" and length(kr[0][1]) == 1 and kr[0][1][0][0] != "spread"
+                alloc last := kr[1] - 2
+                loop tok_kind(last) == "NL" { last := last - 1 }
+                if is_one and tok_kind(last) != "COMMA" {
+                    append(pairs, [cc_key_of(kr[0][1][0]), vr[0]])
+                    j := after_v
+                } else {
+                    alloc pair := parse_worked_out_key(j)
+                    append(pairs, [pair[0], pair[1]])
+                    j := skip_newlines(pair[2])
                 }
-                return parse_dict_comp_tail(kr[0], vr[0], after_v, line)
             }
         }
         if tok_kind(j) == "COMMA" {
@@ -2446,6 +2518,10 @@ proc parse_primary(i: Int): List {
                     alloc dsp_r2 := parse_expr(skip_newlines(j + 1))
                     append(pairs, ["spread", dsp_r2[0], dsp_line2])
                     j := skip_newlines(dsp_r2[1])
+                } elif tok_kind(j) == "LBRACK" {
+                    alloc pair := parse_worked_out_key(j)
+                    append(pairs, [pair[0], pair[1]])
+                    j := skip_newlines(pair[2])
                 } else {
                     alloc key := ""
                     if is_key(j) {
@@ -2586,19 +2662,115 @@ proc defers_nested(stmts: [List]): [List] {
 }
 
 # The block of a proc. It runs when somebody calls it, so an `except` around it
-# has no error for a `raise()` in it.
-proc parse_body(i: Int): List {
+# has no error for a `raise()` in it. `called` is what tracebacks call the proc, and
+# `head` what parse_params() gave.
+proc parse_body(i: Int, called: String, head: List): List {
     alloc around := parse_handlers
     alloc loops := parse_loops
     alloc deferred := parse_deferred
+    alloc yields := parse_yields
+    alloc returns := parse_returns
     parse_handlers := []
     parse_loops := 0
     parse_deferred := false
+    parse_yields := 0
+    parse_returns := 0
     alloc r := parse_block(i)
+    if parse_yields > 0 { r := [yields_from(r[0], called, head), r[1]] }
     parse_handlers := around
     parse_loops := loops
     parse_deferred := deferred
+    parse_yielded := parse_yields
+    parse_yields := yields
+    parse_returns := returns
     return r
+}
+
+# --- yield ---
+#
+# A proc with a `yield` in it hands out one value after the other (ADR 84). Its block
+# becomes a proc without parameters inside of it, and a call only gives the Generator that runs that one:
+#
+#     proc evens(to) { for i in 0..to { yield i * 2 } }
+#
+# is `proc evens(to) { return _omg_generator(proc() { for i in 0..to { _omg_yield(i * 2) } }) }`,
+# so nothing behind the parser has to know more than these two builtins.
+#
+# `yield` is a word only at the beginning of a statement, with a value behind it on the same line.
+alloc parse_yields := -1        # a `yield` in this proc: its token; 0 none so far; -1 outside of all procs
+alloc parse_yielded := 0       # the same of the proc that was read last
+alloc parse_returns := 0        # the last `return` with a value in this proc
+
+alloc YIELD_START := ["ID", "NUM", "FNUM", "STR", "FSTR", "TRUE", "FALSE", "NONE", "FUNC", "LBRACE", "SELF", "SUPER", "NOT", "TILDE"]
+alloc YIELD_PERHAPS := ["LPAREN", "LBRACK", "MINUS", "PLUS"]      # a value, or it goes on with a variable called `yield`
+alloc DECLARED_BEHIND := ["ALLOC", "FUNC", "FOR", "AS", "CLASS", "EXCEPT", "COMMA", "LPAREN", "LBRACK"]
+
+proc is_yield(i: Int): Bool {
+    if tok_kind(i) != "ID" or tok_val(i) != "yield" { return false }
+    alloc next := tok_kind(i + 1)
+    if next == "NOT" and tok_kind(i + 2) == "IN" { return false }
+    return next in YIELD_START or next in YIELD_PERHAPS and declares_somewhere(parse_state[1], "yield") == false
+}
+
+# Does something in these tokens declare the name, or look like it?
+proc declares_somewhere(tokens: [List], name: String): Bool {
+    for i, token in tokens {
+        if i > 0 and token[1] == name and token[0] == "ID" and tokens[i - 1][0] in DECLARED_BEHIND { return true }
+    }
+    return false
+}
+
+# Of files that were parsed: [does something in it need the class Generator?, what it imports]
+alloc parse_about := {}
+alloc lexed_yields := false     # could the text that was tokenized last?
+
+proc may_yield(text: String): Bool { return str_find(text, "yield") >= 0 or str_find(text, "Generator") >= 0 }
+
+proc names_generators(tokens: [List]): Bool {
+    for i, token in tokens {
+        if token[0] != "ID" or i > 0 and tokens[i - 1][0] == "DOT" { continue }
+        if token[1] == "Generator" and declares_somewhere(tokens, "Generator") == false { return true }
+        if token[1] == "yield" {
+            alloc next := tokens[i + 1][0]
+            if next in YIELD_START or next in YIELD_PERHAPS and declares_somewhere(tokens, "yield") == false { return true }
+        }
+    }
+    return false
+}
+
+proc parse_yield(i: Int): List {
+    alloc line := tok_place(i)
+    if parse_yields < 0 { syntax_error("'yield' outside of a proc", i) }
+    parse_yields := i
+    alloc r := parse_expr(i + 1)
+    alloc node := ["expr_stmt", ["call", ["id", "_omg_yield", line], [r[0]], line], line]
+    append(parse_written, [node, ["yield", r[0], line]])
+    return [node, r[1]]
+}
+
+#
+# A parameter that is declared once more in the block is the same variable, as in every
+# proc. It moves into the block for that, which begins with `alloc to := to` then.
+proc yields_from(block: List, called: String, head: List): List {
+    if parse_returns > 0 {
+        syntax_error("A proc with 'yield' in it hands out its values with that, so 'return' cannot have one", parse_returns)
+    }
+    alloc line := block[-1]
+    alloc declared := cc_collect_declared(block, {})
+    alloc moved := []
+    for param in head[0] {
+        if has_key(declared, param) == false or param == "_" { continue }
+        alloc node := ["decl", param, ["id", param, line], line]
+        if head[2] != false and has_key(head[2][0], param) {
+            append(node, head[2][0][param])
+            append(node, line)
+        }
+        append(moved, node)
+    }
+    alloc work := moved == [] ? block : ["block", moved + block[1], line]
+    alloc node := ["block", [["return", ["call", ["id", "_omg_generator", line], [["anon_func", [], work, line], ["str", called, line]], line], line]], line]
+    append(parse_written, [node, block])
+    return node
 }
 
 # How many loops of this proc are around the statement being parsed.
@@ -2897,7 +3069,7 @@ proc parse_class(i: Int): List {
                 }
                 static_method_set[sm_name] := true
                 alloc mpr := parse_params(mj + 1)
-                alloc mbody := parse_body(mpr[1])
+                alloc mbody := parse_body(mpr[1], cls_name + "." + sm_name, mpr)
                 append(static_methods, mpr[2] == false ? [sm_name, mpr[0], mbody[0], mline] : [sm_name, mpr[0], mbody[0], mline, mpr[2], mline])
                 j := skip_newlines(mbody[1])
             } else {
@@ -2935,7 +3107,8 @@ proc parse_class(i: Int): List {
             }
             inst_method_set[m_name] := true
             alloc mpr := parse_params(mj + 1)
-            alloc mbody := parse_body(mpr[1])
+            alloc mbody := parse_body(mpr[1], cls_name + "." + m_name, mpr)
+            if m_name == "init" and parse_yielded > 0 { syntax_error("'init' makes an object, so there can be no 'yield' in it", parse_yielded) }
             append(inst_methods, mpr[2] == false ? [m_name, mpr[0], mbody[0], mline] : [m_name, mpr[0], mbody[0], mline, mpr[2], mline])
             j := skip_newlines(mbody[1])
         } else {
@@ -3000,6 +3173,7 @@ proc parse_stmt(i: Int): List {
             syntax_error("Expected identifier after 'as'", j)
         }
         alloc alias := tok_val(j)
+        if has_key(parse_about, parse_state[0]) { append(parse_about[parse_state[0]][1], path) }
         return [["import", path, alias, line], j + 1]
     }
     if k == "IF" {
@@ -3076,7 +3250,7 @@ proc parse_stmt(i: Int): List {
         alloc name := tok_val(j)
         line := tok_place(j)
         alloc pr := parse_params(j + 1)
-        alloc body := parse_body(pr[1])
+        alloc body := parse_body(pr[1], name, pr)
         if pr[2] != false {
             return [["func", name, pr[0], body[0], line, pr[2], line], body[1]]
         }
@@ -3088,6 +3262,7 @@ proc parse_stmt(i: Int): List {
         if nk == "NL" or nk == "RBRACE" or nk == "EOF" or tok_line(i + 1) > line_in(line) {
             return [["return", ["none", line], line], i + 1]
         }
+        parse_returns := i
         alloc r := parse_expr(i + 1)
         return [["return", r[0], line], r[1]]
     }
@@ -3216,6 +3391,8 @@ proc parse_stmt(i: Int): List {
     }
     if k == "ID" {
         if declares_type(i, "type") { return parse_type_declaration(i) }
+        if is_yield(i) { return parse_yield(i) }
+        if declares_type(i, "interface") { return parse_interface(i) }
         # Reassignment fast path: ID := expr or ID op= expr
         alloc next_k := tok_kind(i + 1)
         if next_k == "ASSIGN" {
@@ -3264,6 +3441,7 @@ proc parse_stmt(i: Int): List {
 }
 
 proc parse_program(file: String, tokens: [List]): [List] {
+    parse_about[file] := [lexed_yields and names_generators(tokens), []]
     set_parse_state(file, tokens)
     parse_handlers := []
     alloc i := skip_newlines(0)
@@ -3347,7 +3525,6 @@ alloc cc_finally_stack := []
 alloc cc_skip_top_dup_check := false
 alloc cc_need_slice_step_helper := false
 alloc cc_need_class_helpers := false
-alloc cc_need_is_helper := false
 alloc cc_method_ctx := [false, false, false]
 alloc cc_top_class_names := {}
 alloc cc_current_prefix := ""
@@ -3498,7 +3675,7 @@ alloc cc_builtins := [
     "type_of", "same",
     "audio_open", "audio_write", "audio_played", "audio_pause", "audio_close",
     "fork",
-    "co_make", "co_run", "co_fail", "co_value", "co_rest", "co_wait",
+    "co_make", "co_run", "co_fail", "co_value", "co_rest", "co_wait", "co_ready",
     "ffi_open", "ffi_sym", "ffi_call", "ffi_close",
     "ffi_alloc", "ffi_free", "ffi_read", "ffi_write",
     "ffi_callback", "ffi_callback_free"
@@ -3527,7 +3704,7 @@ proc cc_add_names(set: {Bool}, names: [String]) {
 }
 
 proc cc_is_builtin(name: String): Bool {
-    return has_key(cc_builtins_set, name)
+    return has_key(cc_builtins_set, name) or name == "_omg_yield" or name == "_omg_generator"
 }
 
 # Is a call of this name a call of the builtin? Not where the program has a
@@ -3563,7 +3740,11 @@ proc cc_names_a_builtin(name: String): Bool { return cc_is_builtin(name) or name
 
 # Does this name, which is no variable of a proc, mean a builtin where it is read?
 proc cc_is_builtin_value(name: String): Bool {
-    if cc_names_a_builtin(name) == false or cc_names_open { return false }
+    return cc_names_a_builtin(name) and cc_names_open == false and cc_is_free(name)
+}
+
+# Does nothing in the program declare this name, which is no variable of a proc?
+proc cc_is_free(name: String): Bool {
     if has_key(cc_file_top_names, name) or has_key(cc_local_scopes[0], name) { return false }
     # What a proc around this one declares further down is an error (cc_check_declared).
     for later in cc_later_decls { if has_key(later, name) { return false } }
@@ -3603,7 +3784,7 @@ proc cc_make_builtin_values(top_scope: {Bool}): [List] {
 
 # How many arguments a builtin takes, where that is not one.
 alloc cc_builtin_counts := freeze({
-    "getpid": [0], "executable_path": [0], "fork": [0], "traceback": [0],
+    "getpid": [0], "executable_path": [0], "fork": [0, 1], "traceback": [0],
     "interrupted": [0], "time_ms": [0], "time_zone": [0], "clock_ms": [0], "time_us": [0], "clock_us": [0], "stdin_readline": [0],
     "stdin_read": [0], "stdin_read_bytes": [0], "stdin_read_key": [0],
     "user_ids": [0], "tcp_pair": [0],
@@ -3613,7 +3794,7 @@ alloc cc_builtin_counts := freeze({
     "umask": [0, 1], "terminal_group": [0, 1], "signal_action": [1, 2], "terminal_settings": [1, 2],
     "binary": [1, 2], "file_info": [1, 2], "file_read": [1, 2], "list_pop": [1, 2],
     "value_to_bytes": [1, 2], "bytes_to_value": [1, 2],
-    "co_make": [1, 2], "co_run": [1, 2], "co_fail": [2],
+    "co_make": [1, 2], "co_run": [1, 2], "co_fail": [2], "co_value": [1, 2],
     "append": [2], "audio_open": [2], "audio_pause": [2],
     "bytes_repeat": [2], "call_builtin": [2], "chmod": [2],
     "clipboard_set": [2], "dict_delete": [2], "ffi_callback": [2],
@@ -3641,6 +3822,8 @@ proc cc_builtin_takes(name: String, n: Int): Bool {
 
 # A call of the builtin `name`.
 proc compile_builtin_call(name: String, args: [List]): Bool {
+    if name == "_omg_generator" { return cc_compile_generator(args[0], args[1][1]) }
+    if name == "_omg_yield" { name := "co_rest" }
     alloc n := length(args)
     if cc_builtin_takes(name, n) == false {
         cc_note_count(name, cc_counts_text(cc_counts_of(name)), n, cc_current_line)
@@ -4029,7 +4212,7 @@ proc cc_names_can_come(): Bool {
 # further down. A name the file also declares at the top level is left alone, because
 # then the reference means that global.
 proc cc_check_declared(name: String, how: String) {
-    if has_key(cc_file_top_names, name) or cc_is_reserved(name) or has_key(cc_local_scopes[0], name) { return none }
+    if has_key(cc_file_top_names, name) or cc_is_reserved(name) or has_key(cc_local_scopes[0], name) or cc_means_generator(name) { return none }
     alloc own := length(cc_later_decls) - 1
     alloc i := 0
     loop i < own {
@@ -4074,7 +4257,7 @@ proc cc_check_type(type: Bool | List) {
 proc cc_check_class_name(node: List) {
     alloc outer := cc_current_line
     cc_current_line := cc_node_line(node)
-    if node[0] == "id" and cc_in_function_scope(node[1]) == false and cc_lookup_comp_var(node[1]) == false { cc_check_declared(node[1], "LOAD") }
+    if node[0] == "id" and cc_in_function_scope(node[1]) == false and cc_lookup_comp_var(node[1]) == false { cc_check_declared(node[1], "TYPE") }
     if node[0] == "dot" {
         cc_check_member(node)
         cc_check_class_name(node[1])
@@ -4543,6 +4726,7 @@ alloc cc_prefixes_waiting := {}
 alloc cc_opening := []
 
 proc cc_forget_types() {
+    cc_own_generator := {}
     cc_file_types := {}
     cc_file_imports := {}
     cc_prefixes := {}
@@ -4558,8 +4742,18 @@ proc cc_note_types(file: String, ast: [List]) {
     }
     for stmt in ast {
         if stmt[0] == "type" { cc_file_types[file][stmt[1]] := stmt[2] }
+        elif stmt[0] == "interface" { cc_file_types[file][stmt[1]] := [0, [["interface", stmt[1], file, stmt[5], stmt]], false, false, stmt[1], stmt[5], false, file] }
         elif stmt[0] == "import" { cc_file_imports[file][stmt[2]] := stmt[1] }
     }
+    if cc_yields and has_key(cc_collect_declared(["block", ast, 0], {}), "Generator") { cc_own_generator[file] := true }
+}
+
+# Files that have something of their own called Generator, in a program with generators.
+alloc cc_own_generator := {}
+
+# Is this name, from the type of another place, the class of the compiler?
+proc cc_is_the_generator(node: List): Bool {
+    return node[1] == "Generator" and cc_yields and has_key(cc_own_generator, node[2]) == false
 }
 
 proc cc_types_of(file: String): {List} {
@@ -4632,6 +4826,67 @@ proc cc_opened(type: Bool | List): Bool | List {
     return out
 }
 
+# The interface that a name stands for behind `extends`, or an error. The node is one of
+# those in cc_file_types: ["interface", name, file, place, statement]. False for a name that
+# nothing declares: that is an error of its own (cc_refuse_unknown).
+proc cc_interface_of(node: List, file: String): Bool | List {
+    alloc type := cc_opened([0, [node], false, false, "", 0, false, file])
+    if type[0] == 0 and length(type[1]) == 1 and type[1][0][0] == "interface" { return type[1][0] }
+    alloc before := length(cc_unknown)
+    cc_check_class_name(node)
+    if length(cc_unknown) > before { return false }
+    alloc name := node[0] == "dot" ? node[1][1] + "." + node[2] : node[1]
+    panic("SyntaxError: '" + name + "' is not an interface, and an interface can only extend others on line " + line_in(cc_node_line(node)) + " in " + file)
+}
+
+# What an interface asks for, also with those that it extends: {name: [the type of the field or
+# false, the proc or false, the interface that says it]}.
+proc cc_asked_by(node: List, found: Dict, path: [String]): Dict {
+    alloc [_, name, file, place, stmt] := node
+    alloc key := file + ":" + name
+    if key in path {
+        panic("SyntaxError: the interface '" + name + "' extends itself on line " + line_in(place) + " in " + file)
+    }
+    for up in stmt[2] {
+        alloc above := cc_interface_of(up, file)
+        if above != false { cc_asked_by(above, found, path + [key]) }
+    }
+    for f in stmt[3] { found[f[0]] := [f[1], false, node] }
+    for m in stmt[4] { found[m[0]] := [false, m, node] }
+    return found
+}
+
+# The variables with the names that interfaces ask for: `[["area", "name"]]`, a list of what a
+# value can be with one interface in it. The program makes them when it begins.
+alloc cc_interfaces_used := {}
+proc cc_interface_value(node: List): String {
+    alloc called := "__iface_" + cc_intern_file(node[2]) + "_" + node[1]
+    if has_key(cc_interfaces_used, called) == false { cc_interfaces_used[called] := dict_keys(cc_asked_by(node, {}, [])) }
+    return called
+}
+
+proc cc_make_interfaces(): [List] {
+    alloc out := []
+    for called, names in cc_interfaces_used {
+        for name in names { append(out, ["PUSH_STR", name]) }
+        append(out, ["BUILD_LIST", length(names)])
+        append(out, ["BUILD_LIST", 1])
+        append(out, ["STORE_LOCAL", called])
+    }
+    return out
+}
+
+# One of the names of a type that has been opened: a class, or the names of an interface.
+proc cc_compile_named(c: List) {
+    if c[0] != "interface" {
+        compile_expr(c)
+        return none
+    }
+    cc_emit(["LOAD", cc_interface_value(c)])
+    cc_emit(["PUSH_INT", 0])
+    cc_emit_simple("INDEX")
+}
+
 # What the bytecode writes before the names of the top level of `file`, which is
 # perhaps not compiled yet.
 proc cc_prefix_of(file: String): String {
@@ -4671,7 +4926,7 @@ proc cc_collect_file_types(ast: [List]) {
     cc_note_types(cc_current_file, ast)
     if cc_in_repl and cc_current_prefix == "" {
         # A name that is a variable from now on was perhaps a type before.
-        alloc now := {s[1]: true for s in ast if s[0] == "type"}
+        alloc now := {s[1]: true for s in ast if s[0] == "type" or s[0] == "interface"}
         for name in dict_keys(cc_file_top_names) {
             if has_key(now, name) == false and has_key(cc_file_types[cc_current_file], name) { dict_delete(cc_file_types[cc_current_file], name) }
         }
@@ -4828,7 +5083,7 @@ proc cc_check_type_names(type: Bool | List) {
 # A class that the declaration of a type names, where a variable is called the same.
 proc cc_check_in_reach(c: List) {
     alloc name := c[0] == "dot" ? c[1] : c
-    if name[0] == "global" and name[2] == cc_current_file and (cc_in_function_scope(name[1]) or cc_later_name(name[1]) != false) {
+    if name[0] == "global" and name[2] == cc_current_file and cc_is_the_generator(name) == false and (cc_in_function_scope(name[1]) or cc_later_name(name[1]) != false) {
         panic("SyntaxError: '" + name[1] + "' is a variable here, and this type needs what is called so at the top level on line " + line_in(cc_current_line) + " in " + cc_current_file)
     }
 }
@@ -4857,12 +5112,26 @@ proc cc_emit_expect(type: Bool | List, what: String, node: Bool | List) {
             return false
         }
         cc_emit_simple("PUSH_NONE")
+    } else {
+        cc_push_classes(classes)
+    }
+    cc_emit(["PUSH_INT", allowed])
+    cc_emit(["PUSH_STR", text])
+    cc_need_expect_helper := true
+    cc_emit(["CALL", "__omg_expect"])
+}
+
+# What _omg_fits() takes for these names: a class, or a list.
+proc cc_push_classes(classes: [List]) {
+    if length(classes) == 1 and classes[0][0] == "interface" {
+        cc_emit(["LOAD", cc_interface_value(classes[0])])
+        return none
     }
     alloc line := cc_current_line
     for c in classes {
         cc_check_in_reach(c)
         alloc from := length(cc_lines)
-        compile_expr(c)
+        cc_compile_named(c)
         cc_current_line := line
         if (c[0] == "dot" ? c[1] : c)[0] == "global" {
             # Written in another place, perhaps in another file.
@@ -4872,10 +5141,6 @@ proc cc_emit_expect(type: Bool | List, what: String, node: Bool | List) {
     if length(classes) > 1 {
         cc_emit(["BUILD_LIST", length(classes)])
     }
-    cc_emit(["PUSH_INT", allowed])
-    cc_emit(["PUSH_STR", text])
-    cc_need_expect_helper := true
-    cc_emit(["CALL", "__omg_expect"])
 }
 
 # May this proc end with a call of that one, whose result is then not
@@ -4922,34 +5187,18 @@ proc cc_emit_expect_in(stmt: List, name: String, node: Bool | List) {
 
 # What tests a value whose type has classes in it.
 alloc CC_EXPECT_HELPER := "proc __omg_expect(v, cls, kinds, text) {
-    alloc kind := type_of(v)
-    if (kinds >> kind) & 1 == 1 {
-        return v
-    }
-    if kind == 5 and kinds & 256 != 0 {
-        try {
-            bytes_copy(v, 0, v, 0, 0)
-            return v
-        } except e { }
-    }
-    alloc name := [\"None\", \"Bool\", \"Int\", \"Float\", \"String\", \"List\", \"Dict\", \"Proc\"][kind]
-    if kind == 6 {
-        if kinds & 512 != 0 and (has_key(v, \"__call__\") or has_key(v, \"__omg_class__\")) {
-            return v
-        }
-        if type_of(cls) == 6 {
-            if v is cls {
-                return v
-            }
-        } elif cls != none {
-            for c in cls {
-                if v is c {
-                    return v
+    if _omg_fits(v, kinds, cls) { return v }
+    alloc name := [\"None\", \"Bool\", \"Int\", \"Float\", \"String\", \"List\", \"Dict\", \"Proc\"][type_of(v)]
+    if name == \"Dict\" {
+        alloc made := has_key(v, \"__class__\") ? v.__class__ : none
+        if type_of(made) == 6 and has_key(made, \"__name__\") { name := made.__name__ }
+        # Of an interface: the first name that is not there.
+        for names in type_of(cls) == 5 ? cls : [] {
+            for n in type_of(names) == 5 ? names : [] {
+                if has_key(v, n) == false and (type_of(made) != 6 or has_key(made.__methods__, n) == false) {
+                    _omg_vm_type_error_handle(text + \", not \" + name + \", which has no '\" + n + \"'\")
                 }
             }
-        }
-        if has_key(v, \"__class__\") {
-            name := v.__class__.__name__
         }
     }
     _omg_vm_type_error_handle(text + \", not \" + name)
@@ -5106,17 +5355,20 @@ alloc CC_FORMAT_HELPER := "proc __omg_format(v, width, digits, fill, side, plus,
 
 # Adds a proc to the program that is not in its text. `name` is what the bytecode calls it, if not
 # as it is written there.
+alloc cc_own_code := false      # is it the compiler that wrote this?
 proc cc_emit_text_helper(text: String, name: String := "", asks: Bool := false) {
     alloc saved_scopes := cc_local_scopes
     alloc saved_fidx := cc_current_file_idx
     alloc saved_line := cc_current_line
     alloc saved_prefix := cc_current_prefix
+    alloc saved_file := cc_current_file
+    cc_current_file := "<omg>"             # so that --cover does not count it
     # Builtins are meant here, also when the program has a proc called `length`.
     alloc saved_names := cc_file_top_names
     alloc saved_known := cc_known_procs
     cc_file_top_names := {}
     cc_known_procs := {}
-    cc_local_scopes := [{}]
+    cc_local_scopes := [{__omg_Generator: true}]
     cc_current_file_idx := 0
     cc_current_line := 0
     cc_current_prefix := ""
@@ -5125,8 +5377,10 @@ proc cc_emit_text_helper(text: String, name: String := "", asks: Bool := false) 
     alloc saved_repl := cc_in_repl
     cc_in_repl := false
     cc_asks := asks
+    cc_own_code := true
     alloc pair := compile_function_body(made[2], made[3], false, "")
     cc_asks := true
+    cc_own_code := false
     cc_in_repl := saved_repl
     append(cc_pending_funcs, [name == "" ? made[1] : name, made[2], pair[0], list_repeat([0, 0], length(pair[0])), 0])
     cc_file_top_names := saved_names
@@ -5135,6 +5389,7 @@ proc cc_emit_text_helper(text: String, name: String := "", asks: Bool := false) 
     cc_current_file_idx := saved_fidx
     cc_current_line := saved_line
     cc_current_prefix := saved_prefix
+    cc_current_file := saved_file
 }
 
 # === Operators of classes ==================================================
@@ -5249,8 +5504,11 @@ proc cc_asks_before(instr: List, before: List): [List] {
         # At the top level of a module it is "__mod_3____for_seq_1".
         alloc start := arg[:6] == "__mod_" ? str_find(arg, "__", 6) + 2 : 0
         alloc plain := arg[start:]
-        if plain[0:10] == "__for_seq_" or plain[0:10] == "__for_raw_" or plain[0:9] == "__lc_seq_" or plain[0:9] == "__lc_raw_" or plain[0:7] == "__sp_s_" {
+        if cc_yields and (plain[0:10] == "__gen_seq_" or plain[0:10] == "__gen_raw_") {
             return [[CC_TOP | CC_OBJECT, [["CALL", "__omg_iter"]], false]]
+        }
+        if plain[0:10] == "__for_seq_" or plain[0:10] == "__for_raw_" or plain[0:9] == "__lc_seq_" or plain[0:9] == "__lc_raw_" or plain[0:7] == "__sp_s_" {
+            return [[CC_TOP | CC_OBJECT, [["CALL", cc_yields ? "__omg_all_of" : "__omg_iter"]], false]]
         }
         return []
     }
@@ -5313,7 +5571,7 @@ proc cc_no_object(instr: List): Bool {
 
 # Put the questions into all that has been compiled, and add the procs that they need.
 proc cc_ask_objects() {
-    alloc called := {}
+    alloc called := cc_helpers
     alloc made := cc_ask_in(cc_code, cc_lines, called)
     cc_code := made[0]
     cc_lines := made[1]
@@ -5325,8 +5583,9 @@ proc cc_ask_objects() {
     alloc wanted := dict_keys(called)
     alloc i := 0
     loop i < length(wanted) {
-        if has_key(CC_OPERATOR_PROCS, wanted[i]) {
-            alloc [needs, text] := CC_OPERATOR_PROCS[wanted[i]]
+        if has_key(CC_OPERATOR_PROCS, wanted[i]) or has_key(CC_GENERATOR_PROCS, wanted[i]) {
+            alloc [needs, text] := has_key(CC_OPERATOR_PROCS, wanted[i]) ? CC_OPERATOR_PROCS[wanted[i]] : CC_GENERATOR_PROCS[wanted[i]]
+            if wanted[i] == "__omg_in" and cc_yields { needs := needs + ["__omg_begin", "__omg_in_generator"] }
             for more in cc_with_key(text, "k") == text ? needs : needs + ["__omg_text"] {
                 if has_key(called, more) == false {
                     called[more] := true
@@ -5340,7 +5599,17 @@ proc cc_ask_objects() {
         i += 1
     }
     for name, about in CC_OPERATOR_PROCS {
-        if has_key(called, name) { cc_emit_text_helper(cc_with_key(about[1], name == "__omg_in" ? "item" : "key")) }
+        if has_key(called, name) == false { continue }
+        alloc text := cc_with_key(about[1], name == "__omg_in" ? "item" : "key")
+        if name == "__omg_in" and cc_yields {
+            # It ends at the first one that is equal.
+            alloc at := str_find(text, "if type_of(all) == 6")
+            text := text[:at] + "alloc g := type_of(all) == 6 ? __omg_begin(all) : none\nif g != none { return __omg_in_generator(g, item) }\n" + text[at:]
+        }
+        cc_emit_text_helper(text)
+    }
+    for name, about in CC_GENERATOR_PROCS {
+        if has_key(called, name) { cc_emit_text_helper(about[1]) }
     }
     for op, about in CC_SIDED {
         alloc [sign, name] := about
@@ -5693,7 +5962,7 @@ proc cc_is_value_binding(name: String): Bool {
 # be typed again: who calls it means what the name holds then. (It calls itself
 # directly all the same, so that `return f(n - 1)` needs no stack.)
 proc cc_calls_value(name: String): Bool {
-    if cc_is_value_binding(name) { return true }
+    if cc_is_value_binding(name) or cc_means_generator(name) { return true }
     if cc_in_repl and cc_current_prefix == "" { return cc_repl_proc != name }
     if has_key(cc_given_names, name) { return true }
     return has_key(cc_file_top_names, name) and has_key(cc_proc_arity, cc_resolve_call_name(name)) == false
@@ -5760,6 +6029,7 @@ proc cc_resolve_load(name: String): String {
     if cc_is_reserved(name) and cc_has_its_own(name) == false {
         return name
     }
+    if cc_means_generator(name) { return CC_GENERATOR }
     return cc_mangle(name)
 }
 
@@ -6455,7 +6725,21 @@ proc cc_compile_in_expr(node: List, negate: Bool): Bool {
     return false
 }
 
-proc cc_emit_destr_comp_pattern(pat: List, tmp_var: String, depth: Int): Int {
+# A name of a comprehension gets what is in `holder`. A type that stands behind it is tested at once, so
+# that a pattern says the same as one behind `alloc`: from left to right.
+proc cc_emit_comp_name(name: String, holder: String, depth: Int, types: Bool | {List}) {
+    alloc type := types != false and has_key(types, name) ? types[name] : false
+    append(cc_comp_renames, [name, holder, depth, type])
+    if type == false { return none }
+    alloc line := cc_current_line
+    cc_current_line := type[5]
+    cc_emit(["LOAD", cc_resolve_load(holder)])
+    cc_emit_expect_for(name, false)
+    cc_emit_simple("POP")
+    cc_current_line := line
+}
+
+proc cc_emit_destr_comp_pattern(pat: List, tmp_var: String, depth: Int, types: Bool | {List}): Int {
     alloc items := pat[1]
     alloc expected := length(items)
     alloc pushed := 0
@@ -6493,7 +6777,7 @@ proc cc_emit_destr_comp_pattern(pat: List, tmp_var: String, depth: Int): Int {
                 cc_emit_simple("INDEX")
                 cc_declare_local(p_tmp)
                 cc_emit(["STORE_LOCAL", cc_resolve_store(p_tmp)])
-                append(cc_comp_renames, [name, p_tmp, depth, false])
+                cc_emit_comp_name(name, p_tmp, depth, types)
                 pushed := pushed + 1
             }
         } elif item[0] == "pattern" {
@@ -6504,7 +6788,7 @@ proc cc_emit_destr_comp_pattern(pat: List, tmp_var: String, depth: Int): Int {
             cc_emit_simple("INDEX")
             cc_declare_local(sub_tmp)
             cc_emit(["STORE_LOCAL", cc_resolve_store(sub_tmp)])
-            pushed := pushed + cc_emit_destr_comp_pattern(item, sub_tmp, depth)
+            pushed := pushed + cc_emit_destr_comp_pattern(item, sub_tmp, depth, types)
         }
         i := i + 1
     }
@@ -6515,30 +6799,20 @@ proc cc_emit_comp_body(is_dict: Bool, elem_or_key: List, val_expr: Bool | List, 
     alloc depth := length(cc_local_scopes) - 1
     alloc pushed := 0
     if cc_is_pattern(var1) {
-        pushed := pushed + cc_emit_destr_comp_pattern(var1, v1_tmp, depth)
+        pushed := pushed + cc_emit_destr_comp_pattern(var1, v1_tmp, depth, types)
     } else {
-        append(cc_comp_renames, [var1, v1_tmp, depth, false])
+        cc_emit_comp_name(var1, v1_tmp, depth, types)
         pushed := pushed + 1
     }
     if var2 != false {
         if cc_is_pattern(var2) {
-            pushed := pushed + cc_emit_destr_comp_pattern(var2, v2_tmp, depth)
+            pushed := pushed + cc_emit_destr_comp_pattern(var2, v2_tmp, depth, types)
         } else {
-            append(cc_comp_renames, [var2, v2_tmp, depth, false])
+            cc_emit_comp_name(var2, v2_tmp, depth, types)
             pushed := pushed + 1
         }
     }
-    if types != false {
-        for name, type in types {
-            alloc entry := cc_comp_var(name)
-            entry[3] := type
-            cc_current_line := type[5]
-            cc_emit(["LOAD", cc_resolve_load(entry[1])])
-            cc_emit_expect_for(name, false)
-            cc_emit_simple("POP")
-        }
-        cc_current_line := line
-    }
+    cc_current_line := line
     alloc jf_skip := -1
     if cond_expr != false {
         compile_expr(cond_expr)
@@ -7315,20 +7589,20 @@ proc compile_node(node: List): Bool {
             cc_emit(["LOAD", cc_resolve_load(comp_tmp)])
             return false
         }
+        cc_check_waiting(node[1])
         if cc_in_function_scope(node[1]) == false {
             if cc_is_builtin_value(node[1]) {
                 cc_emit(["LOAD", cc_builtin_value(node[1])])
                 return false
             }
             cc_check_no_type_name(node[1])
-            cc_check_waiting(node[1])
             cc_check_declared(node[1], "LOAD")
         }
         cc_emit(["LOAD", cc_resolve_load(node[1])])
         return false
     }
     if kind == "global" {
-        cc_emit(["LOAD", cc_prefix_of(node[2]) + node[1]])
+        cc_emit(["LOAD", cc_is_the_generator(node) ? CC_GENERATOR : cc_prefix_of(node[2]) + node[1]])
         return false
     }
     if kind == "self" {
@@ -7368,10 +7642,7 @@ proc compile_node(node: List): Bool {
     }
     if kind == "is" or kind == "is_not" {
         compile_expr(node[1])
-        compile_expr(node[2])
-        cc_current_line := node[3]
-        cc_need_is_helper := true
-        cc_emit(["CALL", "__omg_is_instance"])
+        cc_compile_is(node[2], node[3])
         if kind == "is_not" {
             cc_emit(["PUSH_BOOL", false])
             cc_emit_simple("EQ")
@@ -7524,7 +7795,7 @@ proc compile_node(node: List): Bool {
         alloc n := length(pairs)
         alloc has_dspread := false
         loop i < n {
-            if length(pairs[i]) == 3 {
+            if length(pairs[i]) == 3 or type_of(pairs[i][0]) == 5 {
                 has_dspread := true
                 break
             }
@@ -7600,10 +7871,10 @@ proc compile_node(node: List): Bool {
                 cc_patch(jf_dspend, length(cc_code))
             } else {
                 cc_emit(["LOAD", cc_resolve_load(dsp_res)])
-                cc_emit(["PUSH_STR", pair[0]])
+                if type_of(pair[0]) == 5 { compile_expr(pair[0]) } else { cc_emit(["PUSH_STR", pair[0]]) }
                 compile_expr(pair[1])
                 cc_current_line := node[2]
-                cc_emit_simple("STORE_INDEX")
+                if type_of(pair[0]) == 5 { cc_emit_operator("STORE_INDEX") } else { cc_emit_simple("STORE_INDEX") }
             }
             i := i + 1
         }
@@ -7648,6 +7919,11 @@ proc compile_node(node: List): Bool {
             if cname == "_omg_traceback_of" {
                 cc_emit_trail_back(args[0][1])
                 return compile_builtin_call("traceback", [])
+            }
+            if cc_own_code and cname == "_omg_fits" {
+                for a in args { compile_expr(a) }
+                cc_emit(["BUILTIN", [cname, length(args)]])
+                return false
             }
             if cc_calls_builtin(cname) {
                 return compile_builtin_call(cname, args)
@@ -8083,6 +8359,7 @@ proc cc_collect_proc_arity(ast: [List]) {
         cc_set_arity(cc_mangle(name), s[2], length(s) > 5 ? s[5] : false)
         if has_key(cc_given_names, name) or has_key(early, name) {
             cc_current_line := s[4]
+            if cc_many and has_key(cc_many_group, cc_current_file) { cc_many_begin(cc_many_group[cc_current_file]) }
             cc_emit(["MAKE_FUNC", cc_mangle(name)])
             if not has_key(cc_given_names, name) { cc_made_early[cc_mangle(name)] := true }
         }
@@ -8385,6 +8662,7 @@ proc cc_collect_assigns_expr(node: List, assigned: {Bool}): Bool {
         alloc i := 0
         alloc n := length(pairs)
         loop i < n {
+            if type_of(pairs[i][0]) == 5 { cc_collect_assigns_expr(pairs[i][0], assigned) }
             cc_collect_assigns_expr(pairs[i][1], assigned)
             i := i + 1
         }
@@ -8685,7 +8963,7 @@ proc cc_expr_has_call(node: List): Bool {
         alloc i := 0
         alloc n := length(pairs)
         loop i < n {
-            if cc_expr_has_call(pairs[i][1]) {
+            if cc_expr_has_call(pairs[i][1]) or type_of(pairs[i][0]) == 5 and cc_expr_has_call(pairs[i][0]) {
                 return true
             }
             i := i + 1
@@ -9282,6 +9560,11 @@ proc cc_tree_of(resolved: String): [List] {
         dict_delete(cc_many_trees, resolved)
         return known
     }
+    if has_key(cc_tokens_kept, resolved) {
+        alloc tokens := cc_tokens_kept[resolved]
+        dict_delete(cc_tokens_kept, resolved)
+        return parse_program(resolved, tokens)
+    }
     alloc src := read_file(resolved)
     if src == false {
         panic("ModuleImportError: cannot read '" + resolved + "'")
@@ -9855,99 +10138,67 @@ proc cc_compile_handler(exc_name: Bool | String, exc_body: List, again: Bool) {
 
 # === OOP runtime helpers & class lowering ===================================
 
-proc cc_emit_is_helper() {
-    alloc saved_code := cc_code
-    alloc saved_lines := cc_lines
-    alloc saved_scopes := cc_local_scopes
-    alloc saved_fidx := cc_current_file_idx
-    alloc saved_line := cc_current_line
-    alloc saved_prefix := cc_current_prefix
-    cc_code := []
-    cc_lines := []
-    cc_local_scopes := [{}, {"obj": true, "cls": true}]
-    cc_current_file_idx := 0
-    cc_current_line := 0
-    cc_current_prefix := ""
+# The type that a name behind `is` stands for, or false when it is a variable: those that the
+# file or the proc declares come first.
+proc cc_type_behind_is(node: List): Bool | List {
+    if node[0] == "id" {
+        alloc name := node[1]
+        if cc_is_value_binding(name) or has_key(cc_file_top_names, name) or cc_lookup_comp_var(name) != false { return false }
+        for later in cc_later_decls { if has_key(later, name) { return false } }
+        if has_key(TYPE_KINDS, name) { return [TYPE_KINDS[name], [], false, false, name, node[2], false, cc_current_file] }
+    } elif node[0] != "dot" or cc_is_of_module(node) == false or cc_module_has(node) {
+        return false
+    }
+    return cc_types_written ? cc_opened(cc_declared_type(node, cc_current_file)) : false
+}
 
-    cc_emit(["LOAD", "cls"])
-    cc_emit(["BUILTIN", ["type_of", 1]])
-    cc_emit(["PUSH_INT", 6])
-    cc_emit_simple("EQ")
-    alloc jf_c1 := cc_placeholder("JUMP_IF_FALSE")
-    cc_emit(["LOAD", "cls"])
-    cc_emit(["PUSH_STR", "__omg_class__"])
-    cc_emit(["BUILTIN", ["has_key", 2]])
-    alloc jf_c2 := cc_placeholder("JUMP_IF_FALSE")
-    cc_emit(["LOAD", "cls"])
-    cc_emit(["ATTR", "__omg_class__"])
-    cc_emit(["PUSH_BOOL", true])
-    cc_emit_simple("EQ")
-    alloc jf_c3 := cc_placeholder("JUMP_IF_FALSE")
-    alloc jmp_cok := cc_placeholder("JUMP")
+# `x is Dog`, `x is Int`, `x is Shape`: x is on the stack.
+proc cc_compile_is(node: List, line: Int) {
+    alloc type := cc_type_behind_is(node)
+    if type == false {
+        cc_check_is_name(node)
+        # 1024: a class has to stand there, whatever x is.
+        cc_emit(["PUSH_INT", 1024])
+        compile_expr(node)
+    } else {
+        cc_current_line := line
+        alloc kinds := type[0] & TY_LIST != 0 ? type[0] & ~TY_BYTES : type[0]
+        if length(type[1]) == 0 and cc_one_kind(kinds) >= 0 {
+            cc_emit(["BUILTIN", ["type_of", 1]])
+            cc_emit(["PUSH_INT", cc_one_kind(kinds)])
+            cc_emit_simple("EQ")
+            return none
+        }
+        cc_emit(["PUSH_INT", kinds])
+        if length(type[1]) == 0 { cc_emit_simple("PUSH_NONE") } else { cc_push_classes(type[1]) }
+    }
+    cc_current_line := line
+    cc_emit(["BUILTIN", ["_omg_fits", 3]])
+}
 
-    alloc bad_pc := length(cc_code)
-    cc_patch(jf_c1, bad_pc)
-    cc_patch(jf_c2, bad_pc)
-    cc_patch(jf_c3, bad_pc)
-    cc_emit(["PUSH_STR", "is operator right-hand side must be a class"])
-    cc_emit(["RAISE", EK_TYPE])
+# What type_of() gives for the only one of these kinds, or -1.
+proc cc_one_kind(kinds: Int): Int {
+    for k in 0..8 { if kinds == 1 << k { return k } }
+    return -1
+}
 
-    cc_patch(jmp_cok, length(cc_code))
-    cc_emit(["LOAD", "obj"])
-    cc_emit(["BUILTIN", ["type_of", 1]])
-    cc_emit(["PUSH_INT", 6])
-    cc_emit_simple("EQ")
-    alloc jf_o1 := cc_placeholder("JUMP_IF_FALSE")
-    cc_emit(["LOAD", "obj"])
-    cc_emit(["PUSH_STR", "__class__"])
-    cc_emit(["BUILTIN", ["has_key", 2]])
-    alloc jf_o2 := cc_placeholder("JUMP_IF_FALSE")
+# `x is Int | String` and the like: what is more than a name needs one first.
+proc cc_check_is_name(node: List) {
+    if node[0] == "id" {
+        if has_key(TYPE_OTHER_NAMES, node[1]) and cc_is_value_binding(node[1]) == false and has_key(cc_file_top_names, node[1]) == false {
+            panic("SyntaxError: There is no type '" + node[1] + "'. It is called '" + TYPE_OTHER_NAMES[node[1]] + "' on line " + line_in(node[2]) + " in " + cc_current_file)
+        }
+        return none
+    }
+    if node[0] in ["bin", "list", "dict"] and cc_has_type_in(node) {
+        panic("SyntaxError: Behind 'is' stands one name. Give the type one: type Kind := Int | String on line " + line_in(cc_node_line(node)) + " in " + cc_current_file)
+    }
+}
 
-    cc_emit(["LOAD", "obj"])
-    cc_emit(["ATTR", "__class__"])
-    cc_declare_local("cur")
-    cc_emit(["STORE_LOCAL", "cur"])
-
-    # The class itself counts, not a copy of it.
-    alloc loop_start := length(cc_code)
-    cc_emit(["LOAD", "cur"])
-    cc_emit(["BUILTIN", ["type_of", 1]])
-    cc_emit(["PUSH_INT", 6])
-    cc_emit_simple("EQ")
-    alloc jf_l1 := cc_placeholder("JUMP_IF_FALSE")
-    cc_emit(["LOAD", "cur"])
-    cc_emit(["LOAD", "cls"])
-    cc_emit(["BUILTIN", ["same", 2]])
-    alloc jf_next := cc_placeholder("JUMP_IF_FALSE")
-    cc_emit(["PUSH_BOOL", true])
-    cc_emit_simple("RET")
-    cc_patch(jf_next, length(cc_code))
-    cc_emit(["LOAD", "cur"])
-    cc_emit(["PUSH_STR", "__parent__"])
-    cc_emit(["BUILTIN", ["has_key", 2]])
-    alloc jf_l2 := cc_placeholder("JUMP_IF_FALSE")
-    cc_emit(["LOAD", "cur"])
-    cc_emit(["ATTR", "__parent__"])
-    cc_emit(["STORE", "cur"])
-    cc_emit(["JUMP", loop_start])
-
-    alloc false_pc := length(cc_code)
-    cc_patch(jf_o1, false_pc)
-    cc_patch(jf_o2, false_pc)
-    cc_patch(jf_l1, false_pc)
-    cc_patch(jf_l2, false_pc)
-    cc_emit(["PUSH_BOOL", false])
-    cc_emit_simple("RET")
-
-    alloc hcode := cc_code
-    alloc hlines := cc_lines
-    cc_code := saved_code
-    cc_lines := saved_lines
-    cc_local_scopes := saved_scopes
-    cc_current_file_idx := saved_fidx
-    cc_current_line := saved_line
-    cc_current_prefix := saved_prefix
-    append(cc_pending_funcs, ["__omg_is_instance", ["obj", "cls"], hcode, hlines, 0])
+proc cc_has_type_in(node: List): Bool {
+    if length(node) > 1 and node[0] == "id" and type_of(node[1]) == 4 { return cc_type_behind_is(node) != false }
+    for part in node { if type_of(part) == 5 and length(part) > 0 and cc_has_type_in(part) { return true } }
+    return false
 }
 
 # --- Which statements ran ------------------------------------------------------
@@ -10321,7 +10572,7 @@ proc cc_emit_field_types(cls_name: String, fields: [List], methods: [List], pare
             if waiting == false { append(there, c) } else { append(waiting, cc_resolve_store(holder)) }
         }
         for c in there {
-            compile_expr(c)
+            cc_compile_named(c)
             cc_current_line := f[-1]
         }
         cc_emit(["BUILD_LIST", length(there)])
@@ -10361,7 +10612,7 @@ alloc CC_FIELD_TYPES_HELPER := "proc __omg_field_types(cls, parent, key, own, me
     }
     for i in 0..length(own) // 4 {
         alloc name := own[i * 4]
-        for c in own[i * 4 + 2] { alloc fails := none is c }
+        for c in own[i * 4 + 2] { if type_of(c) != 5 { alloc fails := none is c } }
         all[name] := (has_key(all, name) ? all[name] : []) + [own[i * 4 + 1:i * 4 + 4]]
     }
     if length(all) > 0 { cls[key] := freeze(all) }
@@ -10408,6 +10659,10 @@ proc cc_compile_class(stmt: List): Bool {
     cc_class_above := false
     if parent_expr != false {
         parent_var := "__cls_p_" + cid
+        alloc type := cc_type_behind_is(parent_expr)
+        if type != false and length(type[1]) == 1 and type[1][0][0] == "interface" {
+            panic("SyntaxError: '" + type[1][0][1] + "' is an interface. A class does not name those that it fits, it only has what they ask for on line " + line_in(cc_node_line(parent_expr)) + " in " + cc_current_file)
+        }
         cc_class_above := cc_class_named(parent_expr)
         if length(cc_local_scopes) == 1 and has_key(cc_class_inits, cc_mangle(cls_name)) {
             cc_class_inits[cc_mangle(cls_name)][1] := cc_class_above
@@ -10834,6 +11089,24 @@ proc compile_stmt(stmt: List): Bool {
         cc_opened([0, [["id", stmt[1], stmt[3]]], false, false, stmt[1], stmt[3], false, cc_current_file])
         return false
     }
+    if kind == "interface" {
+        cc_declare_once(stmt[1], stmt[5])
+        alloc node := cc_declared_type(["id", stmt[1], stmt[5]], cc_current_file)[1][0]
+        cc_asked_by(node, {}, [])
+        # What was typed before means the newest one, as with a class.
+        if cc_in_repl { cc_interface_value(node) }
+        for f in stmt[3] {
+            cc_check_type_names(f[1])
+            cc_check_type(f[1])
+        }
+        for m in stmt[4] {
+            for name, type in m[2][0] { cc_check_type_names(type) }
+            cc_check_types(m[2][0])
+            cc_check_type_names(m[2][1])
+            cc_check_type(m[2][1])
+        }
+        return false
+    }
     if kind == "destr_decl" {
         for bound in cc_collect_pattern_names(stmt[1], []) { cc_declare_once(bound[0], bound[1]) }
         alloc dtmp := "__destr_" + cc_next_tmp()
@@ -11057,11 +11330,15 @@ proc compile_stmt(stmt: List): Bool {
         alloc for_line := cc_place_on(stmt[2], stmt[5])
         alloc seq_name := "__for_seq_" + cc_for_depth
         alloc idx_name := "__for_idx_" + cc_for_depth
+        alloc gen := false             # see cc_open_generator
+        alloc yields := cc_yields and cc_never_generator(stmt[2]) == false
+        if yields { seq_name := "__gen_seq_" + cc_for_depth }
         if name2 == false {
             compile_expr(stmt[2])
             cc_current_line := for_line
             cc_declare_local(seq_name)
             cc_emit(["STORE_LOCAL", cc_resolve_store(seq_name)])
+            if yields { gen := cc_open_generator(stmt, seq_name, for_line) }
             cc_emit(["LOAD", cc_resolve_load(seq_name)])
             cc_emit(["BUILTIN", ["type_of", 1]])
             cc_emit(["PUSH_INT", 6])
@@ -11071,6 +11348,7 @@ proc compile_stmt(stmt: List): Bool {
             cc_emit(["BUILTIN", ["dict_keys", 1]])
             cc_emit(["STORE", cc_resolve_store(seq_name)])
             cc_patch(jf_not_dict, length(cc_code))
+            if yields { cc_enter_generator(gen, seq_name) }
             cc_emit(["PUSH_INT", 0])
             cc_declare_local(idx_name)
             cc_emit(["STORE_LOCAL", cc_resolve_store(idx_name)])
@@ -11089,16 +11367,18 @@ proc compile_stmt(stmt: List): Bool {
             cc_emit_simple("ADD")
             cc_emit(["STORE", cc_resolve_store(idx_name)])
             cc_for_depth := cc_for_depth + 1
-            cc_compile_loop_body(stmt[3], start, jf)
+            cc_compile_loop_body(stmt[3], start, jf, gen)
             cc_for_depth := cc_for_depth - 1
+            if yields { cc_leave_generator(gen) }
             return false
         }
-        alloc raw_name := "__for_raw_" + cc_for_depth
+        alloc raw_name := (yields ? "__gen_raw_" : "__for_raw_") + cc_for_depth
         alloc isd_name := "__for_isd_" + cc_for_depth
         compile_expr(stmt[2])
         cc_current_line := for_line
         cc_declare_local(raw_name)
         cc_emit(["STORE_LOCAL", cc_resolve_store(raw_name)])
+        if yields { gen := cc_open_generator(stmt, raw_name, for_line) }
         cc_emit(["LOAD", cc_resolve_load(raw_name)])
         cc_emit(["BUILTIN", ["type_of", 1]])
         cc_emit(["PUSH_INT", 6])
@@ -11114,6 +11394,7 @@ proc compile_stmt(stmt: List): Bool {
         cc_emit(["BUILTIN", ["dict_keys", 1]])
         cc_emit(["STORE", cc_resolve_store(seq_name)])
         cc_patch(jf_not_dict2, length(cc_code))
+        if yields { cc_enter_generator(gen, seq_name) }
         cc_emit(["PUSH_INT", 0])
         cc_declare_local(idx_name)
         cc_emit(["STORE_LOCAL", cc_resolve_store(idx_name)])
@@ -11142,6 +11423,7 @@ proc compile_stmt(stmt: List): Bool {
             alloc jmp_donep := cc_placeholder("JUMP")
             cc_patch(jf_seqp, length(cc_code))
             cc_emit(["LOAD", cc_resolve_load(idx_name)])
+            if yields { cc_add_turns(gen) }
             cc_emit(["STORE_LOCAL", cc_resolve_store(fk_tmp)])
             cc_emit(["LOAD", cc_resolve_load(seq_name)])
             cc_emit(["LOAD", cc_resolve_load(idx_name)])
@@ -11170,6 +11452,7 @@ proc compile_stmt(stmt: List): Bool {
             alloc jmp_done := cc_placeholder("JUMP")
             cc_patch(jf_seq, length(cc_code))
             cc_emit(["LOAD", cc_resolve_load(idx_name)])
+            if yields { cc_add_turns(gen) }
             cc_emit_expect_in(stmt, name1, ["num", 0, 0])
             cc_emit(["STORE_LOCAL", cc_resolve_store(name1)])
             cc_emit(["LOAD", cc_resolve_load(seq_name)])
@@ -11184,8 +11467,9 @@ proc compile_stmt(stmt: List): Bool {
         cc_emit_simple("ADD")
         cc_emit(["STORE", cc_resolve_store(idx_name)])
         cc_for_depth := cc_for_depth + 1
-        cc_compile_loop_body(stmt[3], start2, jf2)
+        cc_compile_loop_body(stmt[3], start2, jf2, gen)
         cc_for_depth := cc_for_depth - 1
+        if yields { cc_leave_generator(gen) }
         return false
     }
     if kind == "caught" {
@@ -11481,10 +11765,305 @@ proc compile_stmt(stmt: List): Bool {
     panic("unknown statement: " + kind)
 }
 
+# === Generators ============================================================
+#
+# A proc with a `yield` gives an object of the class Generator (ADR 84), which has the coroutine
+# that runs its block. `for x in g` is then
+#
+#     alloc gen := g                      # none, if it is a list or a dict after all
+#     alloc seq := [none]
+#     try {
+#         loop true {
+#             if gen != none and not __omg_more(gen, seq) { break }
+#             for x in seq { ... }        # the loop that there is without generators
+#             if gen == none { break }
+#         }
+#     } finally { if gen != none { __omg_close(gen) } }
+#
+# where a `break` in the block leaves both loops. So a list costs a little for each loop and nothing for each
+# turn. All this is there only in a program with a `yield` somewhere, and not for a `for` that
+# cannot meet one.
+
+alloc CC_GENERATOR := "__omg_Generator"
+alloc cc_yields := false       # is there a `yield` in the program, or something else that needs the class?
+alloc cc_helpers := {}         # the procs from below that it calls
+
+proc cc_means_generator(name: String): Bool { return name == "Generator" and cc_yields and cc_names_open == false and cc_is_free(name) }
+
+proc cc_call_helper(name: String) {
+    cc_helpers[name] := true
+    cc_emit(["CALL", name])
+}
+
+# The value of a call of a proc with a `yield`: `work` is the proc for its block.
+proc cc_compile_generator(work: List, called: String): Bool {
+    if called == "" {
+        compile_expr(work)
+    } else {
+        # In tracebacks it has the name of the proc that it is the block of, see display_name.
+        alloc dot := str_find(called, ".")
+        alloc known_as := dot < 0 ? "__cls_g_f$" + called + "$yield" : "__cls_g_m$" + called[:dot] + "$" + called[dot + 1:]
+        cc_compile_named_closure(known_as, [], work[2], work[3], false, called)
+    }
+    cc_call_helper("__omg_generator")
+    return false
+}
+
+# What has the value of this expression can be no generator, and no object that gives one.
+proc cc_never_generator(node: List): Bool {
+    if node[0] == "call" and node[1][0] == "id" { return cc_calls_builtin(node[1][1]) and node[1][1] != "_omg_generator" and node[1][1] != "list_pop" }
+    return node[0] in ["list", "dict", "list_comp", "dict_comp", "str", "fstr", "format", "slice", "range"]
+}
+
+# `for` goes through what is in the variable `held`. Notes the generator, if it is one, and
+# begins the `try`.
+proc cc_open_generator(stmt: List, held: String, line: Int): List {
+    alloc name := "__gen_" + cc_for_depth
+    alloc turns := stmt[4] == false ? "" : "__gen_n_" + cc_for_depth
+    cc_emit_simple("PUSH_NONE")
+    cc_declare_local(name)
+    cc_emit(["STORE_LOCAL", cc_resolve_store(name)])
+    cc_emit(["LOAD", cc_resolve_load(held)])
+    cc_emit(["HAS_OBJECT", CC_TOP | CC_OBJECT])
+    alloc none_there := cc_placeholder("JUMP_IF_FALSE")
+    cc_call_helper("__omg_begin")
+    cc_emit(["STORE", cc_resolve_store(name)])
+    alloc looked := cc_placeholder("JUMP")
+    cc_patch(none_there, length(cc_code))
+    cc_emit_simple("POP")
+    cc_patch(looked, length(cc_code))
+    cc_emit(["LOAD", cc_resolve_load(name)])
+    alloc no_generator := cc_placeholder("JUMP_IF_FALSE")
+    cc_emit_simple("PUSH_NONE")
+    cc_emit(["BUILD_LIST", 1])
+    cc_emit(["STORE", cc_resolve_store(held)])
+    cc_patch(no_generator, length(cc_code))
+    if turns != "" {
+        cc_emit(["PUSH_INT", 0])
+        cc_declare_local(turns)
+        cc_emit(["STORE_LOCAL", cc_resolve_store(turns)])
+    }
+    alloc last := ["block", [["if", ["id", name, line],
+        ["block", [["expr_stmt", ["sys_call", "__omg_close", [["id", name, line]], line], line]], line], false, line]], line]
+    cc_helpers["__omg_close"] := true
+    return [name, turns, last, line, 0, 0, 0, false, 0]
+}
+
+proc cc_enter_generator(gen: List, seq: String) {
+    alloc [name, _, last, line] := gen[:4]
+    alloc compiled := [false]
+    alloc above := cc_finally_scope(["block", [], line], false, false)
+    alloc setup := cc_placeholder("SETUP_EXCEPT")
+    cc_finally_stack := cc_finally_stack + [[last, length(cc_break_stack), cc_try_depth, line, compiled, above]]
+    cc_try_depth := cc_try_depth + 1
+    gen[4] := setup
+    gen[5] := compiled
+    gen[6] := above
+    gen[8] := length(cc_code)
+    cc_emit(["LOAD", cc_resolve_load(name)])
+    alloc no_generator := cc_placeholder("JUMP_IF_FALSE")
+    cc_emit(["LOAD", cc_resolve_load(name)])
+    cc_emit(["LOAD", cc_resolve_load(seq)])
+    cc_call_helper("__omg_more")
+    gen[7] := cc_placeholder("JUMP_IF_FALSE")
+    cc_patch(no_generator, length(cc_code))
+}
+
+# The number of the turn, of which the one in this value of a generator is on the stack.
+proc cc_add_turns(gen: List) {
+    cc_emit(["LOAD", cc_resolve_load(gen[1])])
+    cc_emit_simple("ADD")
+}
+
+# Behind the inner loop. Returns where a `break` in it goes.
+proc cc_next_from_generator(gen: List): Int {
+    alloc [name, turns] := gen[:2]
+    cc_emit(["LOAD", cc_resolve_load(name)])
+    alloc no_generator := cc_placeholder("JUMP_IF_FALSE")
+    if turns != "" {
+        cc_emit(["LOAD", cc_resolve_load(turns)])
+        cc_emit(["PUSH_INT", 1])
+        cc_emit_simple("ADD")
+        cc_emit(["STORE", cc_resolve_store(turns)])
+    }
+    cc_emit(["JUMP", gen[8]])
+    cc_patch(no_generator, length(cc_code))
+    cc_patch(gen[7], length(cc_code))
+    return length(cc_code)
+}
+
+proc cc_leave_generator(gen: List) {
+    cc_try_depth := cc_try_depth - 1
+    cc_finally_stack := cc_finally_stack[0:length(cc_finally_stack) - 1]
+    cc_finish_finally(gen[4], gen[2], gen[5], gen[6], gen[3])
+}
+
+# What a program with generators begins with: the class. Nothing of it shows in tracebacks.
+proc cc_make_generator_class(top_scope: {Bool}): [List] {
+    if has_key(top_scope, CC_GENERATOR) { return [] }          # an earlier line of the REPL made it
+    alloc saved_code := cc_code
+    alloc saved_lines := cc_lines
+    alloc saved_pending := cc_pending_funcs
+    alloc saved_names := cc_file_top_names
+    alloc saved_known := cc_known_procs
+    alloc saved_prefix := cc_current_prefix
+    alloc saved_fidx := cc_current_file_idx
+    alloc saved_skip := cc_skip_top_dup_check
+    alloc saved_operators := cc_operators
+    alloc saved_file := cc_current_file
+    cc_current_file := "<omg>"
+    cc_code := []
+    cc_lines := []
+    cc_pending_funcs := []
+    cc_file_top_names := {}
+    cc_known_procs := {}
+    cc_current_prefix := ""
+    cc_current_file_idx := 0
+    cc_skip_top_dup_check := true
+    alloc saved_repl := cc_in_repl
+    cc_in_repl := false
+    cc_asks := false
+    alloc made := parse_program("", tokenize(CC_GENERATOR_CLASS, ""))[0]
+    compile_stmt(made)
+    cc_emit(["LOAD", CC_GENERATOR])
+    cc_emit(["PUSH_STR", "Generator"])
+    cc_emit(["STORE_ATTR", "__name__"])
+    cc_asks := true
+    cc_in_repl := saved_repl
+    cc_operators := saved_operators
+    alloc code := cc_code
+    for one in cc_pending_funcs { append(saved_pending, [one[0], one[1], one[2], list_repeat([0, 0], length(one[2])), 0]) }
+    cc_helpers["__omg_close"] := true
+    cc_code := saved_code
+    cc_lines := saved_lines
+    cc_pending_funcs := saved_pending
+    cc_file_top_names := saved_names
+    cc_known_procs := saved_known
+    cc_current_prefix := saved_prefix
+    cc_current_file_idx := saved_fidx
+    cc_skip_top_dup_check := saved_skip
+    cc_current_file := saved_file
+    return code
+}
+
+# `run` is the coroutine, none once it has ended; `over`: a loop or close() has had it.
+alloc CC_GENERATOR_CLASS := "class __omg_Generator {
+    alloc run := none
+    alloc over := false
+    proc next(otherwise := none) {
+        alloc run := self.run
+        if run == none { return otherwise }
+        if co_run(run) { return co_value(run) }
+        self.run := none
+        co_value(run)
+        return otherwise
+    }
+    proc close() { __omg_close(self) }
+}"
+
+alloc CC_GENERATOR_PROCS := freeze({
+    "__omg_generator": [[], "proc __omg_generator(work) { return {__class__: __omg_Generator, run: co_make(work), over: false} }"],
+    # What `for` goes through, or none if that is no generator. Another loop cannot have it after that.
+    "__omg_begin": [[], "proc __omg_begin(v) {
+        if not has_key(v, \"__class__\") or not same(v.__class__, __omg_Generator) { return none }
+        if v.over { _omg_vm_value_error_handle(\"this generator has been gone through already: call its proc again for another one\") }
+        v.over := true
+        return v
+    }"],
+    # Puts the next value into the list `one`. False if there is none.
+    "__omg_more": [[], "proc __omg_more(g, one) {
+        alloc run := g.run
+        if run == none { return false }
+        if co_run(run) {
+            one[0] := co_value(run)
+            return true
+        }
+        g.run := none
+        co_value(run)
+        return false
+    }"],
+    "__omg_close": [[], "proc __omg_close(g) {
+        alloc run := g.run
+        g.over := true
+        if run == none { return none }
+        alloc rests := co_fail(run, \"CancelledError: the generator is closed\")
+        g.run := none
+        if rests { panic(\"a generator cannot yield any more while it is being closed\") }
+        try { co_value(run) } except err: CancelledError { }
+    }"],
+    # A list of all that is in it, for comprehensions and `[*g]`.
+    "__omg_all_of": [["__omg_iter", "__omg_begin", "__omg_more"], "proc __omg_all_of(v) {
+        v := __omg_iter(v)
+        alloc g := type_of(v) == 6 ? __omg_begin(v) : none
+        if g == none { return v }
+        alloc out := []
+        alloc one := [none]
+        loop __omg_more(g, one) { append(out, one[0]) }
+        return out
+    }"],
+    "__omg_in_generator": [["__omg_more", "__omg_close", "__omg_equal"], "proc __omg_in_generator(g, item) {
+        alloc one := [none]
+        try {
+            loop __omg_more(g, one) { if __omg_equal(one[0], item) { return true } }
+        } finally { __omg_close(g) }
+        return false
+    }"]
+})
+
+# Is there a `yield`, or the name of the class, in this file or in one that it imports?
+proc cc_meets_generators(file: String): Bool {
+    alloc work := cc_many ? [file] + cc_many_files : [file]
+    alloc seen := {}
+    for one in work { seen[one] := true }
+    alloc found := false
+    cc_tokens_kept := {}
+    loop length(work) > 0 {
+        alloc now := list_pop(work)
+        alloc [yields, imports] := has_key(parse_about, now) ? parse_about[now] : cc_look_at(now)
+        if yields {
+            found := true
+            break
+        }
+        for path in imports {
+            alloc resolved := cc_resolve_import_path(path, now)
+            if has_key(seen, resolved) == false and file_exists(resolved) and is_dir(resolved) == false {
+                seen[resolved] := true
+                append(work, resolved)
+            }
+        }
+    }
+    parse_about := {}
+    return found
+}
+
+alloc cc_tokens_kept := {}     # of files that were looked at and are to be parsed later
+
+# As parse_about, for a file that is not parsed yet. Something in a text or a comment that
+# looks like an import does no harm.
+proc cc_look_at(file: String): List {
+    if file_exists(file) == false { return [false, []] }
+    alloc text := read_file(file)
+    if text == false { return [false, []] }
+    alloc paths := []
+    alloc at := str_find(text, "import")
+    loop at >= 0 {
+        alloc i := at + 6
+        loop i < length(text) and text[i] in " \t\r\n" { i := i + 1 }
+        if i > at + 6 and i < length(text) and text[i] == "\"" {
+            alloc end := str_find(text, "\"", i + 1)
+            if end > 0 { append(paths, text[i + 1:end]) }
+        }
+        at := str_find(text, "import", at + 6)
+    }
+    if may_yield(text) == false { return [false, paths] }
+    cc_tokens_kept[file] := tokenize(text, file)
+    return [names_generators(cc_tokens_kept[file]), paths]
+}
+
 # The part `loop` and `for` share: compile the body of a loop whose
 # test starts at `start` and leaves through the JUMP_IF_FALSE at `jf`,
 # then close the loop and patch every `break` in it.
-proc cc_compile_loop_body(body: List, start: Int, jf: Int): Bool {
+proc cc_compile_loop_body(body: List, start: Int, jf: Int, gen: Bool | List := false): Bool {
     append(cc_break_stack, [])
     append(cc_loop_try_depth, cc_try_depth)
     append(cc_loop_starts, start)
@@ -11492,6 +12071,7 @@ proc cc_compile_loop_body(body: List, start: Int, jf: Int): Bool {
     cc_emit(["JUMP", start])
     alloc here := length(cc_code)
     cc_patch(jf, here)
+    if gen != false { here := cc_next_from_generator(gen) }
     alloc top := length(cc_break_stack) - 1
     alloc breaks := cc_break_stack[top]
     cc_break_stack := cc_break_stack[0:top]
@@ -11960,7 +12540,6 @@ proc compile_program_node_seeded(ast: [List], file: String, known_globals: List)
     cc_skip_top_dup_check := false
     cc_need_slice_step_helper := false
     cc_need_class_helpers := false
-    cc_need_is_helper := false
     cc_need_expect_helper := false
     cc_need_field_types_helper := false
     cc_need_format_helper := false
@@ -11971,6 +12550,9 @@ proc compile_program_node_seeded(ast: [List], file: String, known_globals: List)
         # A line has to know what classes say that came before it.
         for name in dict_keys(CC_OPERATOR_METHODS) { cc_operators[name] := true }
     }
+    cc_helpers := {}
+    cc_yields := cc_in_repl or cc_meets_generators(file)
+    if cc_yields { cc_operators["__iter__"] := true }
     cc_method_ctx := [false, false, false]
     cc_top_class_names := {}
     cc_current_prefix := ""
@@ -12006,6 +12588,7 @@ proc compile_program_node_seeded(ast: [List], file: String, known_globals: List)
     cc_tree := ast
     cc_unknown := []
     cc_builtins_read := {}
+    cc_interfaces_used := {}
     cc_class_now := false
     cc_given_names := cc_in_repl ? {} : cc_names_given(ast)
     cc_program_names := {args: true, module_file: true, current_dir: true}
@@ -12047,7 +12630,7 @@ proc compile_program_node_seeded(ast: [List], file: String, known_globals: List)
     cc_close_defers()
     if cc_many {
         for path in cc_many_files {
-            if cc_find_loaded(path) == false { cc_load_module(path, path, 0) }
+            if cc_find_loaded(path) == false { cc_reach_module(path, path, 0) }
         }
         cc_many_end()
     }
@@ -12070,10 +12653,8 @@ proc compile_program_node_seeded(ast: [List], file: String, known_globals: List)
     if cc_need_format_helper {
         cc_emit_text_helper(CC_FORMAT_HELPER)
     }
-    if cc_need_is_helper {
-        cc_emit_is_helper()
-    }
-    alloc pre_code := cc_make_builtin_values(top_scope)      # what the program begins with
+    alloc class_code := cc_yields ? cc_make_generator_class(top_scope) : []
+    alloc pre_code := cc_make_builtin_values(top_scope) + cc_make_interfaces()      # what the program begins with
     if length(cc_operators) > 0 and cc_record_asts == false {
         cc_ask_objects()
     }
@@ -12085,6 +12666,7 @@ proc compile_program_node_seeded(ast: [List], file: String, known_globals: List)
     }
     for flag in cc_ran_flags { pre_code := pre_code + [["PUSH_BOOL", false], ["STORE_LOCAL", flag]] }
     if cc_cover_file != "" { pre_code := cc_make_cover() + pre_code }
+    if length(class_code) > 0 { pre_code := pre_code + cc_rebase(class_code, length(pre_code)) }
     if length(pre_code) > 0 {
         cc_code := pre_code + cc_rebase(cc_code, length(pre_code))
         cc_lines := list_repeat([0, 0], length(pre_code)) + cc_lines
@@ -12490,6 +13072,7 @@ alloc CC_OTHER_WAYS := freeze({
 # without "_" (cc_plain_name).
 alloc CC_IN_STD := freeze({
     "repr": "str.quoted", "quote": "str.quoted", "inspect": "str.quoted",
+    "warn": "cli.warn", "eprint": "cli.warn", "eprintln": "cli.warn", "perror": "cli.warn",
     "map": "list.map", "filter": "list.filter", "reduce": "list.reduce", "any": "list.any", "all": "list.all",
     "zip": "list.zip", "enumerate": "list.enumerate", "sum": "list.sum", "sort": "list.sort", "sorted": "list.sort",
     "reverse": "list.reverse", "reversed": "list.reverse", "unique": "list.unique", "insert": "list.insert",
@@ -12497,7 +13080,7 @@ alloc CC_IN_STD := freeze({
     "average": "math.mean", "median": "math.median", "split": "str.split", "trim": "str.trim", "strip": "str.trim",
     "lstrip": "str.trim_left", "rstrip": "str.trim_right", "upper": "str.upper", "touppercase": "str.upper",
     "toupper": "str.upper", "lower": "str.lower", "tolowercase": "str.lower", "tolower": "str.lower",
-    "replace": "str.replace", "startswith": "str.starts_with", "endswith": "str.ends_with",
+    "replace": "str.replace", "contains": "str.contains", "startswith": "str.starts_with", "endswith": "str.ends_with",
     "capitalize": "str.capitalize", "repeat": "str.repeat", "chars": "str.chars", "padstart": "str.pad_left",
     "rjust": "str.pad_left", "padend": "str.pad_right", "ljust": "str.pad_right", "values": "dict.values",
     "items": "dict.items", "entries": "dict.items", "shuffle": "random.shuffle", "random": "random.number",
@@ -12528,7 +13111,13 @@ alloc CC_OTHER_MEMBERS := freeze({
         strptime: "time.parse_as(text, pattern)", today: "time.fields(time_ms())", localtime: "time.fields(time_ms())",
         diff: "to - from", difference: "to - from"
     },
-    math: {average: "math.mean(xs)", sum: "list.sum(xs), of std/list", mod: "a % b", random: "random.number(), of std/random"},
+    math: {
+        average: "math.mean(xs)", sum: "list.sum(xs), of std/list", mod: "a % b", random: "random.number(), of std/random", ln: "log(x)",
+        fabs: "abs(x)", trunc: "int(x)", inf: "float(\"inf\")", infinity: "float(\"inf\")", nan: "float(\"nan\")", isnan: "x != x",
+        isinf: "abs(x) == float(\"inf\")", degrees: "math.rad_to_deg(r)", radians: "math.deg_to_rad(d)", isclose: "math.approx_eq(a, b)",
+        isqrt: "int(sqrt(n))", minimum: "math.min(a, b)", maximum: "math.max(a, b)", log1p: "log(1 + x)", expm1: "math.exp(x) - 1",
+        std: "math.stddev(xs)", pstdev: "math.stddev(xs)", stdev: "math.stddev(xs), which divides by n and not by n - 1"
+    },
     str: {
         len: "length(text)", size: "length(text)", find: "str.index_of(text, part)", title: "str.capitalize(text)", strip: "str.trim(text)",
         format: "f\"{x:.2}\"", slice: "text[2:5]", substring: "text[2:5]", substr: "text[2:5]", charat: "text[0]", concat: "a + b", includes: "part in text"
@@ -12542,6 +13131,11 @@ alloc CC_OTHER_MEMBERS := freeze({
         len: "length(d)", size: "length(d)", has: "\"key\" in d", haskey: "\"key\" in d", contains: "\"key\" in d", containskey: "\"key\" in d",
         delete: "dict_delete(d, key)", remove: "dict_delete(d, key)", pop: "dict_delete(d, key)", set: "d[key] := value", put: "d[key] := value",
         update: "dict.merge(d, other)", entries: "dict.items(d)"
+    },
+    crypto: {
+        hex: "bytes.to_hex(b), of std/bytes", tohex: "bytes.to_hex(b), of std/bytes", md5: "crypto.sha256_hex(data), which is safe",
+        sha1: "crypto.sha256_hex(data), which is safe", hash: "crypto.sha256_hex(data)", sha: "crypto.sha256_hex(data)",
+        hmac: "crypto.hmac_sha256(key, data)", equal: "crypto.constant_time_eq(a, b)", compare: "crypto.constant_time_eq(a, b)"
     },
     regex: {
         "match": "regex.find(pattern, text)", search: "regex.find(pattern, text)", exec: "regex.find(pattern, text)", test: "regex.is_match(pattern, text)",
@@ -12581,10 +13175,12 @@ alloc CC_OTHER_WORDS := freeze({
     "new": "an object is made by calling its class: 'Point(1, 2)'",
     "raise": "it is called like a proc: 'raise(\"ValueError\", \"what went wrong\")', or 'raise()' for the same error once more",
     "global": "a proc can change a variable of its file as it is: 'x := 5'", "nonlocal": "a proc can change a variable of its file as it is: 'x := 5'",
-    "del": "a key is taken out by dict_delete(d, key)", "delete": "a key is taken out by dict_delete(d, key)"
+    "del": "a key is taken out by dict_delete(d, key)", "delete": "a key is taken out by dict_delete(d, key)",
+    "console": "a line is written with 'emit value', and one to the error output with 'cli.warn(text)' of std/cli",
+    "stderr": "'cli.warn(text)' of std/cli writes a line to the error output", "stdout": "a line is written with 'emit value'"
 })
 alloc CC_STD := ["bytes", "cli", "crypto", "csv", "dict", "errors", "ffi", "files", "heap", "json", "list", "math", "path",
-    "process", "random", "regex", "set", "str", "term", "test", "time", "toml", "ui", "url", "workers", "zones"]
+    "process", "random", "regex", "set", "str", "tasks", "term", "test", "time", "toml", "ui", "url", "workers", "zones"]
 
 # Is `a` the word `b` with one letter too many, too few or wrong, or two
 # that have changed places?
@@ -12644,9 +13240,30 @@ proc cc_meant(name: String, lists: [[String]], called: Bool): String {
             alloc one := CC_IN_STD[plain]
             alloc file := one[:str_find(one, ".")]
             return " (the library has " + one + ", with import \"std/" + file + "\" as " + file + ")"
-        } else { other := cc_nearest(name, known) }
+        } else {
+            alloc of_module := cc_module_in_name(name)
+            if of_module != "" { return of_module }
+            other := cc_nearest(name, known)
+        }
     }
     return other == "" ? "" : " (did you mean '" + other + "'?)"
+}
+
+# The same for a name that begins with that of a module: `str_replace`, `json_decode`. Or "".
+proc cc_module_in_name(name: String): String {
+    alloc at := str_find(name, "_")
+    if at < 1 or name[:at] not in CC_STD { return "" }
+    alloc file := name[:at]
+    alloc plain := cc_plain_name(name[at + 1:])
+    alloc bring := "with import \"std/" + file + "\" as " + file + ")"
+    if has_key(CC_IN_STD, plain) and str_find(CC_IN_STD[plain], file + ".") == 0 {
+        return " (the library has " + CC_IN_STD[plain] + ", " + bring
+    }
+    if has_key(CC_OTHER_MEMBERS, file) == false or has_key(CC_OTHER_MEMBERS[file], plain) == false {
+        return name[at + 1:] in cc_builtins ? " (it is built in: " + name[at + 1:] + "(...))" : ""
+    }
+    alloc how := CC_OTHER_MEMBERS[file][plain]
+    return " (it is written " + how + (str_find(how, file + ".") == 0 ? ", " + bring : ")")
 }
 
 # The same for `alias.name`, where the module has not got that name, but those of `there`.
@@ -12655,10 +13272,15 @@ proc cc_member_hint(name: String, alias: String, there: Dict): String {
     if alias in CC_STD and has_key(CC_OTHER_MEMBERS, alias) and has_key(CC_OTHER_MEMBERS[alias], plain) {
         return " (it is written " + CC_OTHER_MEMBERS[alias][plain] + ")"
     }
-    alloc other := cc_nearest(name, [dict_keys(there)])
+    # What begins with "_" the module has for itself.
+    alloc own := [one for one in dict_keys(there) if one[:1] != "_"]
+    # A builtin of just this name before one of the module that is only like it: `math.log`.
+    if alias in CC_STD and name in cc_builtins and plain not in [cc_plain_name(one) for one in own] {
+        return " (it is built in: " + name + "(...))"
+    }
+    alloc other := cc_nearest(name, [own])
     if other != "" { return " (did you mean '" + alias + "." + other + "'?)" }
     if alias not in CC_STD { return "" }
-    if name in cc_builtins { return " (it is built in: " + name + "(...))" }
     if has_key(CC_IN_STD, plain) == false { return "" }
     alloc one := CC_IN_STD[plain]
     alloc file := one[:str_find(one, ".")]
@@ -12701,6 +13323,14 @@ proc cc_fields_set(node, out: {Bool}) {
 # false, and `tree` the statements of the file.
 proc cc_hint_for(name: String, how: String, there: [Dict], inside: Bool | List, tree: [List]): String {
     if how == "ALONE" { return " (" + (has_key(CC_OTHER_WORDS, name) ? CC_OTHER_WORDS[name] : "it is called with parentheses: " + name + "()") + ")" }
+    if name == "yield" { return " (a value is handed out with 'yield VALUE')" }
+    if name == "from" and cc_yields { return " (what another one yields is handed on with 'for x in other { yield x }')" }
+    if name == "_" { return " (in a match, what no case has is written 'else { ... }')" }
+    if how == "TYPE" {
+        alloc type := cc_nearest(name, [dict_keys(TYPE_KINDS)])
+        if type != "" { return " (did you mean '" + type + "'?)" }
+    }
+    if how != "TYPE" and name in cc_builtins { return " (that is a builtin; a variable of this name is made with alloc " + name + " := ...)" }
     alloc members := inside == false ? {} : cc_members_of(inside)
     if has_key(members, name) { return " (did you mean 'self." + name + "'?)" }
     alloc hint := cc_meant(name, [cc_names_in(names) for names in there], how == "CALL")
@@ -12774,7 +13404,6 @@ proc compile_reset() {
     cc_skip_top_dup_check := false
     cc_need_slice_step_helper := false
     cc_need_class_helpers := false
-    cc_need_is_helper := false
     cc_need_expect_helper := false
     cc_need_field_types_helper := false
     cc_need_format_helper := false
@@ -12936,6 +13565,7 @@ proc chk_proc_count(name: String, mangled: String, got: Int, line: Int) {
 alloc chk_left_out_names := {}
 
 proc chk_undefined(what: String, name: String, line: Int, stored: Bool) {
+    if name == "Generator" and stored == false { return none }        # the class, see cc_means_generator
     alloc there := chk_scopes[::-1] + [chk_file_top_names]
     alloc how := what == "function" ? "CALL" : what == "command" ? "ALONE" : stored ? "STORE" : "LOAD"
     if chk_noting {
@@ -12955,8 +13585,7 @@ proc chk_no_export(alias: String, member: String, exports: Dict, line: Int) {
         chk_error(line, "'" + alias + "." + member + "' is a type, not a value")
         return none
     }
-    alloc other := cc_nearest(member, [dict_keys(exports)])
-    chk_error(line, "module '" + alias + "' has no export '" + member + "'" + (other == "" ? "" : " (did you mean '" + other + "'?)"))
+    chk_error(line, "module '" + alias + "' has no export '" + member + "'" + cc_member_hint(member, alias, exports))
 }
 
 # What the types and the default values of a proc name. Both are at `at`.
@@ -12986,6 +13615,16 @@ proc chk_type(type: Bool | List) {
         for taken in type[6][0] { chk_type(taken) }
         chk_type(type[6][1])
     }
+}
+
+# Does this stand for a type behind `is`? What the program declares comes first.
+proc chk_names_type(node: List): Bool {
+    if node[0] == "id" {
+        if chk_is_defined(node[1]) { return false }
+        return has_key(TYPE_KINDS, node[1]) or cc_types_written and cc_declared_type(node, chk_file) != false
+    }
+    if node[0] != "dot" or node[1][0] != "id" or chk_in_function_scope(node[1][1]) or cc_types_written == false { return false }
+    return cc_declared_type(node, chk_file) != false
 }
 
 # The types of names in a pattern, a loop or a comprehension.
@@ -13043,6 +13682,7 @@ proc chk_expr(node: List): Bool {
         alloc i := 0
         alloc n := length(pairs)
         loop i < n {
+            if type_of(pairs[i][0]) == 5 { chk_expr(pairs[i][0]) }
             chk_expr(pairs[i][1])
             i := i + 1
         }
@@ -13113,7 +13753,12 @@ proc chk_expr(node: List): Bool {
         chk_expr(node[2])
         return false
     }
-    if kind == "range" or kind == "in" or kind == "not_in" or kind == "is" or kind == "is_not" {
+    if kind == "is" or kind == "is_not" {
+        chk_expr(node[1])
+        if chk_names_type(node[2]) == false { chk_expr(node[2]) }
+        return false
+    }
+    if kind == "range" or kind == "in" or kind == "not_in" {
         chk_expr(node[1])
         chk_expr(node[2])
         return false
@@ -13178,7 +13823,7 @@ proc chk_expr(node: List): Bool {
         }
         if callee[0] == "id" {
             alloc cname := callee[1]
-            if cname != "_omg_traceback_of" { chk_count(cname, n, line) }
+            if str_find(cname, "_omg_") != 0 { chk_count(cname, n, line) }
             if cc_is_builtin(cname) or cc_raise_kind(cname) != -1 or cname == "_omg_traceback_of" or chk_is_defined(cname) {
                 return false
             }
@@ -13245,6 +13890,17 @@ proc chk_stmt(stmt: List): Bool {
         # Its classes may be further down, as in a proc.
         append(chk_scopes, {})
         chk_type(stmt[2])
+        list_pop(chk_scopes)
+        return false
+    }
+    if kind == "interface" {
+        append(chk_scopes, {})
+        for up in stmt[2] { chk_type([0, [up], false, false, "", stmt[5], false, chk_file]) }
+        for f in stmt[3] { chk_type(f[1]) }
+        for m in stmt[4] {
+            chk_name_types(m[2][0])
+            chk_type(m[2][1])
+        }
         list_pop(chk_scopes)
         return false
     }

@@ -32,7 +32,7 @@ starts another program (`cc`).
 | `omg f.omgb` | `run_omgb` |
 | `omg -e` / `--eval` | `run_source_text(code, "<eval>", args)` |
 | `omg --fmt [--check]` | `fmt_files` → `src/format.omg` (all of the one style, from tokens, [ADR 104](../adr/0104-one-way-to-write-a-program.md); `--check` exits 1 if any file differs) |
-| `omg --test [--only TEXT] [--all] [path...]` | `run_tests` → `test_collect_files` finds the `*_test.omg` files, `test_names` their procs `test_*`. A file that has some runs in a process of its own through `omg -e` and `test_program`, a few lines that call `run` of `std/test`; any other file runs as it is and counts as one test. `--cover`: [below](#srccoveromg-which-statements-ran) |
+| `omg --test [--only TEXT] [--all] [--timeout SECONDS] [path...]` | `run_tests` → `test_collect_files` finds the `*_test.omg` files, `test_names` their procs `test_*`. A file that has some runs in a process of its own through `omg -e` and `test_program`, a few lines that call `run` of `std/test` and note in a file which test runs, so that `test_wait` can name one that ends the program or takes longer than SECONDS (600); any other file runs as it is and counts as one test. `--cover`: [below](#srccoveromg-which-statements-ran) |
 | REPL | `run_repl`, `repl_compile_and_run` (globals persist: `compile_source_with_globals`) |
 | `--compile` | `compile_only` |
 | `--check` | `check_only` → `cc.check_file` (static undefined-name and static-module export/arity checks), then `flow.check_all` |
@@ -326,7 +326,8 @@ Layout and conventions (see them with `bin/omg --disasm f.omg`):
   start of a body for each parameter with a type, before the store into a
   variable with one, and before RET. It is left out where `cc_kinds_of`
   sees that the value fits. A type with a class in it is tested by a proc
-  that the compiler adds, `__omg_expect`; procs the compiler adds have
+  that the compiler adds, `__omg_expect`, with the builtin `_omg_fits`, which `is` calls too;
+  procs the compiler adds have
   line 0, and tracebacks leave such lines out.
 - HAS_OBJECT looks at the values on top of the stack, leaves them there and
   pushes a Bool: is there an object among them, or a list or dict that could

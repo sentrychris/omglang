@@ -79,8 +79,8 @@ emit length(stock)                      # 4
 ```
 
 `stock.apples` and `stock["apples"]` are the same. The form with brackets is for a key that
-is not a single word, or that is itself in a variable: `stock[fruit]`. Keys are always texts,
-and stay in the order in which they came.
+is not a single word, or that is itself in a variable: `stock[fruit]`. The same brackets stand
+in a new dict: `{[fruit]: 12}`. Keys are always texts, and stay in the order in which they came.
 
 A key that is not there is an error, and so is a place behind the end of a list. When it is all
 right that nothing is there, say behind `??` what to take instead:

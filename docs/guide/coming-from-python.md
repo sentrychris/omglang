@@ -40,6 +40,7 @@ the     2
 | `a if c else b` | `c ? a : b` |
 | `match x: case 1: ... case _: ...` | `match x { case 1 { ... } else { ... } }` |
 | `print(x)` | `emit x` |
+| `print(x, file=sys.stderr)` | `cli.warn(text)`, of `std/cli` |
 | `input("Name? ")` | `term.ask("Name?")` of `std/term` |
 | `None`, `True`, `False` | `none`, `true`, `false` |
 | `len(x)`, `ord(c)` | `length(x)`, `ascii(c)` |
@@ -56,6 +57,7 @@ the     2
 | `isinstance(x, A)` | `x is A` |
 | `sys.argv`, `sys.exit(1)` | `args`, `exit(1)` |
 | `'text'`, `"""text"""` | `"text"`, which may go over several lines |
+| `yield x`, `next(g)`, `next(g, None)` | `yield x`, `g.next()`; there is no `yield from`: `for x in other { yield x }` |
 | `with open(p) as f:` | `read_file(p)`, `files.save(p, text)`; else `defer file_close(f)` |
 | `traceback.format_exc()` | `traceback()` |
 | `def test_x(): assert f(1) == 2` | `proc test_x() { test.eq(f(1), 2) }` of `std/test` |
@@ -102,7 +104,7 @@ emit "ab" in ["ab", "cd"]       # true
 - `and` and `or` give `true` or `false`, not one of the values. For a value in place of `none`
   there is `??`: `name ?? "nobody"`.
 - Keys of dicts are texts. `d[1]` and `d["1"]` are the same, and `d.name` is `d["name"]`.
-  In `{name: 1}` the key is the text `name`, not what a variable of that name holds.
+  In `{name: 1}` the key is the text `name`, not what a variable of that name holds: that is `{[name]: 1}`.
 - Whole numbers have 64 bits. What does not fit is a ValueError.
 - `a < b < c` is an error: write `a < b and b < c`.
 - Default values are worked out at each call, so `proc f(xs := [])` gets a new list each

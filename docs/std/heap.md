@@ -22,8 +22,8 @@ ten things in it or a million, which a list that is sorted again each time canno
 | [`make_min_heap`](#make_min_heap) | A queue for numbers or texts in which the smallest comes first. |
 | [`make_max_heap`](#make_max_heap) | A queue for numbers or texts in which the greatest comes first. |
 | [`heap_sort`](#heap_sort) | The items of a list in order, as a new list. |
-| [`nlargest`](#nlargest) | The `k` greatest of a list, the greatest first. |
-| [`nsmallest`](#nsmallest) | The `k` smallest of a list, the smallest first. |
+| [`nlargest`](#nlargest) | The `k` greatest of a list, the greatest first: numbers, texts, or lists of those, of which the second counts when the first are equal. |
+| [`nsmallest`](#nsmallest) | The `k` smallest of a list, the smallest first, or those for which `key_fn` gives the least. |
 
 ## make_heap
 
@@ -91,24 +91,30 @@ heap.heap_sort([3, 1, 2])                  # [1, 2, 3]
 ## nlargest
 
 ```omg
-heap.nlargest(xs: List, k: Int): List
+heap.nlargest(xs: List, k: Int, key_fn: Proc | Dict | None := none): List
 ```
 
-The `k` greatest of a list, the greatest first. For a few of very many this is much
-faster than to sort them all.
+The `k` greatest of a list, the greatest first: numbers, texts, or lists of those, of
+which the second counts when the first are equal. With `key_fn` those for which it gives
+the greatest. For a few of very many this is much faster than to sort them all with
+`list.sort` or `list.sort_on`, and gives the same.
 
 ```omg
 heap.nlargest([5, 1, 9, 7], 2)             # [9, 7]
+heap.nlargest(["fig", "banana", "pear"], 2, length)      # ["banana", "pear"]
+heap.nlargest([[2, "Bo"], [7, "Ada"], [5, "Cy"]], 1)     # [[7, "Ada"]]
 ```
 
 ## nsmallest
 
 ```omg
-heap.nsmallest(xs: List, k: Int): List
+heap.nsmallest(xs: List, k: Int, key_fn: Proc | Dict | None := none): List
 ```
 
-The `k` smallest of a list, the smallest first.
+The `k` smallest of a list, the smallest first, or those for which `key_fn` gives the
+least.
 
 ```omg
 heap.nsmallest([5, 1, 9, 7], 2)            # [1, 5]
+heap.nsmallest(["fig", "banana", "pear"], 2, length)     # ["fig", "pear"]
 ```

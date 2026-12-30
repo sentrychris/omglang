@@ -41,6 +41,8 @@ kept_program() {
         esac
     fi
     why=$(sed -n "s|^$name: ||p" "$REPO_ROOT/tests/kept/$KEPT_VERSION.txt")
+    # What only Windows still does as before.
+    [ -n "$OMG_WINDOWS" ] || why+=$(sed -n "s|^$name (not on Windows): ||p" "$REPO_ROOT/tests/kept/$KEPT_VERSION.txt")
     case "$result" in
         *FAIL*|*✗*)
             if [ -n "$why" ]; then
@@ -68,7 +70,7 @@ for archive in tests/kept/*.tar.gz; do
     if [ -z "$programs" ]; then fail "$archive has programs in it" ""; continue; fi
     side_by_side kept_program $programs
     # A line for a program that is not there would never be looked at.
-    for name in $(sed -n 's/^\([a-z0-9_/]*\): .*/\1/p' "tests/kept/$KEPT_VERSION.txt"); do
+    for name in $(sed -n 's/^\([a-z0-9_/]*\)\( (not on Windows)\)*: .*/\1/p' "tests/kept/$KEPT_VERSION.txt"); do
         [ -f "$KEPT/tests/conformance/$name.omg" ] || fail "$name in tests/kept/$KEPT_VERSION.txt is a program" ""
     done
 done

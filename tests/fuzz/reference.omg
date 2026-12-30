@@ -10,7 +10,7 @@
 # tree the parser makes (src/compiler.omg, "Parser") and follows
 # docs/agents/language.md. Everything the compiler lowers to smaller
 # steps (ranges, `in`, stepped slices, comprehensions, destructuring,
-# `match`, `finally`, `??`, spread, classes) is written out here a second
+# `match`, `finally`, `??`, spread, classes, generators) is written out here a second
 # time, from plain loops and calls. Only single operations on two values
 # (`+`, `<`, a builtin) are left to the program this runs in.
 #
@@ -32,7 +32,7 @@ alloc rf_file := ""         # its path, "" for the program itself
 alloc rf_sources := {}      # files that can be imported: path -> statements
 alloc rf_loaded := {}       # those that were: path -> the names of the file
 alloc rf_made := {}         # the procs that they have written down
-alloc rf_named := {}        # path -> [the types that the file declares, {name: path} of its imports]
+alloc rf_named := {}        # path -> [the types that the file declares, {name: path} of its imports, its interfaces]
 alloc rf_steps := 0
 alloc rf_step_limit := 0
 # Why the run was given up, or "": too many steps, or a behaviour that is
@@ -272,28 +272,53 @@ proc test_type(frame, type, value) {
     if all[0] & 511 == 511 {
         return none
     }
-    alloc classes := [c[1] == false ? eval(frame, c[0]) : of_file(c[0], c[1]) for c in all[1]]
+    alloc classes := [c[1] == ASKS ? c[0] : c[1] == false ? eval(frame, c[0]) : of_file(c[0], c[1]) for c in all[1]]
     if fits(all[0], classes, value) == false { type_error("not of the type") }
     promise(value, type, rf_file)
+}
+
+# `x is Int`, `x is Shape`: the type that stands there, or false when it is a variable.
+proc type_behind_is(frame, node) {
+    if node[0] == "id" {
+        if type_of(cell_of(frame, node[1], false)) == 5 or has_key(rf_globals, node[1]) { return false }
+        if has_key(cc.TYPE_KINDS, node[1]) { return [cc.TYPE_KINDS[node[1]] & ~(node[1] == "List" ? 256 : 0), []] }
+    }
+    return declared_type(node, rf_file) == false and declared_type(node, rf_file, 2) == false ? false : [0, [node]]
+}
+
+proc is_of_type(frame, type, value) {
+    alloc all := opened(type, rf_file, 0)
+    return fits(all[0], [c[1] == ASKS ? c[0] : of_file(c[0], c[1] == false ? rf_file : c[1]) for c in all[1]], value)
 }
 
 proc fits(kinds, classes, value) {
     if (kinds >> type_of(value)) & 1 == 1 or (kinds & 256 != 0 and is_byte_list(value)) { return true }
     if type_of(value) != 6 { return false }
     if kinds & 512 != 0 and (is_class(value) or has_name(value, "__call__")) { return true }
-    for c in classes { if is_instance(value, c) { return true } }
+    for c in classes { if type_of(c) == 5 ? has_all(value, c) : is_instance(value, c) { return true } }
     return false
 }
 
+# Whatever has all the names of an interface fits it.
+proc has_all(value, names) {
+    for name in names { if has_name(value, name) == false { return false } }
+    return true
+}
+
+alloc ASKS := "asks"
+
 # Its kinds, and its classes with the names of types opened: [node, path], where the
 # path is that of the file with the declaration, or false for what stands in the type
-# itself, which means what it means there.
+# itself, which means what it means there. Of an interface it is [its names, ASKS].
 proc opened(type, file, depth) {
     alloc kinds := type[0]
     alloc classes := []
     for c in type[1] {
         alloc found := declared_type(c, file)
-        if found == false {
+        alloc shape := found == false ? declared_type(c, file, 2) : false
+        if shape != false {
+            append(classes, [asked_by(shape[0], shape[1]), ASKS])
+        } elif found == false {
             append(classes, [c, depth == 0 ? false : file])
         } else {
             alloc inner := opened(found[0], found[1], depth + 1)
@@ -304,15 +329,25 @@ proc opened(type, file, depth) {
     return [kinds, classes]
 }
 
-# What `type` gives a name to: [type, path of its file], or false.
-proc declared_type(name, file) {
+# The names that an interface asks for, and those above it.
+proc asked_by(stmt, file) {
+    alloc names := [m[0] for m in stmt[3] + stmt[4]]
+    for above in stmt[2] {
+        alloc shape := declared_type(above, file, 2)
+        names := names + asked_by(shape[0], shape[1])
+    }
+    return names
+}
+
+# What `type` gives a name to: [type, path of its file], or false. With 2 for `which`: the interface.
+proc declared_type(name, file, which := 0) {
     if name[0] == "dot" {
         alloc imports := named_in(file)[1]
         if name[1][0] != "id" or not has_key(imports, name[1][1]) { return false }
         file := imports[name[1][1]]
         name := ["id", name[2]]
     }
-    alloc types := named_in(file)[0]
+    alloc types := named_in(file)[which]
     return has_key(types, name[1]) ? [types[name[1]], file] : false
 }
 
@@ -320,7 +355,8 @@ proc declared_type(name, file) {
 proc named_in(file) {
     if has_key(rf_named, file) == false {
         alloc statements := has_key(rf_sources, file) ? rf_sources[file] : []
-        rf_named[file] := [{s[1]: s[2] for s in statements if s[0] == "type"}, {s[2]: s[1] for s in statements if s[0] == "import"}]
+        rf_named[file] := [{s[1]: s[2] for s in statements if s[0] == "type"}, {s[2]: s[1] for s in statements if s[0] == "import"},
+            {s[1]: s for s in statements if s[0] == "interface"}]
     }
     return rf_named[file]
 }
@@ -329,7 +365,10 @@ proc named_in(file) {
 proc of_file(node, file) {
     if node[0] == "dot" { return lookup(of_file(node[1], file), node[2]) }
     alloc names := file == rf_file ? rf_globals : (has_key(rf_loaded, file) ? rf_loaded[file] : {})
-    if has_key(names, node[1]) == false { undefined(node[1]) }
+    if has_key(names, node[1]) == false {
+        if node[1] == "Generator" { return generator_class() }
+        undefined(node[1])
+    }
     return names[node[1]]
 }
 
@@ -348,6 +387,7 @@ proc says_inside(type, file, depth) {
     for c in type[1] {
         alloc found := declared_type(c, file)
         if found != false and says_inside(found[0], found[1], depth + 1) { return true }
+        if found == false and declared_type(c, file, 2) != false { return true }
     }
     return false
 }
@@ -376,8 +416,11 @@ proc keeps(value, type, file, depth) {
     if k & 512 != 0 and t == 6 and (is_class(value) or has_name(value, "__call__")) { return true }
     for c in type[1] {
         alloc found := declared_type(c, file)
+        alloc shape := found == false ? declared_type(c, file, 2) : false
         if found != false {
             if keeps(value, found[0], found[1], depth + 1) { return true }
+        } elif shape != false {
+            if t == 6 and has_all(value, asked_by(shape[0], shape[1])) and keeps_shape(value, shape[0], shape[1], depth) { return true }
         } elif t == 6 {
             try {
                 if is_instance(value, of_file(c, file)) { return true }
@@ -385,6 +428,18 @@ proc keeps(value, type, file, depth) {
         }
     }
     return false
+}
+
+# The fields of an interface have types as well. What a method takes and gives is not followed.
+proc keeps_shape(value, stmt, file, depth) {
+    for one in stmt[3] {
+        if has_key(value, one[0]) and keeps(value[one[0]], one[1], file, depth + 1) == false { return false }
+    }
+    for above in stmt[2] {
+        alloc shape := declared_type(above, file, 2)
+        if keeps_shape(value, shape[0], shape[1], depth) == false { return false }
+    }
+    return true
 }
 
 proc keeps_promises() {
@@ -598,6 +653,7 @@ proc mark_names(node, above) {
         }
     } elif kind == "dict" {
         for pair in node[1] {
+            if type_of(pair[0]) == 5 { mark_names(pair[0], above) }
             mark_names(pair[1], above)
         }
     } else {
@@ -658,6 +714,7 @@ proc load(frame, name, is_below) {
     if cell == false and has_key(rf_globals, name) {
         return rf_globals[name]
     }
+    if name == "Generator" and has_key(rf_declared, name) == false { return generator_class() }
     undefined(name)
 }
 
@@ -748,6 +805,7 @@ proc make_proc(name, params, body, captured, sig, around) {
     add_types(body, types)
     alloc values := sig == false ? [] : sig[2]
     alloc least := length(params) - length(values)
+    alloc hands_out := yields(body)
 
     # The arguments and the values of those that are missing, which are
     # worked out in a place of their own. Each is of the type that is
@@ -797,7 +855,7 @@ proc make_proc(name, params, body, captured, sig, around) {
             frame.cells[params[i]] := [argv[i]]
             i += 1
         }
-        if rf_depth >= DEPTH_LIMIT and rf_lenient == false {
+        if (rf_depth >= DEPTH_LIMIT or rf_depth - rf_depth_here > 40) and rf_lenient == false {
             give_up("too many calls inside each other")
         }
         if sig != false {
@@ -805,6 +863,14 @@ proc make_proc(name, params, body, captured, sig, around) {
             for v, type in sig[0] {
                 test_type(frame, type, frame.cells[v][0])
             }
+        }
+        if hands_out {
+            # The type of the result is that of the generator, not of what ends its body.
+            frame.result := false
+            alloc made := make_generator(frame, body)
+            if sig != false and sig[1] != false { test_type(frame, sig[1], made) }
+            go_home(from)
+            return made
         }
         rf_depth += 1
         alloc done := exec_block(frame, body)
@@ -896,6 +962,7 @@ proc lookup(d, name) {
         if name == "__name__" and is_class(d) {
             return d["__rf_class__"].name
         }
+        if name == "__methods__" and is_class(d) { give_up("looking inside a class") }
     }
     return d[name]
 }
@@ -945,6 +1012,10 @@ proc types_of_fields(frame, name, fields, methods, inherited) {
         alloc classes := []
         for [node, path] in type[1] {
             alloc names := rf_ahead[-1].names
+            if path == ASKS {
+                append(classes, node)
+                continue
+            }
             if node[0] == "id" and has_key(names, node[1]) and (path == false or path == rf_file and rf_ahead[-1].top) {
                 append(names[node[1]], classes)
             } else {
@@ -960,7 +1031,7 @@ proc types_of_fields(frame, name, fields, methods, inherited) {
         }
     }
     for [field, one] in own {
-        for c in one[1] { is_instance(none, c) }
+        for c in one[1] { if type_of(c) != 5 { is_instance(none, c) } }
         all[field] := (all[field] ?? []) + [one]
     }
     return all
@@ -1092,6 +1163,157 @@ proc is_instance(v, cls) {
 # Classes hold procs, and a proc is equal only to itself.
 proc same_object(a, b) {
     return a["__call__"] == b["__call__"]
+}
+
+# === Generators (ADR 84) ==================================================
+#
+# A proc with a `yield` in it gives an object of the class Generator, and its body
+# waits in a coroutine for somebody who asks for a value. A `for` takes them one by
+# one; whatever ends it ends the generator too. Everything else that goes through all
+# of a value makes a list first.
+
+alloc rf_generator := false
+
+# How many calls are around what goes on in this coroutine, which has a smaller stack.
+alloc rf_depth_here := DEPTH_LIMIT
+
+# Is there a `yield` in these statements that is not that of a proc inside of them?
+proc yields(stmt) {
+    if type_of(stmt) != 5 { return false }
+    match stmt[0] {
+        case "yield" { return true }
+        case "defer" { return yields(stmt[1]) }
+        case "block" { return is_any(stmt[1]) }
+        case "if" { return is_any(stmt[2:4]) }
+        case "loop" { return yields(stmt[2]) }
+        case "for" { return yields(stmt[3]) }
+        case "match" { return is_any([arm[1] for arm in stmt[2]] + [stmt[3]]) }
+        case "try" { return is_any([stmt[1], stmt[3], stmt[4]] + [arm[2] for arm in arms_of(stmt)]) }
+    }
+    return false
+}
+
+proc is_any(statements) {
+    for one in statements {
+        if yields(one) { return true }
+    }
+    return false
+}
+
+proc generator_class() {
+    if rf_generator != false { return rf_generator }
+    alloc cls := {}
+    alloc methods := {}
+    methods["init"] := proc(argv) {
+        if length(argv) != 1 { type_error("wrong number of arguments") }
+    }
+    methods["next"] := proc(argv) {
+        if length(argv) > 2 { type_error("wrong number of arguments") }
+        alloc got := next_of(argv[0])
+        if got != false { return got[0] }
+        return length(argv) == 2 ? argv[1] : none
+    }
+    methods["close"] := proc(argv) {
+        if length(argv) != 1 { type_error("wrong number of arguments") }
+        close_generator(argv[0])
+    }
+    cls["__rf_class__"] := {name: "Generator", methods: methods, field_steps: [], parent: false, static_procs: []}
+    cls["__call__"] := proc(argv) {
+        if length(argv) != 0 { type_error("wrong number of arguments") }
+        alloc made := {run: none, over: false}
+        made[CLASS_OF] := cls
+        return made
+    }
+    rf_generator := cls
+    return cls
+}
+
+proc make_generator(frame, body) {
+    alloc home := at_home()
+    alloc began := false
+    alloc busy := false
+    alloc work := co_make(proc() {
+        return error_of(proc() { exec_block(frame, body) })
+    })
+    # [a value], or the error that ended the body, or "".
+    proc go_on(closing) {
+        if busy { raise("RuntimeError", "this generator is running") }
+        if closing and began == false { return "" }
+        began := true
+        step()
+        alloc from := at_home()
+        alloc depth := rf_depth
+        alloc depth_here := rf_depth_here
+        rf_depth_here := depth
+        rf_depth += 1
+        if rf_depth >= DEPTH_LIMIT and rf_lenient == false { give_up("too many calls inside each other") }
+        go_home(home)
+        busy := true
+        alloc rests := closing ? co_fail(work, "CancelledError: the generator is closed") : co_run(work)
+        busy := false
+        go_home(from)
+        rf_depth := depth
+        rf_depth_here := depth_here
+        alloc got := co_value(work)
+        return rests ? [got] : got
+    }
+    alloc made := {run: go_on, over: false}
+    made[CLASS_OF] := generator_class()
+    return made
+}
+
+# [the next value], or false when there is none.
+proc next_of(g) {
+    if g["run"] == none { return false }
+    alloc got := g["run"](false)
+    if type_of(got) == 5 { return got }
+    g["run"] := none
+    if got != "" { reraise(got) }
+    return false
+}
+
+proc close_generator(g) {
+    alloc run := g["run"]
+    g["over"] := true
+    if run == none { return none }
+    alloc got := run(true)
+    g["run"] := none
+    if type_of(got) == 5 { raise("RuntimeError", "a generator cannot yield any more while it is being closed") }
+    if got != "" and kind_of(got) != "CancelledError" { reraise(got) }
+}
+
+proc is_generator(v) {
+    return rf_generator != false and is_object(v) and same_object(v[CLASS_OF], rf_generator)
+}
+
+# Whoever goes through a generator has it for good.
+proc begin(g) {
+    if g["over"] { value_error("this generator has been gone through already") }
+    g["over"] := true
+}
+
+proc all_of(v) {
+    if is_generator(v) == false { return v }
+    begin(v)
+    alloc found := []
+    loop true {
+        alloc got := next_of(v)
+        if got == false { return found }
+        append(found, got[0])
+    }
+}
+
+# Do `work`, and end the generator whatever comes of it. An error in that takes
+# the place of the one that was on its way.
+proc closing(frame, g, work) {
+    alloc done := attempt_this(frame, work)
+    alloc last := attempt_this(frame, proc() {
+        close_generator(g)
+        return false
+    })
+    if last != false { done := last }
+    if done != false and done[0] == "error" { reraise(done[1]) }
+    return done
 }
 
 # === Operators of classes (ADR 80) ========================================
@@ -1501,6 +1723,16 @@ proc contains(needle, hay) {
         return ask_for(1, hay, "__contains__", [needle])
     }
     hay := through(hay)
+    if is_generator(hay) {
+        begin(hay)
+        return closing({comps: []}, hay, proc() {
+            loop true {
+                alloc got := next_of(hay)
+                if got == false { return ["no"] }
+                if equal(got[0], needle) { return ["yes"] }
+            }
+        }) == ["yes"]
+    }
     alloc t := type_of(hay)
     if t == 6 {
         if type_of(needle) != 4 {
@@ -1633,8 +1865,19 @@ proc iterate(frame, node, pairs) {
         }
         return next_int
     }
-    alloc seq := through(eval(frame, node))
+    return steps_of(through(eval(frame, node)), pairs)
+}
+
+proc steps_of(seq, pairs) {
     alloc keys := false
+    if is_generator(seq) {
+        alloc turn := -1
+        return proc() {
+            alloc got := next_of(seq)
+            turn += 1
+            return got == false or pairs == false ? got : [turn, got[0]]
+        }
+    }
     alloc t := type_of(seq)
     if t == 6 {
         keys := keys_of(seq)
@@ -1870,7 +2113,7 @@ proc destructure(pattern, value, assign) {
 }
 
 proc eval_comprehension(frame, var1, var2, iter, cond, types, add) {
-    alloc next := iterate(frame, iter, var2 != false)
+    alloc next := iter[0] == "range" ? iterate(frame, iter, var2 != false) : steps_of(all_of(through(eval(frame, iter))), var2 != false)
     loop true {
         alloc got := next()
         if got == false {
@@ -2016,7 +2259,8 @@ proc eval_node(frame, node) {
     }
     if kind == "is" or kind == "is_not" {
         alloc v := eval(frame, node[1])
-        alloc yes := is_instance(v, eval(frame, node[2]))
+        alloc type := type_behind_is(frame, node[2])
+        alloc yes := type == false ? is_instance(v, eval(frame, node[2])) : is_of_type(frame, type, v)
         if kind == "is" {
             return yes
         }
@@ -2077,7 +2321,7 @@ proc eval_node(frame, node) {
         alloc xs := []
         for item in node[1] {
             if item[0] == "spread" {
-                alloc more := through(eval(frame, item[1]))
+                alloc more := all_of(through(eval(frame, item[1])))
                 if type_of(more) != 5 {
                     type_error("only a list can be spread in a list")
                 }
@@ -2104,6 +2348,8 @@ proc eval_node(frame, node) {
                 for k, v in more {
                     set_key(d, k == CLASS_OF ? "__class__" : k, v)
                 }
+            } elif type_of(pair[0]) == 5 {
+                add_worked_out(frame, d, pair[0], pair[1])
             } else {
                 set_key(d, pair[0], eval(frame, pair[1]))
             }
@@ -2120,18 +2366,18 @@ proc eval_node(frame, node) {
     }
     if kind == "dict_comp" {
         alloc d := {}
-        proc add_pair() {
-            alloc k := eval(frame, node[1])
-            alloc v := eval(frame, node[2])
-            if type_of(k) != 4 {
-                k := "" + shown(k)
-            }
-            set_key(d, k, v)
-        }
+        proc add_pair() { add_worked_out(frame, d, node[1], node[2]) }
         eval_comprehension(frame, node[3], node[4], node[5], node[6], length(node) > 8 ? node[8] : false, add_pair)
         return d
     }
     raise("reference: unknown expression " + kind)
+}
+
+# A key that is worked out goes before its value, and becomes a text behind it.
+proc add_worked_out(frame, d, key, value) {
+    alloc k := eval(frame, key)
+    alloc v := eval(frame, value)
+    set_key(d, type_of(k) == 4 ? k : "" + shown(k), v)
 }
 
 # === Formats ==============================================================
@@ -2406,6 +2652,27 @@ proc exec(frame, stmt) {
     return done
 }
 
+# The turns of a `for`.
+proc go_through(frame, stmt, next) {
+    loop true {
+        alloc got := next()
+        if got == false {
+            return false
+        }
+        bind(frame, stmt[1], got[0])
+        if stmt[4] != false {
+            bind(frame, stmt[4], got[1])
+        }
+        alloc went := exec_body(frame, stmt[3])
+        if went == "stop" {
+            return false
+        }
+        if went != "go on" {
+            return went
+        }
+    }
+}
+
 proc exec_statement(frame, stmt) {
     step()
     alloc kind := stmt[0]
@@ -2500,24 +2767,18 @@ proc exec_statement(frame, stmt) {
         return false
     }
     if kind == "for" {
-        alloc next := iterate(frame, stmt[2], stmt[4] != false)
-        loop true {
-            alloc got := next()
-            if got == false {
-                return false
-            }
-            bind(frame, stmt[1], got[0])
-            if stmt[4] != false {
-                bind(frame, stmt[4], got[1])
-            }
-            alloc went := exec_body(frame, stmt[3])
-            if went == "stop" {
-                return false
-            }
-            if went != "go on" {
-                return went
-            }
+        if stmt[2][0] == "range" { return go_through(frame, stmt, iterate(frame, stmt[2], stmt[4] != false)) }
+        alloc seq := through(eval(frame, stmt[2]))
+        alloc next := steps_of(seq, stmt[4] != false)
+        if is_generator(seq) {
+            begin(seq)
+            return closing(frame, seq, proc() { return go_through(frame, stmt, next) })
         }
+        return go_through(frame, stmt, next)
+    }
+    if kind == "yield" {
+        co_rest(eval(frame, stmt[1]))
+        return false
     }
     if kind == "break" or kind == "continue" {
         return [kind]
@@ -2599,7 +2860,7 @@ proc exec_statement(frame, stmt) {
     if kind == "block" {
         return exec_block(frame, stmt)
     }
-    if kind == "type" {
+    if kind == "type" or kind == "interface" {
         return false
     }
     if kind == "import" {
@@ -2849,6 +3110,8 @@ proc run_with(globals, program, sources, step_limit) {
     rf_abort := ""
     rf_depth := 0
     rf_ahead := []
+    rf_depth_here := DEPTH_LIMIT
+    rf_generator := false
     alloc failed := error_of(proc() { run_file(program) })
     return {out: rf_out, rest: rf_line, error: failed, abort: rf_abort, steps: rf_steps, alarms: rf_alarms, caught: rf_caught}
 }

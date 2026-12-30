@@ -225,6 +225,24 @@ proc more() { return 3 }
 emit later()
 quit')"
 
+# So does an interface, until it is typed again.
+assert_eq "an interface holds on later lines" "true false true
+true
+false
+Traceback (most recent call last):
+  File \"<repl>\", line 1, column 7, in <top-level>
+TypeError: s must be Shape, not Dog, which has no 'size'" \
+    "$(run_repl 'interface Shape { alloc legs: Int }
+type Some := Shape | None
+class Dog { alloc legs := 4 }
+alloc dog := Dog()
+emit "" + (dog is Shape) + " " + (5 is Shape) + " " + (none is Some)
+dog is Some
+interface Shape { alloc size: Int }
+dog is Shape
+alloc s: Shape := dog
+quit')"
+
 # Compile errors don't kill the REPL either.
 assert_contains "syntax error keeps REPL alive" "ok" \
     "$(run_repl 'this is not valid OMG
@@ -408,6 +426,38 @@ quit')"
 assert_contains "an empty line ends it" "Expected 'except' or 'finally' after 'try' block" \
     "$(run_repl 'try { emit 5 }
 
+quit')"
+
+section "REPL: procs with a yield"
+
+# What was compiled before the first `yield` goes through a generator too.
+assert_eq "a generator across turns" "0
+3
+2
+true
+[0, 1]
+[4]
+true
+9" \
+    "$(run_repl 'proc total(xs) { alloc n := 0 for x in xs { n += x } return n }
+proc up(n) { for i in 0..n { yield i } }
+alloc g := up(3)
+g.next()
+total(g)
+total([1, 1])
+g is Generator
+[*up(2)]
+proc up(n) { yield n }
+[*up(4)]
+4 in up(4)
+alloc Generator := 9
+Generator
+quit')"
+assert_contains "and one that has been gone through" "ValueError: this generator has been gone through already" \
+    "$(run_repl 'proc one() { yield 1 }
+alloc g := one()
+[*g]
+for x in g { x }
 quit')"
 
 section "REPL: at a terminal"

@@ -128,6 +128,13 @@ bad_program "power missing rhs"          'emit 2 **\n'                    "Unexp
 bad_program "dict comp missing in"       'emit {k: k for k [1, 2]}\n'     "Expected 'in'"
 bad_program "dict comp bad var"          'emit {k: 1 for 1 in [1]}\n'     "Expected identifier after 'for'"
 bad_program "dict comp missing rbrace"   'emit {k: k for k in [1]\n'      "Expected '}'"
+bad_program "a key in brackets without a value" 'alloc a := 1\nemit {[a]}\n' "Invalid dict key"
+bad_program "the second one"              'alloc a := 1\nemit {b: 1, [a]}\n' "Expected ':' but got '}'"
+bad_program "two keys in brackets"        'alloc a := 1\nemit {[a, a]: 1}\n' "Expected ']' but got ','"
+bad_program "a comma behind a key"        'alloc a := 1\nemit {[a,]: 1}\n' "Expected ']' but got ','"
+bad_program "all of a list for a key"     'alloc a := [1]\nemit {[*a]: 1}\n' "Unexpected token '*'"
+bad_program "nothing for a key"           'emit {[]: 1}\n'                 "Unexpected token ']'"
+bad_program "a list and more for a key"   'emit {["a"] + ["b"]: 1}\n'     "Expected ':' but got '+'"
 bad_program "non-comp int dict key"      'emit {1: "a"}\n'                "Invalid dict key"
 bad_program "list spread missing expr"   'emit [*]\n'                     "Unexpected token"
 bad_program "list spread missing comma"  'emit [*a b]\n'                  "Expected ']'"
@@ -171,6 +178,17 @@ bad_program "a deferred return"           'proc f() { defer return 1\nemit 2 }\n
 bad_program "a deferred defer"            'defer defer emit 1\nemit 2\n'     "'defer' cannot be deferred"
 bad_program "a deferred import"           'defer import "x.omg" as x\nemit 2\n' "'import' cannot be deferred"
 bad_program "a block that does not end"   'proc f() { defer emit 1\n'         "Unexpected token '<eof>'"
+bad_program "return behind a text in a defer" 'proc f(x) { defer { emit f"{x}"\nreturn }\nemit 2 }\n' "'return' cannot lead out of a 'defer'"
+
+# yield
+bad_program "yield at the top level"      'yield 1\n'                      "'yield' outside of a proc on line 2"
+bad_program "yield in a loop at the top"  'for i in 0..2 {\nyield i }\n'   "'yield' outside of a proc on line 3"
+bad_program "yield behind a proc"         'proc f() { yield 1 }\nyield 2\n' "'yield' outside of a proc on line 3"
+bad_program "a result in a generator"     'proc f() { yield 1\nreturn 2 }\n' "so 'return' cannot have one on line 3"
+bad_program "a result before the yield"   'proc f(x) { if x { return [] }\nyield 1 }\n' "so 'return' cannot have one on line 2"
+bad_program "a result behind a text"      'proc f(x) { yield f"{x}"\nreturn x }\n' "so 'return' cannot have one on line 3"
+bad_program "yield in init"               'class C { proc init() {\nyield 1 } }\n' "'init' makes an object, so there can be no 'yield' in it on line 3"
+bad_program "two values"                  'proc f() { yield 1, 2 }\n'      "Unexpected token ','"
 bad_program "dup alloc in finally"       'try { emit 1 } finally { alloc x := 1\nalloc x := 2 }\n' "already declared"
 bad_program "dup alloc after finally"    'try { emit 1 } finally { alloc x := 1 }\nalloc x := 2\n' "already declared"
 bad_program "destr for non-ident"        'for [1, b] in [[1, 2]] {}\n'    "Expected identifier or '[' in destructuring pattern"
@@ -233,6 +251,22 @@ bad_program "types where nothing is declared" 'alloc a := 1\n[a: Int] := [2]\n' 
 bad_program "two types in one pattern"   'alloc [a: Int, a: Int] := [1, 2]\n'    "'a' has a type already"
 bad_program "two loops, two types"       'proc f() {\n  for x: Int in [] {}\n  for x: String in [] {}\n}\n' "'x' cannot be String, it is Int on line 3"
 bad_program "a class behind a variable"  'class D {}\ntype P := D | Int\nproc f(D, x: P) { return x }\n' "'D' is a variable here"
+bad_program "an interface in a proc"     'proc f() {\n  interface A { alloc x: Int }\n}\n' "An interface is declared at the top level of a file on line 3"
+bad_program "an interface without a name" 'interface { alloc x: Int }\n'         "Unexpected token"
+bad_program "an interface with a kind's name" 'interface Int { alloc x: Int }\n' "'Int' is a kind of value already"
+bad_program "a field without a type in an interface" 'interface A { alloc x := 5 }\n' "A field of an interface needs a type"
+bad_program "a value in an interface"    'interface A { alloc x: Int := 5 }\n'  "A field of an interface has no value"
+bad_program "a body in an interface"     'interface A { proc f() { } }\n'       "A proc of an interface has no body"
+bad_program "a name alone in an interface" 'interface A { x: Int }\n'           "An interface has only fields"
+bad_program "a name twice in an interface" 'interface A { alloc x: Int  proc x() }\n' "Duplicate name 'x' in interface 'A'"
+bad_program "an interface left open"     'interface A { alloc x: Int\n'         "Expected '}'"
+bad_program "an interface above that is a class" 'class C {}\ninterface A extends C { }\nemit 5 is A\n' "'C' is not an interface"
+bad_program "an interface above itself"  'interface A extends B { }\ninterface B extends A { }\nemit 5 is A\n' "extends itself"
+bad_program "a class below an interface" 'interface A { }\nclass C extends A { }\n' "'A' is an interface. A class does not name those that it fits"
+bad_program "an interface that is called" 'interface A { }\nemit A()\n'         "'A' is a type, not a value on line 3"
+bad_program "a wrong name behind is"     'emit 1 is int\n'                      "There is no type 'int'. It is called 'Int'"
+bad_program "two types behind is"        'emit 1 is Int | String\n'             "Behind 'is' stands one name"
+bad_program "a list type behind is"      'emit [1] is [Int]\n'                  "Behind 'is' stands one name"
 bad_program "is missing rhs"             'emit 1 is\n'                          "Unexpected token"
 bad_program "is not missing rhs"         'emit 1 is not\n'                      "Unexpected token"
 # Expressions over several lines: what is missing is missing in its line.
@@ -245,6 +279,8 @@ bad_program "two values in parentheses"  'emit (1\n 2)\n'                      "
 bad_program "no default value after one"  'proc f(a := 1, b) {}\n'                  "'b' needs a default value too"
 bad_program "a default from a later one"  'proc f(a := b, b := 1) {}\nemit f()\n'    "a default value cannot use 'b'"
 bad_program "from a later one, in a proc" 'proc f(a := proc() { return b }, b := 1) {}\nemit 1\n' "a default value cannot use 'b'"
+bad_program "from itself, not one outside" 'proc g(b) {\n    return proc(a, b := b + 1) { return b }\n}\nemit g(1)(1)\n' "a default value cannot use 'b'"
+bad_program "from a later one, one outside" 'proc g(b) {\n    proc f(a := b, b := 1) { return a }\n    return f()\n}\nemit g(1)\n' "a default value cannot use 'b'"
 bad_program "a call with too few, defaults" 'proc f(a, b := 1) {}\nf()\n'            "expects 1 to 2 arguments, got 0 on line 3"
 bad_program "a call with too many, defaults" 'proc f(a, b := 1) {}\nf(1, 2, 3)\n'    "expects 1 to 2 arguments, got 3 on line 3"
 bad_program "a list over lines, no comma" 'emit [1\n 2]\n'                     "Expected ']'"
@@ -491,7 +527,7 @@ section "Syntax: hints for people who know another language"
 while IFS= read -r written && IFS= read -r told; do
     printf ';;;omg\n%b\n' "$written" > "$TMPDIR_TEST/hint.omg"
     said=$("$OMG_NATIVE" "$TMPDIR_TEST/hint.omg" 2>&1 | tr -d '\r' |
-        sed -n -e 's/^  hint: \(.*\)$/    \1/p' -e 's/^UndefinedIdentError: [a-zA-Z.]* (\(.*\)) on line .*$/    \1/p' \
+        sed -n -e 's/^  hint: \(.*\)$/    \1/p' -e 's/^UndefinedIdentError: [a-zA-Z0-9._]* (\(.*\)) on line .*$/    \1/p' \
             -e 's/^ModuleImportError: .* (\(.*\)) on line .*$/    \1/p' | head -n 1)
     printf '%s\n%s\n' "$written" "$said"
 done < tests/fixtures/hints.txt > "$TMPDIR_TEST/hints.txt"
@@ -512,7 +548,7 @@ assert_contains "and they are said" "a List has no field or method 'forEach' (it
 
 # What all of these say of the library is there.
 hints_std=$({ sed -n '/^alloc CC_IN_STD := /,/^})/p' src/compiler.omg | grep -o '"[a-z]*\.[a-z_]*"' | tr -d '"'
-    sed -n '/^alloc CC_OTHER_MEMBERS := /,/^})/p' src/compiler.omg | grep -oE '\b(json|csv|random|time|math|str|list|dict|regex|files|path|process)\.[a-z_]+' 
+    sed -n '/^alloc CC_OTHER_MEMBERS := /,/^})/p' src/compiler.omg | grep -oE '\b(json|csv|random|time|math|str|list|dict|regex|files|path|process|crypto|bytes)\.[a-z0-9_]+' 
     printf '%s\n' "$hints_ways" | sed -n 's/^.*=\([a-z]*\.[a-z_]*\)(.*, from std\/[a-z]*$/\1/p'; } | sort -u)
 assert_eq "the library has what the hints say" "" "$(for one in ${hints_std:-none.at_all}; do
     grep -qE "^(proc|class) ${one#*.}\\b" "std/${one%%.*}.omg" || echo "$one"
@@ -596,13 +632,13 @@ UndefinedIdentError: math.gone_b on line 3 in FILE
   3:35 | proc f() { if false { return math.gone_b(1) } }
        |                                   ^^^^^^"
 names "in types, also those that nothing tests" 'proc f(x: Strng, y: [Lst]): {Dct} { return {} }\ntype Many := [Itm]\nproc g() { for n: Nmb in [] { } }\n' \
-"UndefinedIdentError: Strng on line 1 in FILE
+"UndefinedIdentError: Strng (did you mean 'String'?) on line 1 in FILE
   1:11 | proc f(x: Strng, y: [Lst]): {Dct} { return {} }
        |           ^^^^^
-UndefinedIdentError: Lst on line 1 in FILE
+UndefinedIdentError: Lst (did you mean 'List'?) on line 1 in FILE
   1:22 | proc f(x: Strng, y: [Lst]): {Dct} { return {} }
        |                      ^^^
-UndefinedIdentError: Dct on line 1 in FILE
+UndefinedIdentError: Dct (did you mean 'Dict'?) on line 1 in FILE
   1:30 | proc f(x: Strng, y: [Lst]): {Dct} { return {} }
        |                              ^^^
 UndefinedIdentError: Itm on line 2 in FILE
@@ -611,6 +647,22 @@ UndefinedIdentError: Itm on line 2 in FILE
 UndefinedIdentError: Nmb on line 3 in FILE
   3:19 | proc g() { for n: Nmb in [] { } }
        |                   ^^^"
+names "in an interface" 'interface A extends Nmd { alloc a: Agd\n proc f(b: [Bd]): Res }\nemit 5 is Shp\n' \
+"UndefinedIdentError: Nmd on line 1 in FILE
+  1:21 | interface A extends Nmd { alloc a: Agd
+       |                     ^^^
+UndefinedIdentError: Agd on line 1 in FILE
+  1:36 | interface A extends Nmd { alloc a: Agd
+       |                                    ^^^
+UndefinedIdentError: Bd on line 2 in FILE
+  2:13 |  proc f(b: [Bd]): Res }
+       |             ^^
+UndefinedIdentError: Res on line 2 in FILE
+  2:19 |  proc f(b: [Bd]): Res }
+       |                   ^^^
+UndefinedIdentError: Shp on line 3 in FILE
+  3:11 | emit 5 is Shp
+       |           ^^^"
 names "in the types of fields" 'class A { alloc b: B?  alloc c: Ct := 1 }\nclass B { alloc many: [Dg]\n static alloc made: proc(A): Fx }\nproc p() { class D { alloc e: [E]  alloc g: [G] }\n class E { } }\n' \
 "UndefinedIdentError: Ct on line 1 in FILE
   1:33 | class A { alloc b: B?  alloc c: Ct := 1 }
@@ -751,4 +803,4 @@ section "Syntax: the bytecode knows the place of each instruction"
 # tests/places/cases.omg says what can fail where; the other files are looked at for names
 # and operators that do not stand where the bytecode has them.
 assert_eq "cases, the standard library and the toolchain" "all in place" \
-    "$("$OMG_NATIVE" tests/places/places.omg tests/places/cases.omg std/*.omg examples/*.omg src/omg.omg tests/conformance/types.omg 2>&1 | tr -d '\r' | tail -n +2)"
+    "$("$OMG_NATIVE" tests/places/places.omg tests/places/cases.omg std/*.omg examples/*.omg src/omg.omg tests/conformance/types.omg tests/conformance/generators.omg 2>&1 | tr -d '\r' | tail -n +2)"

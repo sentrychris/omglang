@@ -120,6 +120,16 @@ proc strip_omg(path: String): String {
     return path
 }
 
+# What a program on the VM does while one of its tasks waits: src/vm.omg does not name these builtins itself.
+# (`co_ready` by a text: a binary from before it builds this file.)
+vm.vm_use_tasks({
+    make: proc(work, owner) { return co_make(work, owner) },
+    run: proc(co) { return co_run(co) },
+    fail: proc(co, err) { return co_fail(co, err) },
+    value: proc(co) { return co_value(co) },
+    ready: proc(ms) { return call_builtin("co_ready", [ms]) }
+})
+
 # Drop args[0..keep] and return the remaining tail.
 proc args_tail(keep: Int): [String] {
     return args[keep:]
@@ -1611,12 +1621,14 @@ proc covered_args(base: String): [String] {
 # The report. Gives the exit code: `code`, or 1 when less ran than was asked for.
 proc cover_report(code: Int, tests: Bool, show: Proc): Int {
     if length(cover.files) == 0 { return code }
-    alloc [lines, percent] := cover.report(current_dir, tests)
+    # The files are named as the compiler writes them: with "/", on Windows too.
+    alloc here := cc.path_normalize(current_dir)
+    alloc [lines, percent] := cover.report(here, tests)
     for line in lines { show(line) }
     if cover_lcov != "" {
         proc step() {
             alloc h := file_open(cover_lcov, "w")
-            file_write(h, cover.lcov(current_dir, tests))
+            file_write(h, cover.lcov(here, tests))
             file_close(h)
         }
         or_say("write", cover_lcov, step)
@@ -1763,44 +1775,89 @@ proc test_quoted(text: String): String {
 }
 
 # The program that runs the tests of a file, and leaves in `told` how many passed, failed and
-# were skipped. `names`: those that are tests; what the file calls itself is none.
+# were skipped, and behind that the one that runs: a test can end the program, or never end.
+# `names`: those that are tests; what the file calls itself is none.
 proc test_program(test_file: String, names: [String], all: Bool, told: String): String {
     return list_join([
         ";;;omg",
         "import \"std/test\" as test",
         "import " + test_quoted(absolute_normalised(test_file)) + " as it",
-        "alloc r := test.run({" + list_join([name + ": it." + name for name in names], ", ") + "}, \"\", " + all + ")",
-        "alloc h := file_open(" + test_quoted(told) + ", \"w\")",
-        "file_write(h, \"\" + r.passed + \" \" + r.failed + \" \" + r.skipped)",
-        "file_close(h)",
+        "proc tell(r, name) {",
+        "    alloc h := file_open(" + test_quoted(absolute_normalised(told)) + ", \"w\")",
+        "    file_write(h, \"\" + r.passed + \" \" + r.failed + \" \" + r.skipped + \" \" + name)",
+        "    file_close(h)",
+        "}",
+        "alloc r := test.run({" + list_join([name + ": it." + name for name in names], ", ") + "}, \"\", " + all + ", tell)",
+        "tell(r, \"\")",
         "if r.failed > 0 { exit(1) }",
         ""
     ], "\n")
 }
 
-# What the program above has left there: [passed, failed, skipped], or none.
+# What the program above has left there: [passed, failed, skipped, the test that runs or ""], or
+# none. It may be writing just now.
 proc test_counts(told: String): List? {
-    if file_exists(told) == false { return none }
-    alloc text := read_file(told)
-    file_remove(told)
+    alloc text := ""
+    try { text := read_file(told) } except err { return none }
     alloc a := str_find(text, " ")
     alloc b := str_find(text, " ", a + 1)
-    if a < 0 or b < 0 { return none }
-    return [int(text[:a]), int(text[a + 1:b]), int(text[b + 1:])]
+    alloc c := str_find(text, " ", b + 1)
+    if a < 0 or b < 0 or c < 0 { return none }
+    return [int(text[:a]), int(text[a + 1:b]), int(text[b + 1:c]), text[c + 1:]]
 }
 
-# Run a file with tests. `args_for_it`: what omg is started with for it.
-proc test_run_one(runner_cmd: Bool | List, test_file, args_for_it: [String]): Bool {
+# After so many seconds it is said which test runs.
+alloc TEST_IS_LONG := 10
+
+# Start `argv`, and give its exit code, or -1 when one test in it took more than `limit` seconds
+# (0: as long as it likes). `it` is what is said to run where the program leaves no name in `told`.
+proc test_wait(argv: [String], told: String, limit: Int, it: String): Int {
+    alloc p := none
+    try { p := process_start(argv, {}) } except err {
+        # Under node there is only the one that waits.
+        if str_find(err, "Unsupported") < 0 { raise() }
+        return subprocess(argv)
+    }
+    alloc running := none
+    alloc since := clock_ms()
+    alloc said := false
+    loop true {
+        alloc code := process_wait(p.process, 200)
+        if code != none { return code }
+        alloc now := test_counts(told)
+        if now != running {
+            running := now
+            since := clock_ms()
+            said := false
+        }
+        alloc name := now == none or now[3] == "" ? it : now[3]
+        if limit > 0 and clock_ms() - since >= limit * 1000 {
+            process_kill(p.pid, true)
+            process_wait(p.process, 5000)
+            emit "  FAIL  " + name + ": it was not done after " + limit + " s and was stopped (--timeout <seconds>)"
+            return -1
+        }
+        if said == false and clock_ms() - since >= TEST_IS_LONG * 1000 {
+            said := true
+            emit "  ....  " + name + " has been running for " + TEST_IS_LONG + " s"
+        }
+    }
+}
+
+# Run a file with tests, and give the exit code. `args_for_it`: what omg is started with for it.
+proc test_run_one(runner_cmd: Bool | List, test_file, args_for_it: [String], told: String, limit: Int): Int {
     if runner_cmd != false {
-        alloc rc := 1
         try {
-            rc := subprocess(runner_cmd + args_for_it)
+            return test_wait(runner_cmd + args_for_it, told, limit, test_file)
         } except err {
             emit err
-            return false
+            return 1
         }
-        return rc == 0
     }
+    return test_run_here(test_file, args_for_it) ? 0 : 1
+}
+
+proc test_run_here(test_file, args_for_it: [String]): Bool {
     # Where executable_path() is not known it runs in this process.
     alloc whole := length(args_for_it) == 1
     alloc src := ""
@@ -1839,15 +1896,20 @@ proc test_run_one(runner_cmd: Bool | List, test_file, args_for_it: [String]): Bo
     return true
 }
 
-# omg --test [--only TEXT] [--all] [--cover and its options] [path...]
+# omg --test [--only TEXT] [--all] [--timeout SECONDS] [--cover and its options] [path...]
 proc run_tests(given: [String]) {
     alloc covered := false
     alloc only := ""
     alloc all := false
+    alloc limit := 600
     alloc paths := []
     alloc i := 0
     loop i < length(given) {
-        if given[i] == "--all" {
+        if given[i] == "--timeout" and i + 1 < length(given) {
+            i := i + 1
+            try { limit := int(given[i]) } except err { limit := -1 }
+            if limit < 0 { exit_with_error("omg --test: --timeout takes whole seconds, or 0 for no limit, not '" + given[i] + "'") }
+        } elif given[i] == "--all" {
             all := true
         } elif given[i] == "--only" and i + 1 < length(given) {
             i := i + 1
@@ -1857,7 +1919,7 @@ proc run_tests(given: [String]) {
         } elif covered and cover_option(given, i) > 0 {
             i := i + cover_option(given, i) - 1
         } elif given[i][:2] == "--" {
-            exit_with_error("usage: omg --test [--only TEXT] [--all] [--cover [--std] [--lcov <out>] [--at-least <percent>]] [path...]")
+            exit_with_error("usage: omg --test [--only TEXT] [--all] [--timeout <seconds>] [--cover [--std] [--lcov <out>] [--at-least <percent>]] [path...]")
         } else {
             append(paths, given[i])
         }
@@ -1884,17 +1946,26 @@ proc run_tests(given: [String]) {
         if length(names) == 0 and str_find(f, only) < 0 { continue }
         alloc began := time_ms()
         alloc what := length(names) == 0 ? [f] : ["-e", test_program(f, names, all, told)]
-        alloc ok := test_run_one(runner_cmd, f, covered ? covered_args(told) + what : what)
+        alloc code := test_run_one(runner_cmd, f, covered ? covered_args(told) + what : what, told, limit)
+        alloc ok := code == 0
         if covered { cover.add(told) }
         alloc ms := time_ms() - began
         if ms < 0 { ms := 0 }
         total_ms := total_ms + ms
         alloc counts := length(names) == 0 ? none : test_counts(told)
-        if counts == none and length(names) > 0 and ok {
-            emit "  FAIL  the program ended before all of its tests had run: something in it calls exit()"
-            ok := false
-        }
+        if file_exists(told) { file_remove(told) }
         alloc many := ""
+        if counts != none and counts[3] != "" {
+            # The program is not there any more, and this test had not come to its end.
+            ok := false
+            if code >= 0 { emit "  FAIL  " + counts[3] + ": it ended the program, with exit code " + code }
+            counts[1] := counts[1] + 1
+            alloc left := length(names) - counts[0] - counts[1] - counts[2]
+            if left > 0 { emit "        " + left + (left == 1 ? " test" : " tests") + " after it did not run" }
+        } elif counts == none and length(names) > 0 and ok {
+            ok := false
+            emit "  FAIL  " + f + ": the program ended with exit code 0 before its tests began"
+        }
         if counts != none {
             many := counts[0] + counts[1] + counts[2]
             many := "" + many + (many == 1 ? " test, " : " tests, ")
@@ -1937,6 +2008,7 @@ proc usage() {
     emit "  omg --test [path...]                Run the tests in *_test.omg files: procs whose"
     emit "      [--only <text>] [--all]         names begin with test_. Only those with this text"
     emit "                                      in their names; say what passed too"
+    emit "      [--timeout <seconds>]           stop a test that takes longer (600; 0 for never)"
     emit "      [--cover]                       and say which statements no test ran. The"
     emit "                                      options of --cover may follow"
     emit "  omg --compile <in.omg> <out.omgb>   Compile to bytecode (no run)"

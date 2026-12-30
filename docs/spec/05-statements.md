@@ -81,7 +81,7 @@ emit [a, b]                     # [2, 1]
 emit [1, "two"]                 # [1, "two"]
 ```
 
-**[statements.emit-full]** When the disk is full to which the output goes, `emit` and `print` raise a `FileError.Full`. An output that nobody reads any longer, as in `program | head -1`, ends the program without a word: on Linux and macOS by the signal PIPE, on Windows with the exit code 1. To have no output at all is no error.
+**[statements.emit-full]** When the disk is full to which the output goes, `emit` and `print` raise a `FileError.Full`. An output that nobody reads any longer, as in `program | head -1`, ends the program without a word: on Linux and macOS by the signal PIPE, on Windows with the exit code 1. That is also so when whoever started the program has that signal ignored; only a program that itself asks for that, with `signal_action`, goes on. To have no output at all is no error.
 
 Tested with `tests/builtins.sh` and `tests/process.sh`.
 
@@ -150,7 +150,7 @@ loop n > 1 { n := n // 3 }
 emit n                          # 1
 ```
 
-**[statements.for]** `for x in y { }` carries out its block once for each item of a List, each number of a range, each character of a String or each key of a Dict, in their order. Another value is a TypeError. `y` is worked out once.
+**[statements.for]** `for x in y { }` carries out its block once for each item of a List, each number of a range, each character of a String or each key of a Dict, in their order. Another value is a TypeError. `y` is worked out once. For [a generator](06-procs.md) see [procs.generator-for], for an object [classes.op-for].
 
 ```omg
 ;;;omg

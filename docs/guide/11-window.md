@@ -126,8 +126,9 @@ theme uses, light or dark. When the numbers change, call `redraw()` of the widge
 
 ## Give it away
 
-`omg --build shopping.omg shopping` makes one file of it, and `--target windows-x64` one for
-Windows. (When that is started with a double click, an empty terminal opens beside the window.)
+`omg --build --window shopping.omg shopping` makes one file of it, and `--target windows-x64` one for
+Windows. `--window` is for Windows alone: without it an empty terminal opens beside the window when
+the program is started with a double click.
 
 Only the letters are not in that file. On another computer the program takes the fonts that are
 there, and looks a little different with them. To have it the same everywhere, put the folder

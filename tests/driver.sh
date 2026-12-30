@@ -509,9 +509,10 @@ if length(args) > 0 {
 }
 import "lib/shared.omg" as shared
 proc late() { return after }
+alloc by_name := late
 try { emit late() } except err: UndefinedIdentError { emit "not yet" }
 alloc after := [label, shared.count(label), length(args)]
-emit late()
+emit by_name()
 exit(3)
 EOF
 cat > "$MANY/third.omg" <<'EOF'
@@ -558,6 +559,11 @@ if [ -z "$OMG_WINDOWS" ] && [ -z "${OMG_NATIVE_WRAPPED:-}" ]; then
     assert_eq "a link to it is the program whose name that has" '["first", 2, 1, 7, "a"]' "$("$MANY/first" a | grep 7)"
     assert_eq "with the arguments it would have" '["second", 1, 1]' "$("$MANY/second" | tail -n 1)"
 fi
+# One of the programs is a file that another one imports.
+printf 'lib lib/shared.omg\nsecond second.omg\n' > "$MANY/with-lib"
+"$OMG_NATIVE" --build --many "$MANY/with-lib" "$MANY/two" >/dev/null 2>&1
+assert_eq "a program can be what another one imports" "shared begins
+[\"second\", 1, 1]" "$({ "$MANY/two" lib; "$MANY/two" second; } 2>&1 | tr -d '\r' | sed -n '1p;$p')"
 assert_contains "without a name it says which there are" "first, second, third" "$("$MANY/all" 2>&1)"
 assert_exit_code "and that is an error" 1 "$MANY/all" fourth
 "$OMG_NATIVE" --build "$MANY/first.omg" "$MANY/one" >/dev/null 2>&1
@@ -1311,6 +1317,11 @@ assert_eq "--test --only, with those that pass" "  ok    test_tea (N ms)
 ---
 1 test(s): 1 passed, 0 failed (N ms)
 exit code 0" "$(test_procs --test --only tea --all .)"
+# In a folder with a `std` of its own the program that runs the tests takes that one.
+mkdir -p "$TMPDIR_TEST/test_std" && cp -r std "$TMPDIR_TEST/test_std/std"
+printf 'import "std/test" as test\nproc test_sum() { test.eq(1 + 1, 3) }\n' > "$TMPDIR_TEST/test_std/sum_test.omg"
+assert_eq "--test names the places in the test, not those in the library" "1" \
+    "$(cd "$TMPDIR_TEST/test_std" && "$OMG_NATIVE" --test sum_test.omg 2>&1 | grep -c 'File "')"
 assert_contains "--test on the interpreter" "5 test(s): 2 passed, 2 failed, 1 skipped" "$(test_procs --vm --test shop_test.omg)"
 cat > "$TMPDIR_TEST/test_procs/calls_test.omg" <<'EOF'
 ;;;omg
@@ -1336,13 +1347,41 @@ assert_eq "--test: a test that ends the program is not a pass" "  FAIL  test_cou
           File \"ends_test.omg\", line 3, column 26, in test_count
             proc test_count() { test.eq(1, 2) }
                                      ^^
-  FAIL  the program ended before all of its tests had run: something in it calls exit()
-  FAIL  ends_test.omg (N ms)
+  FAIL  test_usage: it ended the program, with exit code 0
+        1 test after it did not run
+  FAIL  ends_test.omg (2 tests, N ms)
 ---
-1 test(s): 0 passed, 1 failed (N ms)
+2 test(s): 0 passed, 2 failed (N ms)
 exit code 1" "$(test_procs --test ends_test.omg)"
 printf ';;;omg\nimport "std/test" as test\nproc test_x() { test.eq(1, 1 }\n' > "$TMPDIR_TEST/test_procs/broken_test.omg"
 assert_contains "--test on a file that is not written correctly" "FAIL  broken_test.omg (" "$(test_procs --test broken_test.omg)"
+
+# A test that ends the program, or never ends, has failed, and it is said which one it was.
+mkdir -p "$TMPDIR_TEST/test_ends"
+cat > "$TMPDIR_TEST/test_ends/exit_test.omg" <<'EOF'
+;;;omg
+import "std/test" as test
+proc test_fails() { test.check(false, "seen") }
+proc test_exits() { exit(0) }
+proc test_never_run() { test.eq(1, 2) }
+EOF
+printf ';;;omg\nproc test_one() { }\nexit(0)\n' > "$TMPDIR_TEST/test_ends/first_test.omg"
+printf ';;;omg\nproc test_good() { }\nproc test_hangs() { loop true { } }\n' > "$TMPDIR_TEST/test_ends/hang_test.omg"
+printf ';;;omg\nloop true { sleep_ms(10) }\n' > "$TMPDIR_TEST/test_ends/old_test.omg"
+assert_eq "--test: a test that ends the program has failed, and one that never ends is stopped" "  FAIL  test_fails: this is not so: seen
+  FAIL  test_exits: it ended the program, with exit code 0
+        1 test after it did not run
+  FAIL  exit_test.omg (2 tests, N ms)
+  FAIL  first_test.omg: the program ended with exit code 0 before its tests began
+  FAIL  first_test.omg (N ms)
+  FAIL  test_hangs: it was not done after 1 s and was stopped (--timeout <seconds>)
+  FAIL  hang_test.omg (2 tests, N ms)
+  FAIL  old_test.omg: it was not done after 1 s and was stopped (--timeout <seconds>)
+  FAIL  old_test.omg (N ms)
+---
+6 test(s): 1 passed, 5 failed (N ms)
+exit code 1" "$(cd "$TMPDIR_TEST/test_ends" && "$OMG_NATIVE" --test --timeout 1 2>&1 | grep -v 'File "\|proc test_fails\|\^' |
+    tr -d '\r' | sed -E 's/[0-9]+ ms/N ms/'; echo "exit code ${PIPESTATUS[0]}")"
 
 # === omg --cover =========================================================
 section "Driver: omg --cover"
@@ -1424,6 +1463,36 @@ omg --cover: 83 percent ran, and 90 were asked for
 exit code 1" "$(cover_here --test --cover --at-least 90 --lcov lines.info)"
 assert_eq "--lcov writes the lines for other programs" "DA:3,0 DA:4,1 DA:5,1 DA:6,1 DA:8,1 DA:9,1 DA:11,0 DA:15,1 DA:17,1 DA:19,1 DA:22,1 LF:11 LH:9 end_of_record" \
     "$(tr -d '\r' < "$TMPDIR_TEST/cover/lines.info" | grep -v '^SF:.*area.omg$' | tr '\n' ' ' | sed 's/ $//')"
+# What the compiler makes of a `yield` and of loops is no statement of the program.
+cat > "$TMPDIR_TEST/cover/generators.omg" <<'EOF'
+;;;omg
+proc up(n) {
+    defer emit "over"
+    for i in 0..n {
+        if i > 5 { yield "many" }
+        yield i
+    }
+    emit "all"
+}
+for x in up(9) {
+    if x == 1 { break }
+}
+emit [y for y in up(1)] + [*up(0)]
+emit 3 in up(2) or up(2).next()
+EOF
+assert_eq "--cover of a program with generators" "over
+all
+over
+all
+over
+[0]
+all
+over
+false
+  ran  statements  file
+  90%       10/11  generators.omg
+                   never ran: 5:20
+exit code 0" "$(cover_here --cover generators.omg)"
 assert_contains "--cover --std tells of the library too" "/std/str.omg" "$(cover_here --cover --std main.omg 0 | tr '\\' '/')"
 assert_eq "--cover of a program that does not compile has no report" "1 exit code 1" \
     "$(printf ';;;omg\nemit (1\n' > "$TMPDIR_TEST/cover/broken.omg"; cover_here --cover broken.omg | grep -c SyntaxError) $(cover_here --cover broken.omg | tail -n 1)"
