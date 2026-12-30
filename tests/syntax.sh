@@ -14,8 +14,7 @@ section "Syntax: malformed programs fail cleanly"
 bad_program() {
     local name="$1" body="$2" want="$3" out rc other
     printf ';;;omg\n%b' "$body" > "$TMPDIR_TEST/bad.omg"
-    out=$("$OMG_NATIVE" "$TMPDIR_TEST/bad.omg" 2>&1 | tr -d '\r')
-    "$OMG_NATIVE" "$TMPDIR_TEST/bad.omg" >/dev/null 2>&1; rc=$?
+    said out "$OMG_NATIVE" "$TMPDIR_TEST/bad.omg"; rc=$?
     case "$out" in
         SyntaxError:*"$want"*)
             if [ "$rc" = 1 ]; then
@@ -27,14 +26,15 @@ bad_program() {
     esac
     # Nothing is written when the program does not compile, and the
     # other commands say the same thing.
-    rm -f "$TMPDIR_TEST/bad.omgb" "$TMPDIR_TEST/bad-built" "$TMPDIR_TEST/bad-built.exe"
-    other=$("$OMG_NATIVE" --compile "$TMPDIR_TEST/bad.omg" "$TMPDIR_TEST/bad.omgb" 2>&1 | tr -d '\r')
+    said other "$OMG_NATIVE" --compile "$TMPDIR_TEST/bad.omg" "$TMPDIR_TEST/bad.omgb"
     if [ "$other" != "$out" ] || [ -f "$TMPDIR_TEST/bad.omgb" ]; then
         fail "$name (--compile says the same and writes nothing)" "$other"
+        rm -f "$TMPDIR_TEST/bad.omgb"
     fi
-    other=$("$OMG_NATIVE" --build "$TMPDIR_TEST/bad.omg" "$TMPDIR_TEST/bad-built" 2>&1 | tr -d '\r')
+    said other "$OMG_NATIVE" --build "$TMPDIR_TEST/bad.omg" "$TMPDIR_TEST/bad-built"
     if [ "$other" != "$out" ] || [ -f "$TMPDIR_TEST/bad-built" ] || [ -f "$TMPDIR_TEST/bad-built.exe" ]; then
         fail "$name (--build says the same and writes nothing)" "$other"
+        rm -f "$TMPDIR_TEST/bad-built" "$TMPDIR_TEST/bad-built.exe"
     fi
 }
 
@@ -323,7 +323,8 @@ section "Syntax: where the error is"
 shown() {
     local name="$1" body="$2" want="$3" out
     printf "$body" > "$TMPDIR_TEST/shown.omg"
-    out=$("$OMG_NATIVE" --check "$TMPDIR_TEST/shown.omg" 2>&1 | tr -d '\r' | sed 's/ in [^ ]*shown\.omg$/ in FILE/')
+    said out "$OMG_NATIVE" --check "$TMPDIR_TEST/shown.omg"
+    out=$(sed 's/ in [^ ]*shown\.omg$/ in FILE/' <<< "$out")
     assert_eq "$name" "$want" "$out"
 }
 
@@ -606,8 +607,10 @@ names() {
     local name="$1" body="$2" want="$3" out way rc
     printf "$body" > "$TMPDIR_TEST/names.omg"
     for way in "" --vm "--build names" "--compile names"; do
-        out=$(cd "$TMPDIR_TEST" && "$OMG_NATIVE" ${way%% *} names.omg ${way#"${way%% *}"} 2>&1); rc=$?
-        out=$(tr -d '\r' <<< "$out" | sed -e 's/ in [^ ]*names\.omg$/ in FILE/' -e 's/ in [^ ]*names_module\.omg$/ in MODULE/')
+        cd "$TMPDIR_TEST" || return
+        said out "$OMG_NATIVE" ${way%% *} names.omg ${way#"${way%% *}"}; rc=$?
+        cd "$REPO_ROOT" || return
+        out=$(sed -e 's/ in [^ ]*names\.omg$/ in FILE/' -e 's/ in [^ ]*names_module\.omg$/ in MODULE/' <<< "$out")
         [ "$rc" = 1 ] || out="$out
 exit $rc"
         [ "$out" = "$want" ] || break

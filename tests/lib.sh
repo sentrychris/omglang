@@ -210,6 +210,21 @@ assert_contains() {
     esac
 }
 
+# `said <variable> <command...>`: runs it, and puts what it says into the variable, errors too, without \r
+# and without the ends of lines at its end. Its exit code is that of the command. `$(command 2>&1 | tr -d '\r')` starts three
+# programs more for that, which take longer than omg does on Windows.
+said() {
+    local said_text="" said_code
+    "${@:2}" > "$TMPDIR_TEST/said" 2>&1
+    said_code=$?
+    # `read` goes to the first byte 0, which a text cannot have in it: then without them all.
+    ! IFS= read -r -d '' said_text < "$TMPDIR_TEST/said" || said_text=$(tr -d '\0' < "$TMPDIR_TEST/said")
+    [[ "$said_text" != *$'\r'* ]] || said_text=${said_text//$'\r'/}
+    while [[ "$said_text" == *$'\n' ]]; do said_text=${said_text%$'\n'}; done
+    printf -v "$1" '%s' "$said_text"
+    return $said_code
+}
+
 # `assert_exit_code <name> <expected> <command...>` — run command, check
 # its exit status.
 assert_exit_code() {
