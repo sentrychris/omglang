@@ -3629,23 +3629,40 @@ proc os_resolve(host, port, passive) {
         host := "0.0.0.0"
     }
     os_wsa_start()
-    alloc hints := os_tmp(64)
-    __memset(hints, 0, 64)
-    if passive {
-        __poke32(hints, 1)                 # AI_PASSIVE
-    }
-    __poke32(hints + 8, 1)                 # SOCK_STREAM
     alloc service := rt_int_to_str(port)
-    alloc cell := os_scratch + 56
-    __poke64(cell, 0)
-    alloc r := os_u32(__wincall4(__import("ws2_32.dll!getaddrinfo"), host + S_DATA, service + S_DATA, hints, cell))
+    alloc e := Errand(rt_errand_new(host, service))
     rt_drop(T_STR, service)
-    os_tmp_free(hints)
-    if r != 0 {
-        os_no_host := r
-        return 0
+    __poke32(e.hints + 8, 1)               # SOCK_STREAM
+    alloc back := 0
+    if rt_co_task != 0 {
+        # Others go on meanwhile, but not for what is an address already: AI_NUMERICHOST.
+        __poke32(e.hints, 4 | passive)
+        os_errand(e)
+        back := e.said == 0 ? 1 : __icall1(rt_co_errand, e)
+        if back < 0 {
+            os_no_host := E_STOPPED
+            return 0
+        }
     }
-    return __peek64(cell)
+    if back == 0 {
+        __poke32(e.hints, passive)         # AI_PASSIVE
+        os_errand(e)
+    }
+    if e.said != 0 { os_no_host := e.said }
+    alloc list := e.said == 0 ? e.list : 0
+    rt_free(e, e.size)
+    return list
+}
+
+# What a thread does with an Errand (coroutines.omg), by way of gen_errand_stub in native-x64.omg. All that
+# it may touch is the Errand.
+proc os_errand(p) {
+    alloc e := Errand(p)
+    e.list := 0
+    e.said := os_u32(__wincall4(__import("ws2_32.dll!getaddrinfo"), e.name, e.service, e.hints, p + Errand.list))
+    # 1 says that it is not the answer to a Question.
+    if e.queue != 0 { __wincall4(__import("kernel32.dll!PostQueuedCompletionStatus"), e.queue, 0, 1, p) }
+    return 0
 }
 
 # The next address in such a list from ai on, IPv4 (want 1) or any other
@@ -4208,12 +4225,20 @@ proc os_udp_open(host, port, icmp) {
     return e != 0 ? e : s
 }
 
-# Send the n bytes at p as one packet: 0, or minus the error code.
-proc os_udp_send(s, host, port, p, n) {
+# Find where a packet is to go, before anything else about it is looked at: others can go on
+# meanwhile. 0, or minus the error code.
+alloc os_udp_there := 0
+
+proc os_udp_find(host, port) {
     alloc res := os_resolve(host, port, 0)
-    if res == 0 {
-        return 0 - os_no_host
-    }
+    if os_udp_there != 0 { __wincall1(__import("ws2_32.dll!freeaddrinfo"), os_udp_there) }
+    os_udp_there := res
+    return res == 0 ? 0 - os_no_host : 0
+}
+
+# Send the n bytes at p there as one packet: 0, or minus the error code.
+proc os_udp_send(s, p, n) {
+    alloc res := os_udp_there
     alloc sa := os_tmp(40)
     __memset(sa, 0, 40)
     __poke32(sa + 32, 28)
@@ -4242,6 +4267,7 @@ proc os_udp_send(s, host, port, p, n) {
     }
     os_tmp_free(sa)
     __wincall1(__import("ws2_32.dll!freeaddrinfo"), res)
+    os_udp_there := 0
     return r
 }
 
@@ -5644,18 +5670,41 @@ proc os_ask(q, events) {
     return 1
 }
 
-# This one waits. 0 when the system cannot say anything about its file.
-proc os_watch(w) {
-    w := Wait(w)
-    w.known := 0
-    if w.sock == 0 { return rt_watch(w) }
+proc os_queue_there() {
     if os_queue == 0 {
         os_queue := __wincall4(__import("kernel32.dll!CreateIoCompletionPort"), -1, 0, 0, 1)
         if os_queue == 0 { os_queue := -1 }
         os_answers := rt_alloc(ANSWERS * 32)
     }
+    return os_queue != -1
+}
+
+# A thread with an Errand (coroutines.omg), which says in the same queue that it is back.
+proc os_errand_way() { return rt_errand }
+
+proc os_errand_out(e) {
+    e := Errand(e)
+    if os_queue_there() == 0 { return 0 }
+    __poke32(e.hints, __peek32(e.hints) & 1)              # now names too
+    e.queue := os_queue
+    alloc thread := __wincall6(__import("kernel32.dll!CreateThread"), 0, 0, __sym("errand"), e, 0, 0)
+    if thread == 0 {
+        e.queue := 0
+        return 0
+    }
+    __wincall1(__import("kernel32.dll!CloseHandle"), thread)
+    return 1
+}
+
+proc os_errand_list_over(list) { return __wincall1(__import("ws2_32.dll!freeaddrinfo"), list) }
+
+# This one waits. 0 when the system cannot say anything about its file.
+proc os_watch(w) {
+    w := Wait(w)
+    w.known := 0
+    if w.sock == 0 { return rt_watch(w) }
     alloc slot := w.fd >> 2
-    if os_queue == -1 or slot < 0 or slot > 4194304 { return rt_watch(w) }
+    if os_queue_there() == 0 or slot < 0 or slot > 4194304 { return rt_watch(w) }
     if slot >= os_known_room {
         alloc room := os_known_room * 2 + 256
         loop room <= slot { room := room * 2 }
@@ -5699,6 +5748,11 @@ proc os_take_answers(ms) {
     alloc i := 0
     loop i < n {
         alloc q := Question(__peek64(os_answers + i * 32 + 8))
+        if __peek64(os_answers + i * 32) != 0 {
+            rt_errand_back(q)
+            i := i + 1
+            continue
+        }
         alloc k := Known(q.known)
         q.open := 0
         if k.slot < 0 {
@@ -5735,7 +5789,7 @@ proc os_take_back(k, q) {
 
 # Wait up to `ms` milliseconds for all of them (below 0: for ever), and tell rt_co_can() of those that can go on.
 proc os_watched(ms) {
-    if os_known_waits == 0 { return rt_watched_all(ms) }
+    if os_known_waits == 0 and rt_errands_n == 0 { return rt_watched_all(ms) }
     alloc until := ms < 0 ? -1 : os_clock_ms() + ms
     alloc seen := os_ctrl != 0 ? __peek64(os_ctrl) : 0
     alloc nap := 1
