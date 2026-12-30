@@ -1,0 +1,574 @@
+;;;omg
+
+# tools/code/git/gutter.omg
+#
+# What is different in a text that is being edited, from what its source control has of it: stripes beside the lines, in the overview and in the
+# small picture, and a look at one change where it is, with buttons to stage it or to take it back.
+#
+#     wb.git.marks.of(model).changes       # [{old, new, inner, from: one of `sources`}, ...] in the order of the text
+#     wb.git.marks.of_editor(e)            # the same for commands: {editor, left, old, changes}, or none
+#
+# A file has two things it can be compared with, as in VS Code: the index, and HEAD where something of it is staged. The stripes of the second are
+# paler, and are only there where the first has none.
+
+import "std/path" as path
+import "../../draw/canvas.omg" as canvas
+import "../../lib/utf8.omg" as utf8
+import "../../ui/core.omg" as core
+import "../../ui/theme.omg" as theme
+import "../../ui/menus.omg" as menus
+import "../base/event.omg" as event
+import "../base/uri.omg" as uris
+import "../base/util.omg" as util
+import "../work/look.omg" as look
+import "../work/tool.omg" as tool
+import "changes.omg" as changes
+import "diff.omg" as diff
+
+alloc OWNER := "scm"
+# what of the settings "scm.diffDecorations..." only changes how the stripes look
+alloc LOOKS := ["", "GutterWidth", "GutterPattern", "GutterVisibility"]
+
+proc kind_of(c: Dict): String { return c.old[0] == c.old[1] ? "added" : (c.new[0] == c.new[1] ? "deleted" : "modified") }
+# The lines of a change as VS Code counts them, from 0: one that only took lines away is at the line above the gap, -1 at the beginning.
+proc first(c: Dict): Int { return c.new[0] == c.new[1] ? c.new[0] - 1 : c.new[0] }
+proc last(c: Dict): Int { return c.new[1] - 1 }
+proc touches(a: Dict, b: Dict): Bool { return a.new[0] <= b.new[1] and b.new[0] <= a.new[1] }
+
+# One text that somebody sees, and what it is compared with.
+class Watch {
+    alloc sources := []                # [{id, label, uri, main, old: model}, ...]
+    alloc changes := []                # those that are shown
+    alloc every := []                  # also those of HEAD that are the same as one of the index
+    alloc editors := []
+    alloc closed := false
+    proc init(marks, m) {
+        core.ids[0] += 1
+        self.id := core.ids[0]
+        self.marks := marks
+        self.wb := marks.wb
+        self.m := m
+        self.on_change := event.Event()
+        self.later := util.Later(self.wb.win, 200, proc() { self.compute() })
+        self.stop := m.on_change.on(proc(e) { return self.later.call() })
+        self.look()
+    }
+    # What there is to compare it with, now.
+    proc look() {
+        alloc wb := self.wb
+        if self.closed { return none }
+        alloc found := []
+        for s in wb.scm.sources {
+            if s.originals == none { continue }
+            alloc fn := s.originals
+            for o in fn(self.m.uri) { append(found, o) }
+        }
+        alloc same := length(found) == length(self.sources)
+        if same { for i, o2 in found { if o2.id != self.sources[i].id or o2.uri != self.sources[i].uri { same := false } } }
+        if same { return none }
+        alloc before := self.sources
+        self.sources := []
+        for o3 in found {
+            alloc old := none
+            try { old := wb.files.open(o3.uri) } except { continue }
+            wb.files.hold(old)
+            append(self.sources, {**o3, old: old, stop: old.on_change.on(proc(e) { return self.compute() })})
+        }
+        let_go(wb, before)
+        return wb.git.versions.get_all([o4.uri for o4 in self.sources], proc() { return self.closed ? none : self.compute() })
+    }
+    proc compute() {
+        self.later.stop()
+        if self.closed { return none }
+        alloc wb := self.wb
+        alloc trim := {"true": true, "false": false}[wb.settings.get("scm.diffDecorationsIgnoreTrimWhitespace") ?? "false"] ?? (wb.settings.get("diffEditor.ignoreTrimWhitespace") != false)
+        alloc shown := []
+        alloc twice := []
+        alloc main := none
+        for s in self.sources {
+            # one that is not in the index has nothing it could be compared with
+            if not wb.git.versions.is_ready(s.uri) or wb.git.versions.is_gone(s.uri) { continue }
+            alloc list := [{**c, from: s} for c in changes.lines(s.old.bytes(), self.m.bytes(), {trim: trim}).changes]
+            if s.main { main := list } elif main != none {
+                for c2 in list {
+                    alloc twin := false
+                    for c3 in main { if c3.new[0] == c2.new[0] and c3.new[1] == c2.new[1] and c3.old[1] - c3.old[0] == c2.old[1] - c2.old[0] and text_of(c3) == text_of(c2) { twin := true } }
+                    append(twin ? twice : shown, c2)
+                }
+                continue
+            }
+            shown := [*shown, *list]
+        }
+        self.changes := ordered(shown)
+        self.every := ordered([*shown, *twice])
+        for e in self.editors { self.dress(e) }
+        self.marks.count()
+        return self.on_change.fire(self)
+    }
+    proc is_shown(c: Dict): Bool { return not has_key(self.marks.hidden, c.from.id) }
+    proc seen(): [Dict] { return [c for c in self.changes if self.is_shown(c)] }
+    # The stripes in one editor.
+    proc dress(e) {
+        alloc s := self.wb.settings
+        alloc where := s.get("scm.diffDecorations") ?? "all"
+        alloc list := []
+        alloc main := [c for c in self.changes if c.from.main]
+        alloc dashed := s.get("scm.diffDecorationsGutterPattern") ?? {}
+        alloc hidden := s.get("scm.diffDecorationsGutterVisibility") == "hover" and not has_key(self.marks.near, e.id)
+        for c2 in where == "none" ? [] : self.seen() {
+            if not c2.from.main {
+                alloc covered := false
+                for c3 in main { if touches(c2, c3) { covered := true } }
+                if covered { continue }
+            }
+            alloc kind := kind_of(c2)
+            alloc pale := c2.from.pale ?? false ? "Secondary" : ""
+            alloc style := {tip: {"added": "Added lines", "modified": "Changed lines", "deleted": "Removed lines"}[kind]}
+            if where in ["all", "gutter"] and not hidden {
+                style.bar := f"editorGutter.{kind}{pale}Background"
+                style.bar_wide := util.between(s.get("scm.diffDecorationsGutterWidth") ?? 3, 1, 5)
+                style.bar_look := kind == "deleted" ? (c2.new[0] == 0 ? "triangle top" : "triangle") : (dashed[kind] ?? false ? "dashed" : "solid")
+            }
+            if where in ["all", "overview"] {
+                style.ruler := f"editorOverviewRuler.{kind}Foreground"
+                style.ruler_lane := "left"
+            }
+            if where in ["all", "minimap"] {
+                style.minimap := f"minimapGutter.{kind}Background"
+                style.minimap_at := "gutter"
+            }
+            alloc a := util.most(0, first(c2))
+            alloc z := util.between(last(c2), a, self.m.line_count() - 1)
+            append(list, {range: [a, 0, z, self.m.line_length(z)], style: style, change: c2})
+        }
+        return e.decorate(OWNER, list)
+    }
+    # The number of the change that comes next, counted among `changes`, or -1. same: one that the line is in counts, too. from: only those of this source.
+    proc find(line: Int, by: Int, same: Bool, from): Int {
+        alloc n := length(self.changes)
+        alloc order := by > 0 ? [i for i in 0..n] : [n - 1 - i for i in 0..n]
+        alloc usable := [k for k in order if self.is_shown(self.changes[k]) and (from == none or self.changes[k].from.id == from)]
+        for k2 in usable {
+            alloc c := self.changes[k2]
+            if by > 0 { if same ? util.most(0, last(c)) >= line : first(c) > line { return k2 } } else { if same ? first(c) <= line : last(c) < line { return k2 } }
+        }
+        return length(usable) == 0 ? -1 : usable[0]
+    }
+    # Those that lie where this one does: of the index and of HEAD.
+    proc around(c: Dict): [Dict] {
+        alloc out := []
+        for s in self.sources { for o in self.every { if o.from.id == s.id and touches(o, c) and self.is_shown(o) {
+            append(out, o)
+            break
+        } } }
+        return out
+    }
+    proc close() {
+        self.closed := true
+        self.stop()
+        self.later.stop()
+        let_go(self.wb, self.sources)
+        self.sources := []
+        return none
+    }
+}
+proc let_go(wb, sources) {
+    for s in sources {
+        s.stop()
+        wb.files.let_go(s.old)
+    }
+    return none
+}
+proc text_of(c: Dict): Bytes { return c.old[1] == c.old[0] ? bytes_repeat(0, 0) : c.from.old.bytes_in([c.old[0], 0, c.old[1] - 1, c.from.old.line_length(c.old[1] - 1)]) }
+proc ordered(list: [Dict]): [Dict] {
+    alloc out := []
+    for c in list {
+        alloc at := length(out)
+        loop at > 0 and (out[at - 1].new[0] > c.new[0] or out[at - 1].new[0] == c.new[0] and out[at - 1].new[1] > c.new[1]) { at -= 1 }
+        if at == length(out) { append(out, c) } else { out := [*out[:at], c, *out[at:]] }
+    }
+    return out
+}
+
+# --- a look at one change ------------------------------------------------------------------------------------------
+
+alloc HEAD := 26
+
+class Peek extends core.Widget {
+    alloc role := "group"
+    alloc clips := true
+    alloc at := -1                     # which of the changes
+    alloc source := ""                 # those of the index, or those of HEAD
+    alloc rows := 0
+    alloc pull := none
+    alloc zone := none
+    alloc closed := false
+    proc init(marks, e, w: Watch) {
+        super.init()
+        self.marks := marks
+        self.wb := marks.wb
+        self.e := e
+        self.w0 := w
+        self.name := "Change"
+        self.view := diff.DiffView(self.wb, {inline: true, trim: false, hides: false, embedded: true, strip: false, ruler: false, signs: false})
+        self.view.a.context.isInEmbeddedEditor := true
+        self.view.b.context.isInEmbeddedEditor := true
+        self.kids := [self.view]
+        self.tools := []
+        self.stop := w.on_change.on(proc(x) { return self.follow() })
+    }
+    proc change(): Dict? { return self.at >= 0 and self.at < length(self.w0.changes) ? self.w0.changes[self.at] : none }
+    # Those of the same source: [their numbers], and which of them this is.
+    proc row_of(): List {
+        alloc list := [i for i, c in self.w0.changes if c.from.id == self.source]
+        for k, i2 in list { if i2 == self.at { return [list, k] } }
+        return [list, 0]
+    }
+    # moves: put the gap there and the caret, not only what is in it.
+    proc show_change(k: Int, moves: Bool) {
+        alloc c := self.w0.changes[k]
+        self.at := k
+        self.source := c.from.id
+        alloc e := self.e
+        if self.view.a.model == none or self.view.a.model.uri != c.from.old.uri { self.view.set_models(c.from.old, self.w0.m) } else { self.view.compute() }
+        self.fill()
+        alloc line := util.most(0, last(c) < 0 ? 0 : last(c))
+        if moves {
+            alloc fits := util.most(1, e.h // e.lines.row_h)
+            alloc size := c.old[1] - c.old[0] + c.new[1] - c.new[0]
+            if self.rows == 0 or self.pulled == false { self.rows := util.most(5, util.least(size + 8, fits // 3)) }
+            alloc how := {line: line, height: self.high(), widget: self, full: true, order: 10}
+            self.zone := e.zones.change([how], self.zone == none ? [] : [self.zone])[0]
+            e.set_selections([[line, 0, line, 0]], "command")
+            e.show_range([line, 0, util.least(line + 1, e.model.line_count() - 1), 0], "near")
+            self.show_gap()
+            self.wb.win.set_focus(e)
+        }
+        # when it has its size
+        self.wb.win.after(0, proc() { return self.closed ? none : self.show_inside(c) })
+        return self.damage()
+    }
+    alloc pulled := false
+    proc high(): Int { return self.rows * self.e.lines.row_h + theme.px(HEAD) + theme.px(2) }
+    # All of the gap has to be seen.
+    proc show_gap() {
+        alloc e := self.e
+        if self.zone == none { return none }
+        alloc y := e.lines.zone_top(self.zone)
+        if y + self.zone.px > e.top + e.h { e.roll_to(util.least(y - e.lines.row_h, y + self.zone.px - e.h)) }
+        return none
+    }
+    proc show_inside(c) {
+        alloc b := self.view.b
+        if b.model == none or b.box == none { return none }
+        for r in self.view.rects() {
+            if r[2].new[0] != c.new[0] or r[2].old[0] != c.old[0] { continue }
+            alloc h := r[1]
+            b.roll_to(h > b.h ? r[0] - b.lines.row_h : r[0] - (b.h - h) // 2)
+        }
+        alloc line := util.between(c.new[0], 0, b.model.line_count() - 1)
+        return b.set_selections([[line, 0, line, 0]], "command")
+    }
+    # The changes are others: what is shown may be gone.
+    proc follow() {
+        if self.closed { return none }
+        if length(self.w0.changes) == 0 or length([c for c in self.w0.changes if c.from.id == self.source]) == 0 { return self.marks.close(self.e) }
+        # while somebody types in it, it stays what it is
+        alloc now := self.w0.find(self.zone == none ? 0 : util.most(0, self.zone.line), 1, true, self.source)
+        if self.has_focus() {
+            if now >= 0 { self.at := now }
+            self.fill()
+            return self.damage()
+        }
+        return now < 0 ? self.marks.close(self.e) : self.show_change(now, now != self.at)
+    }
+    proc has_focus(): Bool {
+        alloc k := self.wb.win.focused
+        loop k != none {
+            if k.id == self.id { return true }
+            k := k.up
+        }
+        return false
+    }
+    # Its buttons.
+    proc fill() {
+        for t in self.tools { t.detach() }
+        alloc c := self.change()
+        if c == none { return none }
+        alloc wb := self.wb
+        alloc more := {originalResource: c.from.uri, originalResourceScheme: uris.scheme(c.from.uri)}
+        self.tools := [tool.Tool({icon: it.icon == "" ? "circle-outline" : it.icon, tip: it.title, run: proc() {
+            # as it is now, also right after a key
+            self.w0.later.now()
+            alloc now := self.closed ? none : self.change()
+            if now == none { return none }
+            wb.commands.run(it.command, {editor: self.e, left: now.from.uri, old: now.from.old, changes: [now]})
+            return self.marks.close(self.e)
+        }}) for it in wb.menus.live("scm/change/title", more)[::-1]]
+        proc key(id, says) {
+            alloc k := wb.keys.label(id)
+            return k == "" ? says : f"{says} ({k})"
+        }
+        append(self.tools, tool.Tool({icon: "arrow-up", tip: key("editor.action.dirtydiff.previous", "Show Previous Change"), run: proc() { self.marks.step(self.e, -1) }}))
+        append(self.tools, tool.Tool({icon: "arrow-down", tip: key("editor.action.dirtydiff.next", "Show Next Change"), run: proc() { self.marks.step(self.e, 1) }}))
+        append(self.tools, tool.Tool({icon: "close", tip: key("closeQuickDiff", "Close"), run: proc() { self.marks.close(self.e) }}))
+        self.kids := [self.view, *self.tools]
+        self.attached()
+        return self.win == none ? none : self.arrange()
+    }
+    proc label(): String {
+        alloc c := self.change()
+        if c == none { return "" }
+        alloc [list, k] := self.row_of()
+        return f"{c.from.label} - {k + 1} of {length(list)} {length(self.w0.changes) > 1 ? "changes" : "change"}"
+    }
+    proc arrange() {
+        alloc top := theme.px(HEAD)
+        alloc x := self.x + self.w - theme.px(6)
+        for i in 0..length(self.tools) {
+            alloc t := self.tools[length(self.tools) - 1 - i]
+            x -= theme.px(24)
+            t.put(x, self.y + (top - theme.px(22)) // 2 + theme.px(1), theme.px(22), theme.px(22))
+        }
+        return self.view.put(self.x, self.y + top + theme.px(1), self.w, util.most(0, self.h - top - theme.px(2)))
+    }
+    proc tall(w: Int): [Int] { return [self.high(), self.high()] }
+    # The lower edge makes it larger, and the words at the top choose what it is compared with.
+    proc pointer(x, y) { return y >= self.y + self.h - theme.px(4) ? "size-v" : (self.on_words(x, y) and length(self.w0.around(self.change())) > 1 ? "hand" : "arrow") }
+    proc on_words(x, y): Bool { return y < self.y + theme.px(HEAD) and x < self.x + self.w - theme.px(24) * length(self.tools) and self.change() != none }
+    proc press(x, y, button, clicks, held) {
+        if button != 1 { return false }
+        if y >= self.y + self.h - theme.px(4) {
+            self.pull := [y, self.rows]
+            return true
+        }
+        if self.on_words(x, y) {
+            alloc list := self.w0.around(self.change())
+            if length(list) > 1 { menus.open_at(self.wb.win, [menus.item(c.from.label, "", proc() { self.turn_to(c.from.id) }) for c in list], x, self.y + theme.px(HEAD)) }
+        }
+        return true
+    }
+    # Compared with the other one: the change that is nearest.
+    proc turn_to(id: String) {
+        if id == self.source { return none }
+        alloc here := self.change()
+        alloc best := -1
+        for i, c in self.w0.changes { if c.from.id == id and (best < 0 or abs(c.new[1] - here.new[1]) < abs(self.w0.changes[best].new[1] - here.new[1])) { best := i } }
+        return best < 0 ? none : self.show_change(best, false)
+    }
+    proc drag(x, y) {
+        if self.pull == none { return none }
+        alloc n := util.between(self.pull[1] + (y - self.pull[0]) // self.e.lines.row_h, 5, 35)
+        if n == self.rows { return none }
+        self.rows := n
+        self.pulled := true
+        self.zone.height := self.high()
+        return self.zone.update()
+    }
+    proc release(x, y, button) {
+        self.pull := none
+        return none
+    }
+    proc wheel(turn, x, y) { return true }
+    proc paint() {
+        alloc c := look.c
+        canvas.fill(self.x, self.y, self.w, self.h, c["peekViewEditor.background"])
+        canvas.fill(self.x, self.y, self.w, theme.px(HEAD), c["peekViewTitle.background"])
+        alloc now := self.change()
+        alloc x := self.x + theme.px(20)
+        alloc name := utf8.cps(path.basename(self.w0.m.path))
+        core.text_in(name, "strong", x, self.y, self.w, theme.px(HEAD), "start", c["peekViewTitleLabel.foreground"])
+        x += core.text_width(name, "strong") + theme.px(8)
+        alloc says := utf8.cps(self.label())
+        core.text_in(says, "small", x, self.y, self.w, theme.px(HEAD), "start", c["peekViewTitleDescription.foreground"])
+        if now != none and length(self.w0.around(now)) > 1 { look.sign("chevron-down", x + core.text_width(says, "small") + theme.px(4), self.y + theme.px(6), theme.px(14), c["peekViewTitleDescription.foreground"]) }
+        return none
+    }
+    proc paint_after() {
+        alloc now := self.change()
+        alloc edge := look.c[now == none ? "peekView.border" : f"editorGutter.{kind_of(now)}Background"]
+        canvas.fill(self.x, self.y, self.w, theme.px(1), edge)
+        canvas.fill(self.x, self.y + self.h - theme.px(1), self.w, theme.px(1), edge)
+        return none
+    }
+    proc close() {
+        self.closed := true
+        self.stop()
+        if self.zone != none and self.e.model != none { self.zone.remove() }
+        return self.view.close()
+    }
+}
+
+# --- all of them ------------------------------------------------------------------------------------------------------
+
+class Marks {
+    alloc watches := {}                # uri -> Watch
+    alloc peeks := {}                  # id of an editor -> the change that is open in it
+    alloc near := {}                   # editors with the pointer beside their lines
+    proc init(wb) {
+        self.wb := wb
+        self.hidden := wb.storage.get("scm.hidden_marks", {})
+        wb.on_editor.on(proc(e) { return self.attach(e) })
+        wb.scm.on_change.on(proc(s) { for _, w in self.watches { w.look() } })
+        wb.git.on_change.on(proc(h) { for _, w in self.watches { w.look() } })
+        wb.files.on_close.on(proc(m) { return self.drop(m.uri) })
+        wb.editors.on_active.on(proc(p) { return self.count() })
+        wb.settings.on_change.on(proc(e) {
+            if e.affects("scm.diffDecorationsIgnoreTrimWhitespace") or e.affects("diffEditor.ignoreTrimWhitespace") { for _, w in self.watches { w.compute() } } elif length([k for k in LOOKS if e.affects("scm.diffDecorations" + k)]) > 0 { for _, w2 in self.watches { for ed in w2.editors { w2.dress(ed) } } }
+        })
+    }
+    proc attach(e) {
+        e.on_model.on(proc(x) { return self.follow(e) })
+        e.on_click.on(proc(h) {
+            if h.part != "stripe" or h.button != 1 or h.taken or h.mark == none or not has_key(h.mark, "change") or self.wb.settings.get("scm.diffDecorationsGutterAction") == "none" { return none }
+            h.taken := true
+            return self.toggle(e, h.mark.change)
+        })
+        e.on_hover.on(proc(h) {
+            if self.wb.settings.get("scm.diffDecorationsGutterVisibility") != "hover" { return none }
+            alloc yes := h != none and h.part in ["glyph", "icon", "number", "side", "stripe", "fold"]
+            if yes == has_key(self.near, e.id) { return none }
+            if yes { self.near[e.id] := true } else { dict_delete(self.near, e.id) }
+            alloc w := e.model == none ? none : self.watches[e.model.uri] ?? none
+            return w == none ? none : w.dress(e)
+        })
+        return none
+    }
+    proc is_for(e): Bool {
+        if e.model == none or uris.to_path(e.model.uri) == "" { return false }
+        # both sides of a comparison show what is different anyway, and in a peek nobody edits
+        return (e.context.isInDiffEditor ?? false) == false and (e.context.isInEmbeddedEditor ?? false) == false
+    }
+    # An editor shows another text.
+    proc follow(e) {
+        self.close(e)
+        for uri, w in self.watches {
+            if length([x for x in w.editors if x.id == e.id]) == 0 { continue }
+            w.editors := [x2 for x2 in w.editors if x2.id != e.id]
+            if length(w.editors) == 0 { self.drop(uri) }
+        }
+        if not self.is_for(e) { return none }
+        alloc uri2 := e.model.uri
+        if not has_key(self.watches, uri2) { self.watches[uri2] := Watch(self, e.model) }
+        append(self.watches[uri2].editors, e)
+        return self.watches[uri2].dress(e)
+    }
+    proc drop(uri: String) {
+        if not has_key(self.watches, uri) { return none }
+        alloc w := self.watches[uri]
+        dict_delete(self.watches, uri)
+        for e in w.editors { self.close(e) }
+        return w.close()
+    }
+    proc of(m) {
+        alloc w := m == none ? none : self.watches[m.uri] ?? none
+        if w != none { w.later.now() }
+        return w
+    }
+    # What the text in an editor is compared with, for commands that work with a part of it.
+    proc of_editor(e) {
+        alloc w := self.of(e.model)
+        if w == none { return none }
+        for s in w.sources { if s.main { return {editor: e, left: s.uri, old: s.old, changes: [c for c in w.changes if c.from.id == s.id], view: none} } }
+        return none
+    }
+    proc count() {
+        alloc e := self.wb.editors.editor()
+        alloc w := e == none or not self.is_for(e) ? none : self.of(e.model)
+        self.wb.context.set("quickDiffDecorationCount", w == none or self.wb.settings.get("scm.diffDecorations") == "none" ? 0 : length(w.seen()))
+        return self.wb.context.set("dirtyDiffVisible", e != none and has_key(self.peeks, e.id))
+    }
+
+    # --- the look at a change ---
+
+    # Which editor is meant: also when the keyboard is in the look itself.
+    proc outer() {
+        alloc k := self.wb.win.focused
+        loop k != none {
+            for _, p in self.peeks { if p.id == k.id { return p.e } }
+            k := k.up
+        }
+        alloc e := self.wb.editor()
+        return e
+    }
+    proc toggle(e, c: Dict) {
+        alloc p := self.peeks[e.id] ?? none
+        alloc now := p == none ? none : p.change()
+        if now != none and now.new[0] == c.new[0] and now.new[1] == c.new[1] { return self.close(e) }
+        alloc w := self.of(e.model)
+        for i, x in w.changes { if x.new[0] == c.new[0] and x.new[1] == c.new[1] and x.from.id == c.from.id { return self.open(e, i) } }
+        return none
+    }
+    proc open(e, i: Int) {
+        alloc w := self.of(e.model)
+        if w == none or i < 0 { return none }
+        if not has_key(self.peeks, e.id) { self.peeks[e.id] := Peek(self, e, w) }
+        self.peeks[e.id].show_change(i, true)
+        return self.count()
+    }
+    # by 1: the next one, -1: the one before. From the one that is open, or from the caret.
+    proc step(e, by: Int) {
+        alloc w := e == none ? none : self.of(e.model)
+        if w == none or length(w.seen()) == 0 { return none }
+        if not has_key(self.peeks, e.id) { return self.open(e, w.find(e.caret()[0], by, true, none)) }
+        alloc [list, k] := self.peeks[e.id].row_of()
+        alloc n := length(list)
+        return n == 0 ? none : self.open(e, list[((k + by) % n + n) % n])
+    }
+    proc close(e) {
+        if not has_key(self.peeks, e.id) { return none }
+        alloc p := self.peeks[e.id]
+        alloc had := p.has_focus()
+        dict_delete(self.peeks, e.id)
+        p.close()
+        if had and e.win != none { self.wb.win.set_focus(e) }
+        return self.count()
+    }
+}
+
+proc start(wb) {
+    alloc c := wb.commands
+    alloc marks := Marks(wb)
+    wb.git.marks := marks
+    proc cmd(id, title, when, fn) { return c.add(id, {title: title, when: when, run: proc(args) { return fn(args) }}) }
+    cmd("editor.action.dirtydiff.next", "Show Next Change", "!textCompareEditorActive", proc(args) { return marks.step(marks.outer(), 1) })
+    cmd("editor.action.dirtydiff.previous", "Show Previous Change", "!textCompareEditorActive", proc(args) { return marks.step(marks.outer(), -1) })
+    cmd("closeQuickDiff", "", "", proc(args) {
+        alloc e := marks.outer()
+        return e == none ? none : marks.close(e)
+    })
+    cmd("toggleQuickDiffWidgetFocus", "", "", proc(args) {
+        alloc e := marks.outer()
+        alloc p := e == none ? none : marks.peeks[e.id] ?? none
+        return p == none ? none : wb.win.set_focus(p.has_focus() ? e : p.view.b)
+    })
+    proc go(by) {
+        alloc e := marks.outer()
+        alloc w := e == none ? none : marks.of(e.model)
+        if w == none or length(w.seen()) == 0 { return none }
+        alloc x := w.changes[w.find(e.caret()[0], by, false, none)]
+        alloc line := util.between(first(x), 0, e.model.line_count() - 1)
+        e.set_selections([[line, 0, line, 0]], "command")
+        return e.show_place([line, 0], "center")
+    }
+    cmd("workbench.action.editor.nextChange", "Go to Next Change", "!textCompareEditorActive && quickDiffDecorationCount != '0'", proc(args) { return go(1) })
+    cmd("workbench.action.editor.previousChange", "Go to Previous Change", "!textCompareEditorActive && quickDiffDecorationCount != '0'", proc(args) { return go(-1) })
+    wb.menus.add("menubar/go", {command: "editor.action.dirtydiff.next", title: "Next Change", group: "7_change_nav@1"})
+    wb.menus.add("menubar/go", {command: "editor.action.dirtydiff.previous", title: "Previous Change", group: "7_change_nav@2"})
+
+    # which stripes are shown at all
+    for i, row in [["git.quickDiffProvider", "Git Local Changes (Working Tree)"], ["git.stagedQuickDiffProvider", "Git Local Changes (Index)"]] {
+        alloc id := row[0]
+        wb.context.set("scm.marks." + id, not has_key(marks.hidden, id))
+        cmd("workbench.scm.action.toggleQuickDiffVisibility." + id, "", "", proc(args) {
+            if has_key(marks.hidden, id) { dict_delete(marks.hidden, id) } else { marks.hidden[id] := true }
+            wb.storage.set("scm.hidden_marks", marks.hidden)
+            wb.context.set("scm.marks." + id, not has_key(marks.hidden, id))
+            for _, w in marks.watches { for e in w.editors { w.dress(e) } }
+            return marks.count()
+        })
+        wb.menus.add("scm/quickDiffDecorations", {command: "workbench.scm.action.toggleQuickDiffVisibility." + id, title: row[1], group: f"0_scm@{i + 1}", checked: "scm.marks." + id})
+    }
+    wb.menus.add("editor/lineNumber/context", {submenu: "scm/quickDiffDecorations", title: "Diff Decorations", group: "9_quickDiffDecorations", when: "config.scm.diffDecorations == 'all' || config.scm.diffDecorations == 'gutter'"})
+    return none
+}
