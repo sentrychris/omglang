@@ -552,12 +552,25 @@ that is 512 MiB, if as many addresses as it takes send bodies at the same time.
 ## Stopping
 
 Ctrl-C, SIGTERM or `app.stop()` end a server in good order: nobody new comes in, connections
-without a request are closed, and requests that have come in, also those that nobody has looked at
-yet, have 10 seconds (`shutdown_timeout_ms`, or `app.stop(ms)`) to be answered. The other side of a
+without a request are closed after half a second, in which one more is still answered, and requests that have come in, also those
+that nobody has looked at yet, have 10 seconds (`shutdown_timeout_ms`, or `app.stop(ms)`) to be answered. The other side of a
 WebSocket is told that the server goes away. Handlers that are still waiting after that time end there, with a
 CancelledError. Then `app.listen()` returns, so that the program can save what it has to.
 A second Ctrl-C, or a second `stop()`, ends it at once. A handler that calls `app.stop()` still gets
 its own answer out.
+
+A new version of the program can take over while the old one runs, without losing a request or turning
+anybody away:
+
+<!-- omg: part -->
+```omg
+alloc app := http.server({listener: workers.listen("0.0.0.0", 8080)})
+app.start()
+workers.copies(proc(i) { app.listen() }, none, {renew: "HUP"})
+```
+
+After `kill -HUP` the program is started again from its file, takes over the socket, and the copies of the old version finish
+what they have begun ([`std/workers`](std/workers.md#copies)). Not on Windows.
 
 ## The log
 

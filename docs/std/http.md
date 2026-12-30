@@ -90,7 +90,7 @@ wait: it holds up everybody for that second. `workers.copies` runs the server on
 | [`Server.listen`](#serverlisten) | Serves until the server is stopped: by `stop`, by Ctrl-C or by SIGTERM. |
 | [`Server.start`](#serverstart) | For programs that do something else as well: `start()` begins to listen, and each `poll(ms)` serves for up to so long. |
 | [`Server.poll`](#serverpoll) | Serves for up to `ms`, see `start`. |
-| [`Server.stop`](#serverstop) | Ends the server in good order: nobody new comes in, connections without a request are closed, and requests that have come in by now have `within_ms` (the option `shutdown_timeout_ms`) to be answered. |
+| [`Server.stop`](#serverstop) | Ends the server in good order: nobody new comes in, and requests that have come in by now have `within_ms` (the option `shutdown_timeout_ms`) to be answered. |
 | [`Server.running`](#serverrunning) | Is it running? |
 | [`Server.port`](#serverport) | The port, which is the real one after `start()` also with the option `port: 0`. |
 | [`Server.respond`](#serverrespond) | The answer to a request whose handler has returned `pending()`. |
@@ -527,6 +527,7 @@ not is a ValueError.
 | --- | --- | --- |
 | `host` | `"127.0.0.1"` | Only this computer. `"0.0.0.0"`: all others as well, `"::"`: by IPv6, too. |
 | `port` | `8080` | 0: one that is free, see `app.port`. |
+| `listener` | `none` | A socket that listens already, in place of `host` and `port`: from `workers.listen` or `net.listen`. |
 | `tls` | `none` | HTTPS: what `tls.server({cert: ..., key: ...})` of `std/tls` gives. |
 | `compress` | `none` | `{gzip: gzip, zstd: zstd}`, the modules: pack answers. See below. |
 | `hosts` | `none` | The names it goes by, `["example.org"]`. Requests for others are a 421. |
@@ -734,9 +735,19 @@ Serves for up to `ms`, see `start`.
 stop(within_ms: Int? := none): Bool
 ```
 
-Ends the server in good order: nobody new comes in, connections without a request are
-closed, and requests that have come in by now have `within_ms` (the option
-`shutdown_timeout_ms`) to be answered. A second call ends it at once.
+Ends the server in good order: nobody new comes in, and requests that have come in by now have
+`within_ms` (the option `shutdown_timeout_ms`) to be answered. Connections that are open
+without a request have half a second for one more, whose answer says that it is the last. So a client that asks at this
+very moment loses nothing. A second call ends it at once.
+
+A server whose listening socket was closed by somebody else stops by itself in the same way. That
+is how `workers.copies` changes the version of a program while it runs:
+
+```omg
+alloc app := http.server({listener: workers.listen("0.0.0.0", 8080)})
+app.start()
+workers.copies(proc(i) { app.listen() }, none, {renew: "HUP"})
+```
 
 ## Server.running
 

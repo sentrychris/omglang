@@ -804,7 +804,7 @@ A web server: pages, files and services for other programs. [More](http.md)
 - [`listen(): Bool`](http.md#serverlisten): Serves until the server is stopped: by `stop`, by Ctrl-C or by SIGTERM.
 - [`start(): Bool`](http.md#serverstart): For programs that do something else as well: `start()` begins to listen, and each `poll(ms)` serves for up to so long.
 - [`poll(ms: Int): Bool`](http.md#serverpoll): Serves for up to `ms`, see `start`.
-- [`stop(within_ms: Int? := none): Bool`](http.md#serverstop): Ends the server in good order: nobody new comes in, connections without a request are closed, and requests that have come in by now have `within_ms` (the option `shutdown_timeout_ms`) to be answered.
+- [`stop(within_ms: Int? := none): Bool`](http.md#serverstop): Ends the server in good order: nobody new comes in, and requests that have come in by now have `within_ms` (the option `shutdown_timeout_ms`) to be answered.
 - [`running(): Bool`](http.md#serverrunning): Is it running?
 - [`port(): Int`](http.md#serverport): The port, which is the real one after `start()` also with the option `port: 0`.
 - [`respond(req: Dict, res: Dict): Bool`](http.md#serverrespond): The answer to a request whose handler has returned `pending()`.
