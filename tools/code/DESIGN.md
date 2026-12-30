@@ -86,6 +86,9 @@ The head of each file says how it is used. In short:
 - `wb.quit_asks`: procs that say what to ask before the window closes. `Page.question(n)`: the same for a tab when that is not about saving.
 - `wb.folders`: the open folders; `set_folders(list)`, `on_folders`. `wb.on_start`: the window is there. `wb.on_quit`; `wb.on_stay`: the user did
   not want to go after all.
+- What the project says about a text (`.editorconfig`, ext/house.omg) is in `model.wishes`, by the names of the settings that it takes the place of:
+  who asks `files.eol`, `files.encoding`, `files.trimTrailingWhitespace` or `files.insertFinalNewline` for a text looks there first. `indent.sizes(e)`
+  does so for the indentation. Programs that format (Prettier, Black ...) are in ext/formatters.omg.
 - `wb.windows` (windows/windows.omg): `open({folders, files: [{uri, selection}]}, {new, here})`, `another(what)`, `recent.add("files", path)`. Each
   window is a program of its own. Another folder in this window is another beginning of the program, so `wb.folders[0]` never changes: keep what
   belongs to a folder in `wb.storage.of_folder`, and pages say what they need to come back in `state()` and `restore()`.
