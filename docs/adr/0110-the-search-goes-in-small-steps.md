@@ -140,3 +140,12 @@ instead of 195, through C 12 instead of 396.
   count for it when a list, dict, closure or cell is made. `tests/memory.sh` does a step
   at every single place where one can be, looks at all values after it, and
   checks that a test of the groups that says yes to all is noticed.
+
+## Known fault
+
+Large blocks that only a circle holds can stay longer than before when a program does little else. The case
+"held only by what holds itself" of `tests/process/segments_test.omg` (60 pieces of shared memory with 20 MB each,
+fewer than 12 may be left) fails on the interpreter in 8 of 12 runs with this change, and in none of 12 without it. Built
+programs passed. The likely reason, not verified: `omg --vm` has the whole compiler and interpreter in memory, a search has to
+look at all of it, and a loop that makes few values gives it too few steps to come to an end.
+`rt_step_owed()` could count the bytes of large blocks as well.
