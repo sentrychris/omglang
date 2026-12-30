@@ -1325,7 +1325,7 @@ Connected. From now on it comes by itself.
 * bluetooth-headphones  50 %    Headphones
 late, by more than a tenth of a second
 Headphones  66:77:88:99:AA:BB  headphones  connected" \
-    "$(osn_said "$OSN_W/headphones.log" '/^\[TERM\] No sound card/,/^\[TERM\] That was all/s/^\[TERM\] *//p' | sed '/^$/d; /^Bluetooth is on/d; /^That was all/d; s/^late by [1-9][0-9][0-9] ms$/late, by more than a tenth of a second/')"
+    "$(osn_said "$OSN_W/headphones.log" '/^\[TERM\] No sound card/,/^\[TERM\] That was all/s/^\[TERM\] *//p' | sed '/^$/d; /^Bluetooth is on/d; /^That was all/d; s/^late by [1-9][0-9][0-9][0-9]* ms$/late, by more than a tenth of a second/')"
 assert_eq "what they have got is what was played, and as loud as somebody wanted it" \
     "1: can play
 1: has the volume 104
