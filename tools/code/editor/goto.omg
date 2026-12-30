@@ -1,0 +1,288 @@
+;;;omg
+
+# tools/code/editor/goto.omg
+#
+# To where something is defined, declared, implemented or used: the commands of VS Code (Go to, Peek, ... to the Side), what they do with several
+# places or none ("editor.gotoLocation.*"), and Ctrl with the mouse, which underlines what leads somewhere and shows what is there.
+#
+#     goto.find(wb, model, place, "definition", proc(places) { ... })
+#     wb.commands.run("editor.action.goToLocations", {uri, at, places, multiple: "peek" | "gotoAndPeek" | "goto", none: "No results", peek: true})
+
+import "../../ui/core.omg" as core
+import "../lang/near.omg" as near
+import "../lang/places.omg" as places
+import "../text/model.omg" as models
+import "message.omg" as message
+import "peek.omg" as peek
+import "std/list" as lists
+
+# what is looked for -> [one, many, the setting for several, the setting for what is done when one is there already]
+alloc KINDS := {
+    definition: ["definition", "definitions", "multipleDefinitions", "alternativeDefinitionCommand"],
+    declaration: ["declaration", "declarations", "multipleDeclarations", "alternativeDeclarationCommand"],
+    type_definition: ["type definition", "type definitions", "multipleTypeDefinitions", "alternativeTypeDefinitionCommand"],
+    implementation: ["implementation", "implementations", "multipleImplementations", "alternativeImplementationCommand"],
+    references: ["references", "references", "multipleReferences", "alternativeReferenceCommand"]
+}
+alloc MOST := 8                        # lines of a definition that Ctrl shows
+
+# All that anybody knows. short: of two references of which one is the definition, only the other. fn is not called when the proc that comes back is.
+proc find(wb, model, p: [Int], kind: String, fn: Proc, short: Bool := false) {
+    proc ask(how, done) { return wb.languages.ask_all(kind, model, {at: p, **how}, proc(answers) {
+        alloc out := []
+        for a in answers { out := [*out, *a] }
+        return done(out)
+    }) }
+    if kind != "references" { return ask({}, fn) }
+    return ask({declaration: true}, proc(all) {
+        if not short or length(all) != 2 { return fn(all) }
+        ask({declaration: false}, proc(rest) { return fn(length(rest) == 1 ? rest : all) })
+        return none
+    })
+}
+proc holds(r: [Int], p: [Int]): Bool { return not models.before(p, [r[0], r[1]]) and not models.before([r[2], r[3]], p) }
+
+# Open a place and show for a moment what was meant.
+proc jump(wb, p: Dict, how: Dict) {
+    alloc r := p.range
+    wb.editors.open(p.uri, {selection: [r[0], r[1], r[0], r[1]], focus: true, preview: true, side: how.side ?? false})
+    alloc e := wb.editors.editor()
+    if e == none or e.model == none or e.model.uri != p.uri { return none }
+    if how.light ?? true {
+        e.decorate("found", [{range: r, style: {background: "editor.symbolHighlightBackground", border: "editor.symbolHighlightBorder"}}])
+        wb.win.after(350, proc() { if e.model != none { e.decorate("found", []) } })
+    }
+    return e
+}
+
+# One command. how: {peek, side, quiet: say nothing when there is nothing, kind, at}
+class Going {
+    alloc running := {}                # commands that lead to others: once is enough
+    alloc stop := none
+    alloc no := 0
+    alloc rest := none                 # {list, at}: more places, for F12 again
+    proc init(wb) { self.wb := wb }
+    proc go(e, how: Dict) {
+        alloc wb := self.wb
+        alloc m := e.model
+        if m == none { return none }
+        alloc p := how.at ?? e.caret()
+        alloc kind := how.kind
+        self.no += 1
+        alloc no := self.no
+        if self.stop != none { self.stop() }
+        self.stop := find(wb, m, p, kind, proc(found) {
+            self.stop := none
+            if self.no != no or e.model == none or e.model.id != m.id or e.caret() != p and not has_key(how, "at") { return none }
+            return self.came(e, how, p, found)
+        }, not (how.peek ?? false))
+        return none
+    }
+    proc came(e, how, p, found) {
+        alloc wb := self.wb
+        alloc names := KINDS[how.kind]
+        alloc list := places.sorted(found)
+        if length(list) == 0 {
+            if how.quiet ?? false { return none }
+            alloc word := near.text_at(wb, e.model, p)
+            return message.show(wb, e, word == "" ? f"No {names[0]} found" : f"No {names[0]} found for '{word}'", p)
+        }
+        # is one there already? Then the other command
+        if length(list) == 1 {
+            alloc here := false
+            for x in found { if x.uri == e.model.uri and holds(x.range, p) { here := true } }
+            alloc other := here ? e.options["gotoLocation." + names[3]] ?? "" : ""
+            if other != "" and not has_key(self.running, other) and wb.commands.has(other) and other != how.id {
+                self.running[how.id] := true
+                self.running[other] := true
+                try { wb.commands.run(other, none) } finally { self.running := {} }
+                return none
+            }
+        }
+        return self.show(e, list, found[0], {multiple: e.options["gotoLocation." + names[2]] ?? "peek", many: names[1], title: names[1], **how, at: p})
+    }
+    # list: sorted. first: the one that whoever knew it named first.
+    proc show(e, list, first, how) {
+        alloc wb := self.wb
+        alloc inside := e.context.isInEmbeddedEditor ?? false
+        alloc several := length(list) > 1
+        alloc look := {many: how.many ?? "locations", title: how.title ?? "Locations", at: how.at, keep: how.peek ?? false}
+        if not inside and ((how.peek ?? false) or several and how.multiple == "peek" and not (how.side ?? false)) { return e.peek.show(list, look) }
+        alloc and_peek := several and how.multiple == "gotoAndPeek"
+        alloc other := jump(wb, first, {side: how.side ?? false, light: not and_peek})
+        if other == none { return none }
+        if and_peek { return other.peek.show(list, {**look, at: [first.range[0], first.range[1]], now: first}) }
+        if several and how.multiple == "goto" {
+            alloc at := 0
+            for i, x in list { if x.uri == first.uri and x.range == first.range { at := i } }
+            self.rest := {list: list, at: at}
+            return self.say_rest(other)
+        }
+        return none
+    }
+    proc say_rest(e) {
+        alloc r := self.rest
+        alloc wb := self.wb
+        wb.context.set("hasSymbols", true)
+        alloc key := wb.keys.label("editor.gotoNextSymbolFromResult")
+        alloc text := f"Symbol {r.at + 1} of {length(r.list)}{key == "" ? "" : f", {key} for next"}"
+        message.show(wb, e, text, e.caret())
+        alloc bag := []
+        # until somebody goes elsewhere
+        append(bag, e.on_cursor.on(proc(ev) { if ev.reason != "command" or self.rest == none or e.model == none or not holds(self.rest.list[self.rest.at].range, e.caret()) { self.forget(bag) } }))
+        append(bag, e.on_model.on(proc(x) { return self.forget(bag) }))
+        return none
+    }
+    proc forget(bag) {
+        for s in bag { s() }
+        self.rest := none
+        return self.wb.context.set("hasSymbols", false)
+    }
+    proc next() {
+        alloc r := self.rest
+        if r == none { return none }
+        alloc at := (r.at + 1) % length(r.list)
+        alloc e := jump(self.wb, r.list[at], {})
+        self.rest := {list: r.list, at: at}
+        return e == none ? none : self.say_rest(e)
+    }
+}
+
+# --- Ctrl and the mouse --------------------------------------------------------------------------
+
+class Pointing {
+    alloc word := none                 # [line, from, to] that is asked about
+    alloc stop := none
+    alloc no := 0
+    proc init(wb, e, going) {
+        self.wb := wb
+        self.e := e
+        self.going := going
+        e.on_hover.on(proc(h) { return self.pointed(h) })
+        e.on_up.on(proc(h) { return self.clicked(h) })
+        for ev in [e.on_scroll, e.on_model, e.on_will_type] { ev.on(proc(x) { return self.clear() }) }
+    }
+    proc keys(): [Int] { return self.e.options.multiCursorModifier == "alt" ? [core.CTRL, core.ALT] : [core.ALT, core.CTRL] }
+    proc wants(h, held: Int): Bool { return h != none and h.part == "text" and h.text == none and held & self.keys()[0] != 0 and self.e.model != none and self.wb.languages.has("definition", self.e.model) }
+    proc clear() {
+        if self.word == none { return none }
+        self.word := none
+        self.no += 1
+        if self.stop != none { self.stop() }
+        self.stop := none
+        self.e.hot_link := false
+        return self.e.model == none ? none : self.e.decorate("goto", [])
+    }
+    proc pointed(h) {
+        alloc e := self.e
+        if e.win == none or e.win.held != none or h == none or not self.wants(h, h.held) { return self.clear() }
+        alloc p := h.place
+        alloc w := near.word_at(self.wb, e.model, p)
+        if w == none { return self.clear() }
+        alloc word := [p[0], w[0], w[1]]
+        if self.word == word { return none }
+        self.clear()
+        self.word := word
+        alloc no := self.no
+        self.stop := find(self.wb, e.model, p, "definition", proc(list) {
+            self.stop := none
+            if self.no != no { return none }
+            if length(list) == 0 { return e.decorate("goto", []) }
+            alloc r := list[0].origin ?? [word[0], word[1], word[0], word[2]]
+            e.hot_link := true
+            e.decorate("goto", [{range: r, style: {underline: "line", color: "editorLink.activeForeground", tip: length(places.sorted(list)) > 1 ? f"Click to show {length(places.sorted(list))} definitions." : self.shown(list[0])}}])
+            return e.hover.renew()
+        })
+        return none
+    }
+    # The lines of a definition, as code.
+    proc shown(p: Dict): String {
+        alloc texts := places.Texts(self.wb)
+        alloc lines := texts.of(p.uri)
+        alloc r := (p.target ?? none) != none ? p.target : p.range
+        if r[0] >= lines.count { return "" }
+        alloc to := r[2]
+        alloc whole := to > r[0]
+        if to - r[0] >= MOST {
+            # until something begins as far left as this
+            alloc first := near.blanks(lines.line(r[0]))
+            to := r[0] + 1
+            loop to < lines.count and to < r[0] + MOST and near.blanks(lines.line(to)) != first { to += 1 }
+        }
+        alloc least := 1 << 30
+        alloc out := []
+        for i in r[0]..core.least_of(to + 1, lines.count) {
+            alloc b := lines.line(i)
+            alloc n := near.blanks(b)
+            if n < length(b) { least := core.least_of(least, n) }
+            append(out, b)
+        }
+        # a name alone says little: all of its line
+        alloc text := list_join([bytes_to_string(b[core.least_of(least, length(b)):]) for b in out], "\n")
+        alloc language := self.wb.languages.language_of(p.uri, "")
+        return text == "" ? "" : f"```{language}\n{text}\n```"
+    }
+    # The button came up where it went down, on the same line and with nothing selected.
+    proc clicked(h) {
+        alloc e := self.e
+        alloc keys := self.keys()
+        alloc middle := h.button == 2 and e.options.mouseMiddleClickAction == "ctrlLeftClick"
+        if h.taken or h.clicks != 1 or h.from.part != "text" or h.from.place[0] != h.place[0] { return none }
+        if not middle and (h.button != 1 or not self.wants(h, h.held) or not self.wants(h.from, h.from.held)) { return none }
+        if length(e.selections) != 1 or e.selections[0][:2] != e.selections[0][2:] { return none }
+        h.taken := true
+        self.clear()
+        if middle { e.set_selections([[*h.place, *h.place]], "mouse") }
+        alloc aside := h.held & keys[1] != 0
+        self.going.go(e, {kind: "definition", id: "", quiet: true, at: h.place, side: aside, peek: not aside and e.options.definitionLinkOpensInPeek and not (e.context.isInEmbeddedEditor ?? false)})
+        return none
+    }
+}
+
+proc start(wb) {
+    peek.start(wb)
+    alloc going := Going(wb)
+    wb.on_editor.on(proc(e) { e.pointing := Pointing(wb, e, going) })
+    proc add(id, title, when, how) {
+        wb.commands.add(id, {title: title, when: when, run: proc(args) {
+            alloc e := wb.editor()
+            return e == none or not has_key(e, "peek") or e.model == none ? none : going.go(e, {**how, id: id})
+        }})
+    }
+    alloc NOT := "!inReferenceSearchEditor && !isInEmbeddedEditor && "
+    add("editor.action.revealDefinition", "Go to Definition", "editorHasDefinitionProvider", {kind: "definition"})
+    add("editor.action.revealDefinitionAside", "Open Definition to the Side", "!isInEmbeddedEditor && editorHasDefinitionProvider", {kind: "definition", side: true})
+    add("editor.action.peekDefinition", "Peek Definition", NOT + "editorHasDefinitionProvider", {kind: "definition", peek: true})
+    add("editor.action.revealDeclaration", "Go to Declaration", "!isInEmbeddedEditor && editorHasDeclarationProvider", {kind: "declaration"})
+    add("editor.action.peekDeclaration", "Peek Declaration", NOT + "editorHasDeclarationProvider", {kind: "declaration", peek: true})
+    add("editor.action.goToTypeDefinition", "Go to Type Definition", "editorHasTypeDefinitionProvider", {kind: "type_definition"})
+    add("editor.action.peekTypeDefinition", "Peek Type Definition", NOT + "editorHasTypeDefinitionProvider", {kind: "type_definition", peek: true})
+    add("editor.action.goToImplementation", "Go to Implementations", "editorHasImplementationProvider", {kind: "implementation"})
+    add("editor.action.peekImplementation", "Peek Implementations", NOT + "editorHasImplementationProvider", {kind: "implementation", peek: true})
+    add("editor.action.goToReferences", "Go to References", NOT + "editorHasReferenceProvider", {kind: "references"})
+    add("editor.action.referenceSearch.trigger", "Peek References", NOT + "editorHasReferenceProvider", {kind: "references", peek: true})
+    # for others: a lens "3 references", an extension
+    proc locations(args, more) {
+        alloc e := wb.editor()
+        if e == none or e.model == none { return none }
+        if has_key(args, "uri") and args.uri != e.model.uri {
+            wb.editors.open(args.uri, {focus: true})
+            e := wb.editor()
+            if e == none { return none }
+        }
+        alloc at := args.at ?? e.caret()
+        alloc list := places.sorted(args.places ?? [])
+        if length(list) == 0 { return message.show(wb, e, args["none"] ?? "No results", at) }
+        return going.show(e, list, args.places[0], {multiple: args.multiple ?? "peek", peek: more or (args.peek ?? false), at: at, many: args.many ?? "locations", title: "Locations"})
+    }
+    wb.commands.add("editor.action.goToLocations", {run: proc(args) { return locations(args, false) }})
+    wb.commands.add("editor.action.peekLocations", {run: proc(args) { return locations(args, true) }})
+    wb.commands.add("editor.gotoNextSymbolFromResult", {title: "", when: "hasSymbols", run: proc(args) { return going.next() }})
+    wb.commands.add("editor.gotoNextSymbolFromResult.cancel", {title: "", when: "hasSymbols", run: proc(args) {
+        going.rest := none
+        wb.context.set("hasSymbols", false)
+        alloc e := wb.editor()
+        return e == none ? none : e.message.hide()
+    }})
+    return none
+}
