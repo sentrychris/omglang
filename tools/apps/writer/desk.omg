@@ -1,0 +1,1362 @@
+;;;omg
+
+# tools/apps/writer/desk.omg: a document that somebody works on
+#
+#     alloc d := desk.Desk(doc)
+#     d.type(utf8.cps("Dear Ada,"))
+#     d.enter()
+#     d.toggle("bold")
+#     d.undo()
+#
+# It has the document, the caret and the selection, the steps to undo, and the pages. Nothing here draws
+# or knows of a window: sheet.omg shows it, menus and buttons call what is here, and so do the tests.
+#
+# `caret` and `anchor` are places (edits.omg); what is between them is selected. `late` says that a caret
+# at the end of a line stands there and not at the beginning of the next one.
+
+import "../../draw/unicode.omg" as unicode
+import "../../lib/utf8.omg" as utf8
+import "../../ui/edit.omg" as words
+import "bring.omg" as bring
+import "contents.omg" as tables_of
+import "edits.omg" as edits
+import "flow.omg" as flow
+import "history.omg" as history
+import "model.omg" as model
+import "places.omg" as places
+import "review.omg" as review
+import "tables.omg" as tables
+
+alloc STEP := 36.0                               # points, how far "further in" goes
+
+class Desk {
+    proc init(doc) {
+        self.on_change := none                   # proc(): something is different, the document or the caret
+        self.me := ""                            # who writes here: the name in comments and suggestions
+        self.clock := proc() { return time_ms() }     # time of day: what goes with it
+        self.set_document(doc)
+    }
+    proc set_document(doc) {
+        self.doc := doc
+        self.steps := history.History()
+        self.layout := flow.Layout(doc)
+        self.caret := edits.start_of_story(doc, "body")
+        self.anchor := self.caret
+        self.late := false
+        self.next := none                        # how the letters that are typed next look: what was chosen without a selection
+        self.held := none                        # {doc, n}: what an input method has not finished yet
+        self.page := 0                           # the page that one looks at: a header is on many
+        self.want_x := none                      # where the caret goes when it moves up and down
+        self.turn := 0
+        self.edition := 0                        # another one for every document that was here
+        self.picked := ""                        # the comment or suggestion that is looked at, see remarks()
+        self.listed := {edition: -1, list: []}
+        self.suggests := has_key(doc.settings, "suggests") and doc.settings.suggests
+        return none
+    }
+
+    # --- changes ---
+
+    # Another document takes the place of this one. Steps of one kind are undone together.
+    proc now(doc, caret, anchor, kind) {
+        alloc was := [self.caret, self.anchor]
+        alloc old := self.doc
+        if self.held != none {
+            # what an input method has not finished stays as it is
+            old := self.held.doc
+            was := [self.held.at, self.held.at]
+            self.held := none
+        }
+        self.doc := doc
+        self.edition += 1
+        self.picked := ""
+        self.caret := caret
+        self.anchor := anchor ?? caret
+        self.late := false
+        self.want_x := none
+        self.steps.did(old, doc, was, [self.caret, self.anchor], kind, clock_ms())
+        self.layout.set(doc)
+        return self.changed()
+    }
+    proc changed() {
+        self.turn += 1
+        if self.on_change != none { self.on_change() }
+        return none
+    }
+    proc undo() { return self.step_to(self.steps.undo(self.doc)) }
+    proc redo() { return self.step_to(self.steps.redo(self.doc)) }
+    proc step_to(r) {
+        if r == none { return false }
+        self.doc := r[0]
+        self.edition += 1
+        self.picked := ""
+        self.next := none
+        self.late := false
+        self.want_x := none
+        self.layout.set(self.doc)
+        self.caret := edits.settled(self.doc, r[1][0])
+        self.anchor := r[1][1].story == self.caret.story ? edits.settled(self.doc, r[1][1]) : self.caret
+        self.changed()
+        return true
+    }
+
+    # --- suggesting ---
+
+    # Who changes something, and when: by the minute, so that what is typed in one go is alike.
+    proc by() { return [self.me, self.clock() // 60_000 * 60_000] }
+    # Without what is between two places, which only gets a mark when it is a suggestion. Gives [doc, a, b], where the
+    # two places are now.
+    proc without(doc, a, b) {
+        if self.suggests { return review.take(doc, a, b, self.by()) }
+        alloc [new, at] := edits.remove(doc, a, b)
+        return [new, at, at]
+    }
+    # The document and the caret when what is selected has made room for something else.
+    proc room_made() {
+        if not self.has_selection() { return [self.doc, self.caret] }
+        alloc [doc, _, at] := self.without(self.doc, self.first(), self.last())
+        return [doc, at]
+    }
+    proc new_looks(l) { return self.suggests ? model.looks({**model.without_id(l), added: self.by()}) : l }
+    proc new_ends() { return self.suggests ? {added: self.by()} : none }
+    # Is what somebody types from now on only suggested? This goes with the document, and is no step to be undone.
+    proc set_suggests(on) {
+        if self.held != none { self.now(self.doc, self.caret, self.anchor, "") }
+        self.steps.pause()
+        self.suggests := on
+        self.doc := model.with_part(self.doc, "settings", model.put(self.doc.settings, "suggests", on ? true : none))
+        # pages do not look different for it
+        self.layout.doc := self.doc
+        return self.changed()
+    }
+
+    # --- comments and suggestions, one after the other ---
+
+    # All there are, see review.remarks().
+    proc remarks() {
+        if self.listed.edition != self.edition { self.listed := {edition: self.edition, list: review.remarks(self.doc)} }
+        return self.listed.list
+    }
+    # The one with this name, or none.
+    proc remark(id) {
+        for r in self.remarks() { if r.id == id { return r } }
+        return none
+    }
+    # The one that is looked at: the one that was chosen, or else the first one that the caret stands in.
+    proc remark_here() {
+        if self.picked != "" { return self.remark(self.picked) }
+        return review.at(self.remarks(), self.first(), self.last())
+    }
+    # Who has suggested the letter at the caret, and who has said something about it, without looking through all of
+    # the text: [[["added", name], ...], [name, ...]]
+    proc marks_here() {
+        alloc a := self.first()
+        alloc p := edits.block(self.doc, a)
+        alloc l := length(p.text) == 0 ? p.mark : model.looks_at(p, a.at < length(p.text) ? a.at : a.at - 1)
+        return [[[k, l[k][0]] for k in ["added", "gone"] if has_key(l, k)], has_key(l, "notes") ? [self.doc.comments[n].who for n in l.notes if has_key(self.doc.comments, n)] : []]
+    }
+    # Its text is selected, so that it is seen.
+    proc go_remark(r) {
+        if r == none or not has_key(self.doc.stories, r.a.story) { return none }
+        # what is in the row that somebody has suggested, or only a place
+        self.anchor := edits.settled(self.doc, r.a)
+        self.caret := self.anchor
+        if r.what != "row" { self.caret := edits.settled(self.doc, r.b) }
+        self.late := true
+        self.next := none
+        self.want_x := none
+        self.steps.pause()
+        self.picked := r.id
+        return self.changed()
+    }
+    # The next one from the caret on, or the one before it; behind the last one follows the first.
+    proc step_remark(by) {
+        alloc list := [r for r in self.remarks() if r.to == ""]
+        alloc n := length(list)
+        if n == 0 { return false }
+        alloc here := self.picked == "" ? none : self.remark(self.picked)
+        alloc at := -1
+        if here != none {
+            for k, r in list { if r.id == here.id or r.id == here.to { at := (int(k) + by + n) % n } }
+        } else {
+            alloc before := review.in_order(self.doc)
+            alloc behind := 0                    # how many begin before the caret
+            loop behind < n and before(list[behind].a, self.first()) { behind += 1 }
+            at := by > 0 ? behind % n : (behind + n - 1) % n
+        }
+        self.go_remark(list[at])
+        return true
+    }
+    # The suggestions that are meant when nobody says which: the one that is looked at, all that the selection touches,
+    # or the one with the caret in it.
+    proc suggestions_here() {
+        alloc here := self.remark_here()
+        if self.picked != "" { return here == none or here.kind == "comment" ? [] : [here] }
+        alloc list := [r for r in self.remarks() if r.kind != "comment"]
+        if self.has_selection() { return [r for r in list if review.touches(r, self.first(), self.last())] }
+        alloc one := review.at(list, self.caret, self.caret)
+        return one == none ? [] : [one]
+    }
+    # Agree to some of them, or refuse them.
+    proc settle(list, yes) {
+        if length(list) == 0 { return none }
+        alloc doc := self.doc
+        alloc at := self.caret
+        for k in 0..length(list) {
+            # from the end, so that the places before stay right
+            alloc s := list[length(list) - 1 - k]
+            if edits.block(doc, edits.settled(doc, s.a)) == none { continue }
+            [doc, at] := review.settle(doc, s, yes)
+        }
+        return self.now(doc, edits.settled(doc, at), none, "")
+    }
+    proc settle_all(yes) {
+        alloc doc := review.settled(self.doc, yes)
+        return self.now(doc, edits.settled(doc, self.caret), none, "")
+    }
+    # The ones that are meant here, and then on to the next suggestion: the same key goes through all of them.
+    proc settle_next(yes) {
+        alloc list := self.suggestions_here()
+        if length(list) == 0 { return false }
+        alloc k := 0
+        for i, r in self.remarks() { if r.id == list[0].id { k := int(i) } }
+        self.settle(list, yes)
+        alloc left := [r for r in self.remarks()[k:] if r.kind != "comment"]
+        # behind the last one follows the first
+        if length(left) == 0 { left := [r for r in self.remarks() if r.kind != "comment"] }
+        if length(left) > 0 { self.go_remark(left[0]) }
+        return true
+    }
+    # Headers have none in other programs, so they have none here.
+    proc can_comment() { return self.caret.story == "body" }
+    proc about_now(short) { return {who: self.me, short: short, when: self.clock() // 1000 * 1000} }
+    # A comment about what is selected, or about the word with the caret. short: the name in a few letters.
+    proc comment(text, short) {
+        if not self.can_comment() { return none }
+        alloc [a, b] := self.has_selection() ? [self.first(), self.last()] : self.word_at(self.caret)
+        alloc [doc, n] := review.with_comment(self.doc, a, b, self.about_now(short), text)
+        self.now(doc, self.caret, self.anchor, "")
+        self.picked := n
+        return self.changed()
+    }
+    proc answer(to, text, short) {
+        alloc [doc, n] := review.with_answer(self.doc, to, self.about_now(short), text)
+        self.now(doc, self.caret, self.anchor, "")
+        self.picked := n
+        return self.changed()
+    }
+    proc set_comment(n, text) { return self.changed_comment(review.with_text(self.doc, n, text), n) }
+    # What is looked at stays that, also when it is an answer to this one.
+    proc set_done(n, on) { return self.changed_comment(review.with_done(self.doc, n, on), self.picked == "" ? n : self.picked) }
+    proc changed_comment(doc, n) {
+        self.now(doc, self.caret, self.anchor, "")
+        self.picked := n
+        return self.changed()
+    }
+    proc no_comment(n) { return self.now(review.without_comment(self.doc, n), self.caret, self.anchor, "") }
+    # The same, with the next comment to look at after it.
+    proc remove_comment(r) {
+        alloc k := 0
+        for i, x in self.remarks() { if x.id == r.id { k := int(i) } }
+        self.no_comment(r.id)
+        alloc left := self.remarks()
+        if length(left) > 0 { self.go_remark(left[k < length(left) ? k : length(left) - 1]) }
+        return none
+    }
+    proc no_comments() {
+        alloc doc := self.doc
+        for n, c in self.doc.comments { if c.to == "" { doc := review.without_comment(doc, n) } }
+        return self.now(doc, self.caret, self.anchor, "")
+    }
+
+    # --- the selection ---
+
+    proc has_selection() { return not edits.same_place(self.caret, self.anchor) }
+    proc first() { return edits.before(self.anchor, self.caret) ? self.anchor : self.caret }
+    proc last() { return edits.before(self.anchor, self.caret) ? self.caret : self.anchor }
+    proc go(at, extend) { return self.go_to({at: at, late: false}, extend) }
+    # r: {at, late}, as places.omg gives them
+    proc go_to(r, extend) {
+        if r == none { return none }
+        if extend and r.at.story != self.anchor.story { return none }
+        if self.held != none { self.now(self.doc, self.caret, self.anchor, "") }
+        self.picked := ""
+        self.caret := r.at
+        self.late := r.late
+        if not extend { self.anchor := r.at }
+        self.next := none
+        self.want_x := none
+        self.steps.pause()
+        if has_key(r, "page") { self.page := r.page }
+        return self.changed()
+    }
+    proc select(a, b) {
+        self.anchor := a
+        self.go_to({at: b, late: true}, true)
+        return none
+    }
+    proc para() { return edits.block(self.doc, self.caret) }
+    # All of the text that the caret is in; in a cell first only what is in that.
+    proc select_all() {
+        if length(self.caret.path) > 1 {
+            alloc cell := self.caret.path[:length(self.caret.path) - 1]
+            alloc blocks := edits.container(self.doc, self.caret.story, self.caret.path)
+            alloc a := edits.place(self.caret.story, edits.first_path(blocks, cell), 0)
+            alloc b := edits.end_of(self.doc, edits.place(self.caret.story, edits.last_path(blocks, cell), 0))
+            if not (edits.same_place(self.first(), a) and edits.same_place(self.last(), b)) { return self.select(a, b) }
+        }
+        return self.select(edits.start_of_story(self.doc, self.caret.story), edits.end_of_story(self.doc, self.caret.story))
+    }
+    # The one picture that is selected, or whatever else stands for itself: {thing, looks, at}, or none.
+    proc thing() {
+        alloc a := self.first()
+        alloc b := self.last()
+        if a.path != b.path or b.at != a.at + 1 { return none }
+        alloc p := edits.block(self.doc, a)
+        if p.text[a.at] != model.THING { return none }
+        alloc l := model.looks_at(p, a.at)
+        if not model.has_thing(l) or not (l.thing.kind in ["picture", "other"]) { return none }
+        return {thing: l.thing, looks: l, at: a}
+    }
+    proc selected_text() { return self.has_selection() ? edits.text_of(self.copied()) : "" }
+    proc copied() { return review.clean(edits.copied(self.doc, self.first(), self.last())) }
+
+    # --- moving ---
+
+    proc left_of(at) {
+        if at.at > 0 { return edits.place(at.story, at.path, unicode.step_back(edits.block(self.doc, at).text, at.at)) }
+        alloc path := edits.last_path_before(self.doc, at.story, at.path)
+        return path == none ? at : edits.end_of(self.doc, edits.place(at.story, path, 0))
+    }
+    proc right_of(at) {
+        alloc text := edits.block(self.doc, at).text
+        if at.at < length(text) { return edits.place(at.story, at.path, unicode.step_on(text, at.at)) }
+        alloc path := edits.next_path(self.doc, at.story, at.path)
+        return path == none ? at : edits.place(at.story, path, 0)
+    }
+    # The start of the word before a place, and the end of the one behind it.
+    proc word_left(at) {
+        if at.at == 0 { return self.left_of(at) }
+        alloc text := edits.block(self.doc, at).text
+        alloc c := at.at
+        loop c > 0 and words.kind_of(text[c - 1]) == 0 { c -= 1 }
+        return edits.place(at.story, at.path, c > 0 ? words.around(text, c - 1, true)[0] : 0)
+    }
+    proc word_right(at) {
+        alloc text := edits.block(self.doc, at).text
+        if at.at >= length(text) { return self.right_of(at) }
+        alloc c := at.at
+        loop c < length(text) and words.kind_of(text[c]) == 0 { c += 1 }
+        return edits.place(at.story, at.path, c < length(text) ? words.around(text, c, true)[1] : length(text))
+    }
+    proc word_at(at) {
+        alloc text := edits.block(self.doc, at).text
+        if length(text) == 0 { return [at, at] }
+        alloc [a, b] := words.around(text, at.at < length(text) ? at.at : length(text) - 1, true)
+        return [edits.place(at.story, at.path, a), edits.place(at.story, at.path, b)]
+    }
+    proc para_at(at) { return [edits.place(at.story, at.path, 0), edits.end_of(self.doc, at)] }
+    # To the beginning of the paragraph, or of the one before.
+    proc para_up(at) {
+        if at.at > 0 { return edits.place(at.story, at.path, 0) }
+        alloc path := edits.last_path_before(self.doc, at.story, at.path)
+        return path == none ? at : edits.place(at.story, path, 0)
+    }
+    proc para_down(at) {
+        alloc path := edits.next_path(self.doc, at.story, at.path)
+        return path == none ? edits.end_of(self.doc, at) : edits.place(at.story, path, 0)
+    }
+    # Where the caret is on the pages: places.caret().
+    proc spot() { return places.caret(self.layout, self.caret, self.page, self.late) }
+    proc line_down(by, extend) {
+        alloc c := self.spot()
+        if c == none { return false }
+        alloc x := self.want_x ?? c.x
+        alloc r := places.down(self.layout, c, by, x)
+        if r == none { r := by > 0 ? places.line_end(c) : places.line_start(c) }
+        self.go_to(r, extend)
+        self.want_x := x
+        return true
+    }
+
+    # --- typing ---
+
+    # How letters look that are typed now.
+    proc looks_now() {
+        alloc a := self.first()
+        alloc p := edits.block(self.doc, a)
+        alloc l := self.has_selection() and a.at < length(p.text) ? model.looks_at(p, a.at) : model.looks_for(p, a.at)
+        l := model.has_thing(l) ? model.PLAIN : model.unmarked(l)
+        return self.next == none ? l : model.looks({**model.without_id(l), **self.next})
+    }
+    # Letters from the keyboard, or text from elsewhere: 10 begins a new paragraph.
+    proc type(cps, kind := "typing") {
+        if length(cps) == 0 { return none }
+        alloc looks := self.new_looks(self.looks_now())
+        alloc [doc, at] := self.room_made()
+        alloc from := 0
+        for i, c in [*cps, 10] {
+            if c != 10 { continue }
+            if i > from { [doc, at] := edits.put_text(doc, at, cps[from:i], looks) }
+            if i < length(cps) { [doc, at] := edits.split(doc, at, self.new_ends()) }
+            from := int(i) + 1
+        }
+        self.now(doc, at, none, kind)
+        if length(cps) == 1 and cps[0] == 32 {
+            self.steps.pause()
+            self.maybe_list()
+        }
+        return none
+    }
+    # "* " and "1. " at the beginning of a paragraph begin a list. This can be undone for itself.
+    proc maybe_list() {
+        alloc p := self.para()
+        alloc n := self.caret.at
+        if n > 4 or n < 2 or model.list_of(self.doc, p) != none or n < length(p.text) and p.text[n - 1] != 32 { return none }
+        alloc s := utf8.encode(p.text[:n])
+        alloc kind := s in ["* ", "- ", "• "] ? "bullets" : s in ["1. ", "1) "] ? "numbers" : ""
+        if kind == "" or not (p.style in ["Normal", "List Paragraph", "Body Text"]) { return none }
+        alloc [doc, _, at] := self.without(self.doc, edits.place(self.caret.story, self.caret.path, 0), self.caret)
+        self.now(doc, at, none, "")
+        return self.set_list(kind)
+    }
+    proc held_text(cps) {
+        if self.held != none {
+            self.doc := self.held.doc
+            self.caret := self.held.at
+            self.anchor := self.caret
+            self.held := none
+        } elif length(cps) > 0 and self.has_selection() { self.erase(self.caret) }
+        self.edition += 1
+        if length(cps) > 0 {
+            alloc [doc, at] := edits.put_text(self.doc, self.caret, cps, self.new_looks(self.looks_now()))
+            self.held := {doc: self.doc, at: self.caret, n: length(cps)}
+            self.doc := doc
+        }
+        self.layout.set(self.doc)
+        return self.changed()
+    }
+    proc enter() {
+        alloc p := self.para()
+        alloc l := model.list_of(self.doc, p)
+        if not self.has_selection() and l != none and length(p.text) == 0 {
+            # an empty line ends a list, or goes one level back
+            if l.level > 0 { return self.move_level(-1) }
+            return self.set_list("none")
+        }
+        alloc [doc, at] := self.room_made()
+        alloc next := self.next
+        [doc, at] := edits.split(doc, at, self.new_ends())
+        self.now(doc, at, none, "")
+        self.next := next
+        return none
+    }
+    proc new_line() { return self.type([model.LINE], "") }
+    # What follows begins on a new page. how: "page" or "column"
+    proc new_page(how := "page") {
+        alloc [doc, at] := self.room_made()
+        # only a paragraph of the text itself can begin a page
+        if at.story != "body" { return none }
+        if length(at.path) > 1 {
+            alloc blocks := doc.stories.body.blocks
+            alloc t := model.with(blocks[at.path[0]], {begins: blocks[at.path[0]].begins})
+            alloc p := {**model.para([], "Normal"), shape: model.shape({breaks: how})}
+            return self.now(edits.splice(doc, "body", [at.path[0] + 1], 0, [p]), edits.place("body", [at.path[0] + 1], 0), none, "")
+        }
+        [doc, at] := edits.split(doc, at, self.new_ends())
+        alloc p := edits.block(doc, at)
+        doc := edits.with_block(doc, at.story, at.path, model.with(p, {shape: model.reshaped(p.shape, {breaks: how})}))
+        return self.now(doc, at, none, "")
+    }
+    proc remove() {
+        if not self.has_selection() { return none }
+        alloc [doc, at] := self.room_made()
+        return self.now(doc, at, none, "")
+    }
+    # Without what is between the caret and a place, or without what is selected.
+    proc erase(to, kind := "erasing") {
+        if self.has_selection() { return self.remove() }
+        if edits.same_place(to, self.caret) or to.story != self.caret.story { return none }
+        # over the edge of a cell or a table the caret only moves
+        if length(to.path) != length(self.caret.path) or to.path[:length(to.path) - 1] != self.caret.path[:length(to.path) - 1] { return self.go(to, false) }
+        if abs(to.path[-1] - self.caret.path[-1]) > 1 { return self.go(to, false) }
+        alloc a := edits.before(to, self.caret) ? to : self.caret
+        alloc b := edits.before(to, self.caret) ? self.caret : to
+        alloc looks := to.path == self.caret.path ? self.looks_now() : none
+        alloc [doc, start, end] := self.without(self.doc, a, b)
+        self.now(doc, a.at == to.at and a.path == to.path ? start : end, none, to.path == self.caret.path ? kind : "")
+        return none
+    }
+    # The Backspace key.
+    proc back(word) {
+        if self.has_selection() { return self.remove() }
+        alloc p := self.para()
+        alloc at := self.caret
+        if at.at > 0 { return self.erase(word ? self.word_left(at) : edits.place(at.story, at.path, p.text[at.at - 1] == model.THING ? at.at - 1 : unicode.erase_from(p.text, at.at))) }
+        # at the beginning of a paragraph first goes what makes it special
+        if model.list_of(self.doc, p) != none { return self.set_list("none") }
+        alloc s := model.shape_of(self.doc, p)
+        if s.breaks != "" { return self.set_shape({breaks: none}) }
+        if s.first > 0 or s.left > 0 and has_key(p.shape, "left") { return self.set_shape({first: none, left: s.first > 0 and has_key(p.shape, "left") ? p.shape.left : none}) }
+        # one section less
+        if p.begins != none and at.path[0] > 0 {
+            return self.now(edits.with_block(self.doc, at.story, at.path, model.with(p, {begins: none})), at, none, "")
+        }
+        return self.erase(self.left_of(at), "")
+    }
+    proc delete(word) {
+        if self.has_selection() { return self.remove() }
+        return self.erase(word ? self.word_right(self.caret) : self.right_of(self.caret))
+    }
+    # Tab: into the next cell, further into a list, or a tab.
+    proc tab(back) {
+        alloc t := edits.table_around(self.doc, self.caret)
+        alloc l := model.list_of(self.doc, self.para())
+        if l != none and (self.caret.at == 0 or self.has_selection()) { return self.move_level(back ? -1 : 1) }
+        if t != none { return self.next_cell(back) }
+        if back { return self.indent(-1) }
+        if self.has_selection() and self.first().path != self.last().path { return self.indent(1) }
+        return self.type([9])
+    }
+    # Blocks from elsewhere in place of the selection.
+    proc put(blocks) {
+        alloc [doc, at] := self.room_made()
+        [doc, at] := self.with_blocks(doc, at, blocks)
+        return self.now(doc, at, none, "")
+    }
+    proc with_blocks(doc, at, blocks) {
+        if self.suggests and length(blocks) > 0 { blocks := review.given(blocks, self.by()) }
+        return edits.put_blocks(doc, at, blocks, self.new_ends())
+    }
+    # Blocks that were copied from this document or from another one.
+    proc put_from(from, blocks) {
+        alloc [doc, at] := self.room_made()
+        [doc, blocks] := bring.over(from, blocks, doc, at.story == "body")
+        [doc, at] := self.with_blocks(doc, at, blocks)
+        return self.now(doc, at, none, "")
+    }
+    # What is selected goes to another place, or a copy of it.
+    proc move_here(to, copy) {
+        alloc a := self.first()
+        alloc b := self.last()
+        if edits.same_place(a, b) or edits.covers(self.doc, a, b, to) and not copy { return none }
+        alloc doc := self.doc
+        alloc blocks := copy or self.suggests ? review.clean(edits.copied(doc, a, b)) : edits.copied(doc, a, b)
+        alloc cells := edits.span(doc, a, b).kind == "cells"
+        if self.suggests { return self.move_suggested(a, b, to, copy, blocks) }
+        if not copy and (to.story != a.story or edits.before(to, a)) { [doc, _] := edits.remove(doc, a, b) }
+        alloc [with, brought] := bring.over(self.doc, blocks, doc, to.story == "body")
+        alloc [new, end] := edits.put_blocks(with, to, brought)
+        alloc start := to
+        if not copy and to.story == a.story and edits.before(b, to) {
+            # it went to a place behind, which moves up when what was there goes
+            [new, _] := edits.remove(new, a, b)
+            if not cells {
+                start := edits.moved_up(to, a, b)
+                end := edits.moved_up(end, a, b)
+            }
+        }
+        start := edits.settled(new, start)
+        end := edits.settled(new, end)
+        return self.now(new, end, edits.before(start, end) ? start : end, "")
+    }
+
+    # The same as a suggestion: it is to go there, and come here. What is further down changes first.
+    proc move_suggested(a, b, to, copy, blocks) {
+        alloc doc := self.doc
+        alloc behind := to.story != a.story or edits.before(b, to) or edits.same_place(b, to)
+        if not copy and not behind { [doc, _, _] := self.without(doc, a, b) }
+        alloc [with, brought] := bring.over(self.doc, blocks, doc, to.story == "body")
+        alloc [new, end] := self.with_blocks(with, to, brought)
+        if not copy and behind {
+            alloc more := none
+            [new, _, more] := self.without(new, a, b)
+            if to.story == a.story and not edits.same_place(b, more) { end := edits.moved_up(end, more, b) }
+        }
+        return self.now(new, edits.settled(new, end), none, "")
+    }
+
+    # --- letters ---
+
+    # The selection, or the paragraph with the caret for what belongs to whole paragraphs.
+    proc range() { return self.has_selection() ? [self.first(), self.last()] : [self.caret, self.caret] }
+    # Changes how letters look. What the styles say already is not said once more.
+    proc set_looks(change) {
+        if not self.has_selection() {
+            self.next := self.next == none ? change : {**self.next, **change}
+            return self.changed()
+        }
+        alloc doc := self.doc
+        alloc a := self.first()
+        alloc b := self.last()
+        alloc out := edits.in_paras(doc, a, b, proc(p, from, to) {
+            alloc n := length(p.text)
+            if from == to and n > 0 { return p }
+            proc new(l) { return leaner(doc, p, edits.keep_thing(l, change), change) }
+            if n == 0 { return model.with(p, {mark: new(p.mark)}) }
+            alloc middle := []
+            for r in model.cut_runs(p.runs, from, to) { middle := model.join_runs(middle, 0, [[r[0], new(r[1])]]) }
+            alloc runs := model.join_runs(model.cut_runs(p.runs, 0, from), from, middle)
+            return model.with(p, {runs: model.join_runs(runs, to, model.cut_runs(p.runs, to, n)), mark: to == n ? new(p.mark) : p.mark})
+        })
+        return self.now(out, self.caret, self.anchor, "")
+    }
+    # Is this so for all letters that are selected, or for the next one?
+    proc all_have(name, value) {
+        if not self.has_selection() { return model.looks_of(self.doc, self.para(), self.looks_now())[name] == value }
+        alloc doc := self.doc
+        alloc r := {some: false, all: true}
+        edits.in_paras(doc, self.first(), self.last(), proc(p, from, to) {
+            for [_, l] in model.cut_runs(p.runs, from, to) {
+                r.some := true
+                if model.looks_of(doc, p, l)[name] != value { r.all := false }
+            }
+            return p
+        })
+        return r.some and r.all
+    }
+    # bold, italic, strike: on or off. under, lift, caps: this kind, or "none".
+    proc toggle(name, value := true) {
+        alloc on := self.all_have(name, value)
+        alloc change := {}
+        change[name] := on ? (type_of(value) == 4 ? "none" : false) : value
+        return self.set_looks(change)
+    }
+    proc plain() {
+        alloc [a, b] := self.range()
+        if not self.has_selection() {
+            [a, b] := self.para_at(self.caret)
+            self.next := none
+        }
+        alloc doc := edits.clear_looks(self.doc, a, b)
+        doc := edits.in_paras(doc, a, b, proc(p, from, to) {
+            alloc kept := {}
+            for k in ["breaks", "rtl"] { if has_key(p.shape, k) { kept[k] := p.shape[k] } }
+            return model.with(p, {shape: model.shape(kept), mark: from == 0 and to == length(p.text) ? model.PLAIN : p.mark})
+        })
+        return self.now(doc, self.caret, self.anchor, "")
+    }
+
+    # --- paragraphs ---
+
+    proc shape() { return model.shape_of(self.doc, edits.block(self.doc, self.first())) }
+    proc set_shape(change) {
+        alloc [a, b] := self.range()
+        return self.now(edits.set_shape(self.doc, a, b, change), self.caret, self.anchor, "")
+    }
+    # fn(p) gives the new paragraph.
+    proc each(fn) {
+        alloc [a, b] := self.range()
+        return self.now(edits.in_paras(self.doc, a, b, proc(p, from, to) { return fn(p) }), self.caret, self.anchor, "")
+    }
+    proc style() { return edits.block(self.doc, self.first()).style }
+    proc set_style(name) {
+        alloc [a, b] := self.range()
+        alloc doc := self.doc
+        self.next := none
+        return self.now(edits.in_paras(doc, a, b, proc(p, from, to) {
+            alloc kept := has_key(p.shape, "breaks") ? model.shape({breaks: p.shape.breaks}) : model.FLAT
+            # what was made large or bold by hand, for all of it, is the business of the style now
+            alloc runs := p.runs
+            if length(runs) == 1 and not model.has_thing(runs[0][1]) {
+                alloc l := {}
+                for k in model.KEPT { if has_key(runs[0][1], k) { l[k] := runs[0][1][k] } }
+                runs := [[runs[0][0], model.looks(l)]]
+            }
+            return model.with(p, {style: name, shape: kept, list: none, runs: runs, mark: length(p.text) == 0 or length(runs) == 1 ? model.PLAIN : p.mark})
+            }), self.caret, self.anchor, "")
+    }
+    # Further in, or back out.
+    proc indent(by) {
+        alloc doc := self.doc
+        if model.list_of(doc, edits.block(doc, self.first())) != none { return self.move_level(by) }
+        return self.each(proc(p) {
+            alloc left := model.shape_of(doc, p).left + by * STEP
+            return model.with(p, {shape: model.reshaped(p.shape, {left: left < 0 ? 0.0 : left})})
+        })
+    }
+
+    # --- lists ---
+
+    # "bullets", "numbers", "none", or "" for none that these two know.
+    proc list_kind() {
+        alloc l := model.list_of(self.doc, edits.block(self.doc, self.first()))
+        if l == none { return "none" }
+        alloc level := self.doc.lists[l.id].levels[l.level]
+        return level.kind == "bullet" ? "bullets" : level.kind == "none" ? "" : "numbers"
+    }
+    proc list_at() { return model.list_of(self.doc, edits.block(self.doc, self.first())) }
+    # The same again takes them out of the list.
+    proc toggle_list(kind) { return self.set_list(self.list_kind() == kind ? "none" : kind) }
+    # kind: one of those above, or levels as model.level() makes them
+    proc set_list(kind) {
+        alloc [a, b] := self.range()
+        alloc doc := self.doc
+        if kind == "none" { return self.now(edits.set_list(doc, a, b, none), self.caret, self.anchor, "") }
+        alloc id := none
+        if type_of(kind) == 4 {
+            # it goes on with the list right above, if that is of the same kind
+            alloc path := edits.last_path_before(doc, a.story, a.path)
+            alloc l := path == none or length(path) != length(a.path) ? none : model.list_of(doc, edits.block(doc, edits.place(a.story, path, 0)))
+            if l != none and (doc.lists[l.id].levels[0].kind == "bullet") == (kind == "bullets") and doc.lists[l.id].levels[0].kind != "none" { id := l.id }
+        }
+        if id == none {
+            alloc list := kind == "bullets" ? model.bullets() : kind == "numbers" ? model.numbers() : model.list(kind)
+            doc := model.with_part(doc, "lists", model.put(doc.lists, list.id, list))
+            id := list.id
+        }
+        return self.now(edits.in_paras(doc, a, b, proc(p, from, to) {
+            alloc was := model.list_of(doc, p)
+            return model.with(p, {list: {id: id, level: was == none ? 0 : was.level}, shape: model.reshaped(p.shape, {left: none, first: none})})
+            }), self.caret, self.anchor, "")
+    }
+    proc move_level(by) {
+        alloc [a, b] := self.range()
+        return self.now(edits.move_level(self.doc, a, b, by), self.caret, self.anchor, "")
+    }
+    # The numbers begin again at n here, or go on with those of before (none).
+    proc number_from(n) {
+        alloc l := self.list_at()
+        if l == none { return none }
+        alloc doc := self.doc
+        alloc old := doc.lists[l.id]
+        alloc at := self.first()
+        alloc id := none
+        if n == none {
+            # the list of the same looks that was there before
+            alloc path := at.path
+            loop path != none and id == none {
+                path := edits.last_path_before(doc, at.story, path)
+                if path != none {
+                    alloc m := model.list_of(doc, edits.block(doc, edits.place(at.story, path, 0)))
+                    if m != none and m.id != l.id and doc.lists[m.id].levels[0].kind == old.levels[0].kind { id := m.id }
+                }
+            }
+            if id == none { return none }
+        } else {
+            alloc levels := old.levels[:]
+            levels[l.level] := {**levels[l.level], start: n}
+            alloc list := model.list(levels)
+            doc := model.with_part(doc, "lists", model.put(doc.lists, list.id, list))
+            id := list.id
+        }
+        # this one and all behind it that were in the same list
+        alloc blocks := edits.container(doc, at.story, at.path)[:]
+        for k in at.path[-1]..length(blocks) {
+            alloc b := blocks[k]
+            if b.kind == "para" and b.list != none and b.list.id == l.id { blocks[k] := model.with(b, {list: {id: id, level: b.list.level}}) }
+        }
+        return self.now(edits.splice(doc, at.story, [*at.path[:length(at.path) - 1], 0], length(blocks), blocks), self.caret, self.anchor, "")
+    }
+
+    # --- tables ---
+
+    proc table() { return edits.table_around(self.doc, self.caret) }
+    # The cells that are selected, or the one with the caret; none outside of a table.
+    proc cells() {
+        alloc t := self.table()
+        if t == none { return none }
+        alloc s := self.has_selection() ? edits.span(self.doc, self.first(), self.last()) : none
+        if s != none and s.kind == "cells" { return s }
+        alloc [x0, x1] := edits.columns_of(t[0].rows[t[2]], t[3])
+        return edits.grown(t[0], {kind: "cells", story: self.caret.story, path: t[1], r0: t[2], c0: x0, r1: t[2] + edits.depth_of(t[0], t[2], t[3]) - 1, c1: x1})
+    }
+    # How wide the text is where the caret stands.
+    proc room() {
+        alloc c := self.spot()
+        if c != none { return c.line.w }
+        alloc s := self.section()
+        return s.w - s.left - s.right
+    }
+    proc put_table(rows, columns) {
+        alloc wide := self.room()
+        alloc t := self.new_rows(tables.make(rows, columns, wide), 0, rows - 1)
+        alloc [doc, at] := self.room_made()
+        alloc p := edits.block(doc, at)
+        alloc path := at.path
+        if length(p.text) == 0 {
+            # an empty paragraph makes room for it, and stands below it from then on
+            alloc begins := p.begins
+            doc := edits.splice(doc, at.story, path, 1, [{**t, begins: begins}, model.with(p, {begins: none})])
+        } elif at.at == length(p.text) {
+            path := edits.up(path, 1)
+            alloc blocks := edits.container(doc, at.story, at.path)
+            if path[-1] < length(blocks) and blocks[path[-1]].kind == "para" { doc := edits.splice(doc, at.story, path, 0, [t]) } else {
+                doc := edits.splice(doc, at.story, at.path, 1, [model.with(p, {ends: self.new_ends()}), t, {**model.para([], "Normal"), ends: p.ends}])
+            }
+        } else {
+            [doc, at] := edits.split(doc, at, self.new_ends())
+            path := at.path
+            doc := edits.splice(doc, at.story, path, 0, [t])
+        }
+        return self.now(doc, edits.place(at.story, [*path, 0, 0, 0], 0), none, "")
+    }
+    # The table with something else: fn(table) gives the new one, or none for no table any more. where: [row, column]
+    # for the caret. over: the selection of cells that this is about, where the caret may be in a table in one of them.
+    proc with_table(fn, where, over := none) {
+        alloc t := over == none ? self.table() : [edits.container(self.doc, over.story, over.path)[over.path[-1]], over.path]
+        if t == none { return none }
+        alloc new := fn(t[0])
+        alloc story := self.caret.story
+        if new == none { return self.without_table(t) }
+        alloc doc := edits.with_block(self.doc, story, t[1], {**new, id: model.number()})
+        alloc at := self.caret
+        if where != none {
+            alloc r := where[0] < length(new.rows) ? where[0] : length(new.rows) - 1
+            alloc c := edits.cell_at(new.rows[r], where[1] < length(new.widths) ? where[1] : length(new.widths) - 1)
+            at := edits.settled(doc, edits.place(story, [*t[1], r, c < 0 ? 0 : c, 0], 0))
+        } else { at := edits.settled(doc, at) }
+        return self.now(doc, at, none, "")
+    }
+    proc no_table() {
+        alloc t := self.table()
+        if t == none { return none }
+        alloc by := self.by()
+        if self.suggests and length([1 for r in t[0].rows if not review.is_mine(r, by)]) > 0 {
+            return self.with_table(proc(own) { return review.rows_gone(own, 0, length(own.rows) - 1, by) }, none)
+        }
+        return self.without_table(t)
+    }
+    # Rows that are new, as a suggestion when it is one.
+    proc new_rows(t, r0, r1) {
+        if not self.suggests { return t }
+        return {**t, rows: [r >= r0 and r <= r1 ? {**row, added: self.by()} : row for r, row in t.rows]}
+    }
+    proc without_table(t) {
+        alloc blocks := edits.container(self.doc, self.caret.story, t[1])
+        alloc k := t[1][-1]
+        alloc put := k + 1 < length(blocks) and blocks[k + 1].kind == "para" and t[0].begins == none ? [] : [{**model.para([], "Normal"), begins: t[0].begins}]
+        alloc doc := edits.splice(self.doc, self.caret.story, t[1], 1, put)
+        return self.now(doc, edits.settled(doc, edits.place(self.caret.story, t[1], 0)), none, "")
+    }
+    proc add_row(below) {
+        alloc s := self.cells()
+        if s == none { return none }
+        alloc r := below ? s.r1 + 1 : s.r0
+        return self.with_table(proc(t) { return self.new_rows(tables.add_rows(t, r, 1, below ? s.r1 : s.r0), r, r) }, [r, s.c0], s)
+    }
+    proc add_column(behind) {
+        alloc s := self.cells()
+        if s == none { return none }
+        alloc x := behind ? s.c1 : s.c0
+        return self.with_table(proc(t) { return tables.add_columns(t, x, 1, behind ? s.c1 - 1 : s.c0, true) }, [s.r0, x], s)
+    }
+    proc remove_rows() {
+        alloc s := self.cells()
+        if s == none { return none }
+        if self.suggests {
+            alloc by := self.by()
+            alloc own := edits.container(self.doc, s.story, s.path)[s.path[-1]].rows[s.r0:s.r1 + 1]
+            if length([1 for r in own if not review.is_mine(r, by)]) > 0 { return self.with_table(proc(t) { return review.rows_gone(t, s.r0, s.r1, by) }, none, s) }
+        }
+        return self.with_table(proc(t) { return tables.remove_rows(t, s.r0, s.r1) }, [s.r0, s.c0], s)
+    }
+    proc remove_columns() {
+        alloc s := self.cells()
+        return s == none ? none : self.with_table(proc(t) { return tables.remove_columns(t, s.c0, s.c1) }, [s.r0, s.c0], s)
+    }
+    proc can_merge() {
+        alloc s := self.has_selection() ? self.cells() : none
+        return s != none and (s.r1 > s.r0 or s.c1 - s.c0 > 1)
+    }
+    proc merge() {
+        alloc s := self.cells()
+        return s == none ? none : self.with_table(proc(t) { return tables.merge(t, s) }, [s.r0, s.c0], s)
+    }
+    proc split_cell(n, high) {
+        alloc t := self.table()
+        if t == none { return none }
+        alloc x := edits.columns_of(t[0].rows[t[2]], t[3])[0]
+        return self.with_table(proc(own) {
+            if tables.is_merged(own, t[2], t[3]) { return tables.unmerge(own, t[2], t[3]) }
+            return high ? tables.split_high(own, t[2], t[3], n) : tables.split_wide(own, t[2], t[3], n)
+            }, [t[2], x])
+    }
+    proc is_merged() {
+        alloc t := self.table()
+        return t != none and tables.is_merged(t[0], t[2], t[3])
+    }
+    # Something of the cells: {shade}, {stand}, {pads}
+    proc set_cells(change) {
+        alloc s := self.cells()
+        if s == none { return none }
+        return self.now(edits.in_cells(self.doc, s, proc(c) { return {**c, **change} }), self.caret, self.anchor, "")
+    }
+    proc set_edges(which, edge) {
+        alloc s := self.cells()
+        if s == none { return none }
+        alloc t := edits.container(self.doc, s.story, s.path)[s.path[-1]]
+        alloc doc := edits.with_block(self.doc, s.story, s.path, {**tables.set_edges(t, s, which, edge), id: model.number()})
+        return self.now(doc, self.caret, self.anchor, "")
+    }
+    # The first rows again on every page that the table goes on to.
+    proc set_heads(on) {
+        alloc s := self.cells()
+        if s == none { return none }
+        return self.with_table(proc(t) {
+            alloc rows := [{**r, head: on and k <= s.r1, id: model.number()} for k, r in t.rows]
+            return model.with(t, {rows: rows})
+            }, none, s)
+    }
+    proc has_heads() {
+        alloc t := self.table()
+        return t != none and t[0].rows[0].head
+    }
+    # Other widths of its columns.
+    proc set_widths(path, story, widths) {
+        alloc t := edits.container(self.doc, story, path)[path[-1]]
+        return self.now(edits.with_block(self.doc, story, path, model.with(t, {widths: widths})), self.caret, self.anchor, "")
+    }
+    proc set_table(change) { return self.with_table(proc(t) { return model.with(t, change) }, none) }
+    proc next_cell(back) {
+        alloc t := self.table()
+        alloc rows := t[0].rows
+        alloc r := t[2]
+        alloc c := t[3]
+        loop true {
+            c += back ? -1 : 1
+            if c < 0 {
+                r -= 1
+                if r < 0 { return none }
+                c := length(rows[r].cells) - 1
+            } elif c >= length(rows[r].cells) {
+                r += 1
+                c := 0
+                if r >= length(rows) {
+                    # behind the last one begins a new row
+                    alloc last := length(rows) - 1
+                    return self.with_table(proc(own) { return self.new_rows(tables.add_rows(own, last + 1, 1, last), last + 1, last + 1) }, [last + 1, 0])
+                }
+            }
+            if rows[r].cells[c].down != 0 { break }
+        }
+        alloc cell := [*t[1], r, c]
+        alloc blocks := rows[r].cells[c].blocks
+        alloc a := edits.place(self.caret.story, edits.first_path(blocks, cell), 0)
+        return self.select(a, edits.end_of(self.doc, edits.place(self.caret.story, edits.last_path(blocks, cell), 0)))
+    }
+    proc select_cells(what) {
+        alloc s := self.cells()
+        if s == none { return none }
+        alloc t := edits.container(self.doc, s.story, s.path)[s.path[-1]]
+        alloc r0 := what == "row" ? s.r0 : 0
+        alloc r1 := what == "row" ? s.r1 : length(t.rows) - 1
+        alloc c0 := what == "column" ? s.c0 : 0
+        alloc c1 := what == "column" ? s.c1 : length(t.widths)
+        return self.select_block(s.story, s.path, t, r0, c0, r1, c1)
+    }
+    proc select_block(story, path, t, r0, c0, r1, c1) {
+        proc end(r, x) {
+            alloc c := edits.cell_at(t.rows[r], x)
+            loop t.rows[r].cells[c].down == 0 and r > 0 {
+                r -= 1
+                c := edits.cell_at(t.rows[r], x)
+            }
+            return [*path, r, c]
+        }
+        alloc a := end(r0, c0)
+        alloc b := end(r1, c1 - 1)
+        alloc blocks := t.rows[b[-2]].cells[b[-1]].blocks
+        alloc from := edits.place(story, edits.first_path(t.rows[a[-2]].cells[a[-1]].blocks, a), 0)
+        return self.select(from, edits.end_of(self.doc, edits.place(story, edits.last_path(blocks, b), 0)))
+    }
+
+    # --- pictures, notes, links, fields ---
+
+    proc put_thing(thing, more := {}) {
+        alloc doc := self.doc
+        alloc at := self.caret
+        alloc looks := {**model.without_id(self.looks_now()), **more}
+        for k in ["link", "thing"] { if has_key(looks, k) { dict_delete(looks, k) } }
+        if self.has_selection() { [doc, _, at] := self.without(doc, self.first(), self.last()) }
+        [doc, at] := edits.put_text(doc, at, [model.THING], self.new_looks(model.looks({**looks, thing: thing})))
+        return self.now(doc, at, none, "")
+    }
+    # A picture from a file: its bytes, their type such as "image/png", and how large it is in points.
+    proc put_picture(bytes, type, w, h, says) {
+        alloc room := self.room()
+        alloc s := self.section()
+        alloc high := s.h - s.top - s.bottom - 24
+        alloc k := 1.0
+        if w > room { k := room / w }
+        if h * k > high { k := high / h }
+        return self.put_thing({kind: "picture", pic: {v: model.number(), bytes: bytes, type: type}, w: w * k, h: h * k, says: says, crop: none, place: none, link: ""})
+    }
+    # The selected picture with something else: {w, h}, {place}, {says}
+    proc set_thing(change) {
+        alloc t := self.thing()
+        if t == none { return none }
+        alloc p := edits.block(self.doc, t.at)
+        alloc l := model.looks({**model.without_id(t.looks), thing: {**t.thing, **change}})
+        alloc n := length(p.text)
+        alloc runs := model.join_runs(model.join_runs(model.cut_runs(p.runs, 0, t.at.at), t.at.at, [[1, l]]), t.at.at + 1, model.cut_runs(p.runs, t.at.at + 1, n))
+        return self.now(edits.with_block(self.doc, t.at.story, t.at.path, model.with(p, {runs: runs})), self.caret, self.anchor, "")
+    }
+    # A footnote, or a note at the end. The caret goes into it.
+    proc put_note(end) {
+        # there are none in headers and in other notes
+        if self.caret.story != "body" { return false }
+        alloc id := f"n{model.number()}"
+        alloc style := end ? "Endnote Text" : "Footnote Text"
+        alloc mark := end ? "Endnote Reference" : "Footnote Reference"
+        alloc number := model.looks({mark: mark, thing: {kind: "field", what: "number", story: id, says: ""}})
+        alloc p := model.new_para([model.THING, 32], [[1, number], [2, model.PLAIN]], has_key(self.doc.styles, style) ? style : "Normal", model.FLAT, none, model.PLAIN)
+        alloc at := self.last()
+        alloc doc := model.with_story(self.doc, model.story(id, "note", [p]))
+        [doc, at] := edits.put_text(doc, at, [model.THING], self.new_looks(model.looks({mark: mark, thing: {kind: "note", story: id, end: end}})))
+        self.now(doc, edits.place(id, [0], 2), none, "")
+        return true
+    }
+    # From a note to its number in the text.
+    proc home_of_note(story) {
+        alloc found := {at: none}
+        self.each_place(proc(at, p) {
+            alloc from := 0
+            for [to, l] in p.runs {
+                if model.has_thing(l) and l.thing.kind == "note" and l.thing.story == story { found.at := edits.place(at.story, at.path, to) }
+                from := to
+            }
+            }, ["body"])
+        return found.at
+    }
+    # Calls fn(place, paragraph) for every paragraph of these stories.
+    proc each_place(fn, stories) {
+        alloc doc := self.doc
+        for s in stories {
+            alloc path := edits.first_path(doc.stories[s].blocks, [])
+            loop path != none {
+                alloc at := edits.place(s, path, 0)
+                fn(at, edits.block(doc, at))
+                path := edits.next_path(doc, s, path)
+            }
+        }
+        return none
+    }
+    proc put_field(what, says) { return self.put_thing({kind: "field", what: what, says: says, code: ""}) }
+    # The link that the caret is in: {to, a, b}, or none.
+    proc link() {
+        alloc p := self.para()
+        alloc i := self.first().at
+        if self.first().path != self.caret.path { return none }
+        proc of(k) {
+            alloc l := model.looks_at(p, k)
+            return has_key(l, "link") ? l.link : ""
+        }
+        alloc at := i < length(p.text) and of(i) != "" ? i : i > 0 and not self.has_selection() and of(i - 1) != "" ? i - 1 : -1
+        if at < 0 or length(p.text) == 0 { return none }
+        alloc to := of(at)
+        alloc a := at
+        loop a > 0 and of(a - 1) == to { a -= 1 }
+        alloc b := at + 1
+        loop b < length(p.text) and of(b) == to { b += 1 }
+        return {to: to, a: edits.place(self.caret.story, self.caret.path, a), b: edits.place(self.caret.story, self.caret.path, b)}
+    }
+    # to: "" takes it away. text: what stands there when nothing is selected.
+    proc set_link(to, text) {
+        alloc l := self.link()
+        if l != none { self.select(l.a, l.b) }
+        if not self.has_selection() {
+            if to == "" { return none }
+            alloc a := self.caret
+            alloc cps := utf8.cps(text == "" ? to : text)
+            alloc [doc, at] := edits.put_text(self.doc, a, cps, self.new_looks(model.looks({**model.without_id(self.looks_now()), mark: "Hyperlink", link: to})))
+            return self.now(doc, at, none, "")
+        }
+        if to == "" {
+            return self.now(edits.change_looks(self.doc, self.first(), self.last(), proc(l) {
+                alloc out := {**model.without_id(l), link: none}
+                if has_key(l, "mark") and l.mark == "Hyperlink" { out.mark := none }
+                return model.looks(out)
+                }), self.caret, self.anchor, "")
+        }
+        alloc marks := self.doc.marks
+        alloc change := {link: to, mark: has_key(marks, "Hyperlink") ? "Hyperlink" : none}
+        return self.now(edits.set_looks(self.doc, self.first(), self.last(), change), self.caret, self.anchor, "")
+    }
+
+    # --- pages ---
+
+    # The section that the caret is in, or the one whose header it is in.
+    proc section() {
+        alloc c := self.caret
+        alloc i := 0
+        if c.story == "body" { i := c.path[0] } else {
+            if self.page < length(self.layout.pages) { return self.doc.sections[self.layout.pages[self.page].section] }
+        }
+        alloc id := self.doc.first
+        for k, b in self.doc.stories.body.blocks {
+            if k > i { break }
+            if b.begins != none and has_key(self.doc.sections, b.begins) { id := b.begins }
+        }
+        return self.doc.sections[id]
+    }
+    # Something else for this section, or for all of the document.
+    proc set_section(change, all) {
+        alloc sections := {**self.doc.sections}
+        alloc own := self.section().id
+        for id in dict_keys(sections) { if all or id == own { sections[id] := fitted({**sections[id], **change}) } }
+        alloc doc := model.with_part(self.doc, "sections", sections)
+        return self.now(doc, self.caret, self.anchor, "")
+    }
+    # A new section begins here. kind: "page" or "here"
+    proc new_section(kind) {
+        if self.caret.story != "body" or length(self.caret.path) > 1 { return false }
+        alloc own := self.section()
+        alloc s := {**own, id: f"S{model.number()}", kind: kind, number: none}
+        if has_key(s, "opening") { dict_delete(s, "opening") }
+        alloc doc := model.with_part(self.doc, "sections", model.put(self.doc.sections, s.id, s))
+        alloc at := self.first()
+        if self.has_selection() { [doc, _, at] := self.without(doc, self.first(), self.last()) }
+        if at.at > 0 or at.path[0] == 0 { [doc, at] := edits.split(doc, at, self.new_ends()) }
+        alloc p := edits.block(doc, at)
+        self.now(edits.with_block(doc, "body", at.path, model.with(p, {begins: s.id})), at, none, "")
+        return true
+    }
+    # Into the header or footer of a page, which is made when there is none. which: "heads" or "feet"
+    proc go_edge(which, page) {
+        self.layout.until(0)
+        if page >= length(self.layout.pages) { page := length(self.layout.pages) - 1 }
+        alloc p := self.layout.pages[page]
+        alloc s := self.doc.sections[p.section]
+        alloc kind := s.other_first and p.start.fresh ? "first" : has_key(s, "other_even") and s.other_even and p.number % 2 == 0 ? "even" : "all"
+        alloc id := s[which][kind]
+        self.page := page
+        if id != "" and has_key(self.doc.stories, id) { return self.go(edits.start_of_story(self.doc, id), false) }
+        id := f"{which == "heads" ? "h" : "f"}{model.number()}"
+        alloc style := which == "heads" ? "Header" : "Footer"
+        alloc doc := model.with_story(self.doc, model.story(id, which == "heads" ? "head" : "foot", [model.para([], has_key(self.doc.styles, style) ? style : "Normal")]))
+        # sections that had none either have it, too, as long as nobody says something else
+        alloc sections := {**doc.sections}
+        for k, v in sections { if v[which][kind] == s[which][kind] {
+            alloc own := {**v[which]}
+            own[kind] := id
+            alloc change := {}
+            change[which] := own
+            sections[k] := {**v, **change}
+        } }
+        doc := model.with_part(doc, "sections", sections)
+        return self.now(doc, edits.place(id, [0], 0), none, "")
+    }
+    # Which header or footer a story is: "heads", "feet", or "" for something else.
+    proc edge_kind(story) {
+        for _, s in self.doc.sections { for which in ["heads", "feet"] { for _, id in s[which] { if id == story { return which } } } }
+        return ""
+    }
+    proc is_edge() { return self.edge_kind(self.caret.story) != "" }
+    # Back to the text of the document.
+    proc leave_edge() {
+        if self.caret.story == "body" { return false }
+        alloc home := self.home_of_note(self.caret.story)
+        if home != none {
+            self.go(home, false)
+            return true
+        }
+        alloc at := edits.start_of_story(self.doc, "body")
+        if self.page < length(self.layout.pages) {
+            alloc p := self.layout.pages[self.page]
+            alloc r := p.blank ? none : places.hit(self.layout, self.page, p.left, p.top, "")
+            if r != none { at := r.at }
+        }
+        self.go(at, false)
+        return true
+    }
+
+    # --- the table of contents ---
+
+    proc put_contents(title) {
+        if self.caret.story != "body" or length(self.caret.path) > 1 { return false }
+        alloc of := {kind: "contents", id: model.number(), code: "TOC \\o \"1-3\" \\h \\z \\u"}
+        alloc list := [{**model.para([], "Normal"), of: of}]
+        if title != "" { list := [model.para(utf8.cps(title), has_key(self.doc.styles, "TOC Heading") ? "TOC Heading" : "Normal"), *list] }
+        alloc doc := self.doc
+        alloc at := self.caret
+        if at.at > 0 { [doc, at] := edits.split(doc, at, self.new_ends()) }
+        alloc p := edits.block(doc, at)
+        list[0] := {**list[0], begins: p.begins}
+        doc := edits.splice(doc, "body", at.path, 1, [*list, model.with(p, {begins: none})])
+        at := edits.place("body", [at.path[0] + length(list)], 0)
+        [doc, at] := self.with_contents(doc, at)
+        self.now(doc, at, none, "")
+        return true
+    }
+    proc has_contents() {
+        for b in self.doc.stories.body.blocks { if b.kind == "para" and b.of != none { return true } }
+        return false
+    }
+    # All tables of contents as the headings and the pages are now. False when that changes nothing.
+    proc renew_contents() {
+        alloc [doc, at] := self.with_contents(self.doc, self.caret)
+        if doc.stories.body.v == self.doc.stories.body.v { return false }
+        self.now(doc, at, none, "")
+        return true
+    }
+    proc with_contents(doc, at) {
+        doc := tables_of.named(doc)
+        # the lines first, and then the numbers again, which may be others now that the lines take room
+        for turn in 0..3 {
+            self.layout.set(doc)
+            alloc blocks := doc.stories.body.blocks
+            alloc out := []
+            alloc different := false
+            alloc k := 0
+            loop k < length(blocks) {
+                alloc b := blocks[k]
+                if b.kind != "para" or b.of == none {
+                    append(out, b)
+                    k += 1
+                    continue
+                }
+                alloc end := k
+                loop end < length(blocks) and blocks[end].kind == "para" and blocks[end].of != none and blocks[end].of.id == b.of.id { end += 1 }
+                alloc list := tables_of.made(self.layout, b.of)
+                if tables_of.same(list, blocks[k:end]) { list := blocks[k:end] } else {
+                    different := true
+                    list[0] := {**list[0], begins: b.begins}
+                    if at.story == "body" and at.path[0] >= end { at := {**at, path: [at.path[0] + length(list) - (end - k), *at.path[1:]]} }
+                }
+                for one in list { append(out, one) }
+                k := end
+            }
+            if not different { break }
+            doc := model.with_blocks(doc, "body", out)
+        }
+        return [doc, edits.settled(doc, at)]
+    }
+
+    # --- styles ---
+
+    # Another style of paragraphs, or a new one.
+    proc put_style(s) { return self.now(model.with_part(self.doc, "styles", model.put(self.doc.styles, s.name, s)), self.caret, self.anchor, "") }
+    # The style looks like the paragraph with the caret from now on, and so do all others that have it.
+    proc style_from_here(name) {
+        alloc p := edits.block(self.doc, self.first())
+        alloc s := self.doc.styles[name]
+        alloc looks := model.without_id(model.looks_of(self.doc, p, self.looks_now()))
+        alloc shape := model.without_id(model.shape_of(self.doc, p))
+        alloc base := model.looks_in({**self.doc, found: {}}, s.based, model.PLAIN)
+        alloc under := model.said_by(self.doc.styles, s.based, "shape", self.doc.base.shape)
+        alloc own := {}
+        for k in ["font", "size", "bold", "italic", "under", "strike", "color", "back", "caps", "space"] { if looks[k] != base[k] { own[k] := looks[k] } }
+        alloc room := {}
+        for k, v in shape { if k != "breaks" and k != "level" and (not has_key(under, k) or under[k] != v) { room[k] := v } }
+        if has_key(s.shape, "level") { room.level := s.shape.level }
+        alloc doc := model.with_part(self.doc, "styles", model.put(self.doc.styles, name, {**s, looks: model.looks(own), shape: model.shape(room), list: p.list ?? s.list}))
+        self.next := none
+        # what is said by hand here is in the style now
+        doc := edits.with_block(doc, self.first().story, self.first().path, model.with(p, {shape: has_key(p.shape, "breaks") ? model.shape({breaks: p.shape.breaks}) : model.FLAT, list: none,
+            runs: [[n, model.has_thing(l) or has_key(l, "link") ? l : model.looks({k: l[k] for k in ["notes", "added", "gone"] if has_key(l, k)})] for [n, l] in p.runs], mark: model.PLAIN}))
+        return self.now(doc, self.caret, self.anchor, "")
+    }
+
+    # --- looking for a text ---
+
+    # Every place where it stands: [[from, to], ...], in the text, then in headers and notes. What somebody has
+    # suggested to take away is not looked at: what stands around it counts as together.
+    proc find(text, exact, whole) {
+        alloc out := []
+        alloc want := exact ? utf8.cps(text) : [unicode.small(c) for c in utf8.cps(text)]
+        alloc n := length(want)
+        if n == 0 { return out }
+        alloc stories := ["body", *[s for s in dict_keys(self.doc.stories) if s != "body" and self.is_used(s)]]
+        self.each_place(proc(at, p) {
+            alloc text := model.text_left(p)
+            alloc left := length(text) == length(p.text) ? none : [k for k in 0..length(p.text) if not has_key(model.looks_at(p, k), "gone")]
+            if not exact { text := [unicode.small(c) for c in text] }
+            alloc i := 0
+            loop i + n <= length(text) {
+                if text[i] == want[0] and text[i:i + n] == want and (not whole or is_word(text, i, i + n)) {
+                    alloc [from, to] := left == none ? [i, i + n] : [left[i], left[i + n - 1] + 1]
+                    append(out, [edits.place(at.story, at.path, from), edits.place(at.story, at.path, to)])
+                    i += n
+                } else { i += 1 }
+            }
+            }, stories)
+        return out
+    }
+    # Is this story shown anywhere? Those of notes that were deleted stay for "Undo".
+    proc is_used(story) { return self.edge_kind(story) != "" or has_key(self.layout.notes, story) }
+    # All places of find() with another text, as one step. Gives how many.
+    proc replace(list, text) {
+        alloc doc := self.doc
+        alloc cps := utf8.cps(text)
+        # from the end, so that the places before stay right
+        for k in 0..length(list) {
+            alloc [a, b] := list[length(list) - 1 - k]
+            alloc looks := model.looks_at(edits.block(doc, a), a.at)
+            if model.has_thing(looks) { looks := model.PLAIN }
+            alloc at := none
+            [doc, _, at] := self.without(doc, a, b)
+            [doc, at] := edits.put_text(doc, at, cps, self.new_looks(model.unmarked(looks)))
+        }
+        if length(list) > 0 { self.now(doc, edits.settled(doc, self.caret), none, "") }
+        return length(list)
+    }
+
+    # --- about it ---
+
+    # {words, letters, spaces, paras, pages}: of what is selected, or of all of the text with its notes.
+    proc count() {
+        alloc r := {words: 0, letters: 0, spaces: 0, paras: 0, pages: length(self.layout.all())}
+        proc add(cps) {
+            alloc i := 0
+            for c in cps { if c >= 32 and c != model.THING {
+                r.letters += 1
+                if c == 32 or c == 0xA0 { r.spaces += 1 }
+            } }
+            alloc last := -1
+            loop i < length(cps) {
+                if words.kind_of(cps[i]) == 1 {
+                    alloc [_, b] := words.around(cps, i, true)
+                    r.words += 1
+                    i := b > i ? b : i + 1
+                } else { i += 1 }
+            }
+            if length(cps) > 0 { r.paras += 1 }
+            return none
+        }
+        if self.has_selection() { model.each_para(self.copied(), proc(p) { return add(p.text) }) } else {
+            # what somebody has suggested to leave out does not count
+            alloc stories := ["body", *dict_keys(self.layout.notes)]
+            self.each_place(proc(at, p) { return add(model.text_left(p)) }, [s for s in stories if has_key(self.doc.stories, s)])
+        }
+        return r
+    }
+    proc set_about(about) { return self.now(model.with_part(self.doc, "about", about), self.caret, self.anchor, "") }
+    # The headings: [[level, text, place], ...]
+    proc headings() {
+        alloc doc := self.doc
+        alloc out := []
+        for k, b in doc.stories.body.blocks {
+            if b.kind != "para" or b.of != none { continue }
+            alloc level := model.shape_of(doc, b).level
+            alloc text := utf8.encode([c == 10 or c == 9 ? 32 : c for c in model.text_left(b) if c != model.THING and c != model.PAGE and c != model.COLUMN])
+            if level > 0 and text != "" { append(out, [level, text, edits.place("body", [int(k)], 0)]) }
+        }
+        return out
+    }
+}
+
+# What is said by hand and holds anyway is left out.
+proc leaner(doc, p, l, change) {
+    if model.has_thing(l) { return l }
+    alloc without := {**model.without_id(l)}
+    for k in dict_keys(change) { if has_key(without, k) { dict_delete(without, k) } }
+    alloc bare := model.looks_of(doc, p, model.looks(without))
+    alloc out := {**model.without_id(l)}
+    for k in dict_keys(change) { if has_key(out, k) and k != "mark" and bare[k] == out[k] { dict_delete(out, k) } }
+    return model.looks(out)
+}
+# A page always has some room for text.
+proc fitted(s) {
+    alloc out := {**s}
+    if out.w - out.left - out.right < 36 {
+        out.left := out.w / 4
+        out.right := out.w / 4
+    }
+    if out.h - out.top - out.bottom < 36 {
+        out.top := out.h / 4
+        out.bottom := out.h / 4
+    }
+    return out
+}
+proc is_word(text, a, b) { return (a == 0 or words.kind_of(text[a - 1]) != 1) and (b >= length(text) or words.kind_of(text[b]) != 1) }

@@ -36,7 +36,11 @@ done
 [ "$osa_all" = yes ] || return 0
 trap '' PIPE
 
-cp -r std "$OSA_W/data/std"
+# Texts that never change: the sizes that omg-backup tells are compared below.
+mkdir -p "$OSA_W/data/texts"
+for ((i = 1; i <= 24; i++)); do
+    seq -f "line %g of text $i: the quick brown fox jumps over the lazy dog" 200 > "$OSA_W/data/texts/$i"
+done
 head -c 3000000 /dev/urandom > "$OSA_W/data/photo"
 osa_files=$(find "$OSA_W/data" -type f | wc -l | tr -d ' ')
 head -c 6000000 /dev/urandom > "$OSA_W/more"
@@ -64,7 +68,7 @@ exec 9> "$OSA_W/monitor"
 osa_said() {
     local i
     for ((i = 0; i < OSA_TIMEOUT * 10; i++)); do
-        if grep -q "test: $1" "$OSA_LOG"; then
+        if whole_lines "$OSA_LOG" | grep -q "test: $1"; then
             sed -n "s/.*test: $1:* *//p" "$OSA_LOG" | head -n 1 | tr -d '\r'
             return 0
         fi

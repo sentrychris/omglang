@@ -31,7 +31,7 @@ told "check after that" omg-backup check /media/little/backup
 omg-backup list /media/little/backup > /tmp/list
 say "versions after that: $(wc -l < /tmp/list)"
 told "again" omg-backup save /media/little/backup
-rm -r /data/more /data/std
+rm -r /data/more /data/texts
 told "give back" omg-backup restore /media/little/backup
 told "the same" cmp /check/more /data/more
 

@@ -1,4 +1,4 @@
-<!-- Translated from English page f7b4ce4e. -->
+<!-- Translated from English page 7a98ea17. -->
 
 # Écrire des programmes
 
@@ -55,6 +55,9 @@ contient.
 - `omg` seul permet d’essayer des choses, ligne par ligne
 - `omg --profile hello.omg` dit où passe le temps
 - `omg --test tests` exécute des tests : voir [omg](../commands/omg.md)
+
+Pour les programmes de plusieurs fichiers, il y a [OMG Code](../programs/code.md). Il dit ce qui ne va pas
+pendant que vous écrivez, et parcourt un programme ligne par ligne.
 
 ## Un programme pour le bureau
 

@@ -10,7 +10,7 @@ class Dog {
     proc speak() { return self.name + " barks" }
 }
 alloc rex := Dog("Rex")
-emit [rex.name, rex.legs, rex.speak()]  # [Rex, 4, Rex barks]
+emit [rex.name, rex.legs, rex.speak()]  # ["Rex", 4, "Rex barks"]
 ```
 
 **[classes.members]** In a class stand fields, `alloc x := e`, methods, `proc f() { }`, and both with `static` in front. Two members of one class cannot have the same name, but a static one and another may: a SyntaxError.
@@ -56,7 +56,8 @@ class A { proc init(n) { self.n := n } }
 class B extends A { }
 emit B(7).n                     # 7
 class Empty { }
-Empty(1)                        # TypeError
+alloc e := Empty
+e(1)                            # TypeError
 ```
 
 **[classes.self]** `self` in a method, a static one left out, and in the value of a field is the object. It is no parameter that is written down, cannot be given another value, and in a nested proc it is still the object. Outside of a class it is a
@@ -85,8 +86,8 @@ emit self                       # SyntaxError
 class P { proc init(x) { self.x := x } }
 alloc p := P(1)
 p.colour := "red"
-emit [p == P(1), P(1) == P(1), p["colour"], has_key(p, "x")]    # [false, true, red, true]
-emit dict_keys(p)               # [__class__, x, colour]
+emit [p == P(1), P(1) == P(1), p["colour"], has_key(p, "x")]    # [false, true, "red", true]
+emit dict_keys(p)               # ["__class__", "x", "colour"]
 ```
 
 **[classes.methods]** `x.name` is the field of this name, and if there is none the method of the class, or of the nearest class above that has one. A method taken so keeps its object. The methods are not among the keys of an object.
@@ -115,7 +116,7 @@ class Animal {
     proc tell() { return "a " + self.name() }
 }
 class Dog extends Animal { proc name() { return "dog" } }
-emit [Animal().tell(), Dog().tell()]    # [a animal, a dog]
+emit [Animal().tell(), Dog().tell()]    # ["a animal", "a dog"]
 class No extends 5 { }          # TypeError
 ```
 
@@ -256,7 +257,7 @@ emit [ada, "is " + ada, f"{ada:>6}", d]
 ```
 
 ```output
-[~Ada, is ~Ada,   ~Ada, {~Ada: 1}]
+[~Ada, "is ~Ada", "  ~Ada", {"~Ada": 1}]
 ```
 
 **[classes.op-items]** `a.name` is always a field or a method. `a["name"]` is one too, unless the class has `__getitem__`. In `a[key] ?? b` a KeyError and an IndexError of `__getitem__` mean that nothing is there.
@@ -273,7 +274,7 @@ class Row {
 alloc r := Row()
 r[3] := 7
 r[3] += 1
-emit [length(r), r[3], r[4], r[12] ?? "none", 5 in r]           # [10, 8, 0, none, true]
+emit [length(r), r[3], r[4], r[12] ?? "none", 5 in r]           # [10, 8, 0, "none", true]
 ```
 
 **[classes.op-for]** `__iter__` gives something that `for` can go through.

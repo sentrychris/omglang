@@ -235,12 +235,13 @@ static long bare_heat(void) {
 static void bare_say_cost(int64_t wall) {
     if (bare_cost.frames >= 60)
         bare_say("%d pictures %d wide in %lld ms: %lld us of work each, %lld at most, %lld took more than 16700; "
-                 "the card took %lld us in all, %lld at most; %d came late; the sound ran dry %lld times; %ld MHz, %ld degrees",
+                 "the card took %lld us in all, %lld at most; %d came late; the sound ran dry %lld times; %ld MHz, %ld degrees; "
+                 "battery %ld %%, %ld mV, the power chip says %ld",
                  bare_cost.frames, bare_cost.w, (long long)((wall - bare_cost.begin) / 1000),
                  (long long)(bare_cost.work / bare_cost.frames), (long long)bare_cost.work_most, (long long)bare_cost.over,
                  (long long)bare_cost.card, (long long)bare_cost.card_most, bare_cost.late,
                  (long long)(bare_snd.breaks - bare_cost.dry),
-                 bare_megahertz(), bare_heat());
+                 bare_megahertz(), bare_heat(), bare_battery("capacity"), bare_battery("voltage_now") / 1000, bare_battery("current_now") / 1000);
     bare_cost.work = bare_cost.work_most = bare_cost.card = bare_cost.card_most = bare_cost.over = 0;
     bare_cost.frames = bare_cost.late = 0;
     bare_cost.dry = bare_snd.breaks;
@@ -248,10 +249,14 @@ static void bare_say_cost(int64_t wall) {
 }
 
 /* Called with each picture; w: how wide it is. The list and the menus are as
- * wide as the screen and are not counted. */
+ * wide as the screen and are not counted. What they use of the battery is the
+ * difference between two of the lines that are written here. */
 static void bare_note_frame(int w) {
     int64_t cpu = bare_cpu(), wall = bare_us();
     if (w != bare_cost.w) {
+        if ((w < bare.w) != (bare_cost.w && bare_cost.w < bare.w))
+            bare_say("%s after %lld s, battery %ld %%, %ld mV", w < bare.w ? "a game" : "a list or a menu",
+                     (long long)(wall / 1000000), bare_battery("capacity"), bare_battery("voltage_now") / 1000);
         if (bare_cost.w && bare_cost.w < bare.w) bare_say_cost(bare_cost.last_wall);
         bare_cost.w = w;
         bare_cost.begin = wall;
@@ -278,6 +283,35 @@ static void bare_note_frame(int w) {
 static void bare_cost_skip(int64_t us) {
     bare_cost.begin += us;
     bare_cost.last_wall += us;
+}
+
+/* The system has found `name`. It is brought up once, and let go of when it is gone. */
+static void bare_stick_seen(const char *name) {
+    int free_at = -1;
+    for (int i = 0; i < BARE_MAX_STICKS; i++) {
+        if (!bare_stick[i].name[0]) { if (free_at < 0) free_at = i; }
+        else if (strcmp(bare_stick[i].name, name) == 0) { bare_stick[i].there = 1; return; }
+    }
+    if (free_at < 0 || strlen(name) >= sizeof bare_stick[0].name) return;
+    char dir[128];
+    snprintf(dir, sizeof dir, BARE_STICKS "/%s", name);
+    strcpy(bare_stick[free_at].name, name);
+    bare_stick[free_at].there = 1;
+    bare_stick[free_at].on = bare_stick_open(name, dir);
+    bare_say("stick %s%s%s", name, bare_stick[free_at].on ? "" : ": ", bare_stick[free_at].on ? "" : strerror(errno));
+}
+
+static void bare_sticks(void) {
+    for (int i = 0; i < BARE_MAX_STICKS; i++) bare_stick[i].there = 0;
+    bare_find_sticks();
+    for (int i = 0; i < BARE_MAX_STICKS; i++) {
+        if (!bare_stick[i].name[0] || bare_stick[i].there) continue;
+        char dir[128];
+        snprintf(dir, sizeof dir, BARE_STICKS "/%s", bare_stick[i].name);
+        if (bare_stick[i].on) bare_stick_close(dir);
+        bare_say("stick %s is gone", bare_stick[i].name);
+        bare_stick[i].name[0] = 0;
+    }
 }
 
 static int bare_boot_number(void) {
@@ -332,13 +366,14 @@ __attribute__((constructor)) static void omg_first_program(int argc, char **argv
             bare_card_alarm();
             return;                         /* and main() begins */
         }
-        int64_t begin = bare_us(), noted = 0;
+        int64_t begin = bare_us(), noted = 0, looked = 0;
         int status = 0, facts = 0;
         pid_t got = 0;
         while (child > 0 && (got = waitpid(child, &status, WNOHANG)) != child) {
             while (got > 0) got = waitpid(-1, NULL, WNOHANG);
             usleep(100000);
             int64_t t = bare_us() - begin;
+            if (t - looked > 1000000) { looked = t; bare_sticks(); }
             /* When the picture is there, note how the hardware is set up;
              * the kernel's words are written out first, in case that stops it. */
             if (have_card && !facts && t > 4000000) {

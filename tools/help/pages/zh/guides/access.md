@@ -1,4 +1,4 @@
-<!-- Translated from English page 0f64cedc. -->
+<!-- Translated from English page ea59f828. -->
 
 # 看、听和操作
 
@@ -35,6 +35,10 @@
 - `Ctrl+Shift+H`: 标题列表；按`Enter`转到其中一个
 - `F7`: 页面中的光标，用方向键在文字中移动
 - `H`, `Shift+H`, `1`到`6`: 有光标时，转到下一个标题、上一个标题、该级别的下一个标题
+
+### 纸上的信件
+
+有了扫描仪，电脑可以为您读信。打开[扫描](../programs/scan.md)，扫描页面，再用`Tab`转到该页：屏幕阅读器会读出上面写的内容。在[文档](../programs/documents.md)里，它对只有图片的 PDF 文件也是如此。
 
 ## 不用鼠标
 

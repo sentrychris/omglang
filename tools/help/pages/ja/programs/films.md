@@ -1,8 +1,8 @@
-<!-- Translated from English page b3a687d9. -->
+<!-- Translated from English page fea30589. -->
 
 # 動画
 
-音声と字幕の付いた動画を再生します。名前が`.mp4`、`.mov`、`.mkv`、`.webm`で終わるファイルです。
+音声と字幕の付いた動画を再生します。名前が`.mp4`、`.mov`、`.mkv`、`.webm`で終わるファイルです。テレビやビデオカメラの録画（`.ts`、`.mts`、`.m2ts`）も再生します。
 
 [ファイル](files.md)で動画を2回クリックするか、ウィンドウにドロップするか、`Ctrl+O`を押して開きます。動画をもう一度開くと、前に止めたところから続きます。
 
@@ -31,4 +31,4 @@
 - `Home`: 最初
 - `Q`: ウィンドウを閉じる
 
-映像は H.264、VP8、VP9、AV1、音声は AAC、AC-3、MP3、Opus、Vorbis、FLAC に対応しています。曲には[音楽](music.md)を使います。
+映像は H.264、MPEG-2、VP8、VP9、AV1、音声は AAC、AC-3、MP3、MP2、Opus、Vorbis、FLAC に対応しています。曲には[音楽](music.md)を使います。

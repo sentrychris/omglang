@@ -42,10 +42,10 @@ For a gentler tour with more prose, see
 | Bool | `true`, `false` | 1 |
 | Int | `42`, `-7`, `0xff`, `0o755`, `0b1010`, `1_000_000`. Signed 64-bit. Decimal, hex (`0x`/`0X`), octal (`0o`/`0O`) and binary (`0b`/`0B`); internal `_` digit separators allowed. A literal of 2^63 or more is a SyntaxError | 2 |
 | Float | `1.5`, `1e3`, `2.5e-10`, `3.141_592`. IEEE double. Needs a digit after `.`; internal `_` digit separators allowed | 3 |
-| String | `"double quotes only"`, `f"hi {name}"`, may span lines. UTF-8, indexed by code point on all back ends; embedded NUL (`\0` / `chr(0)`) is preserved everywhere. Immutable | 4 |
+| String | `"double quotes only"`, `f"hi {name}"`, may span lines. UTF-8, indexed by code point on all back ends (a source file that is not UTF-8 is a SyntaxError; `bytes_to_string` checks nothing); embedded NUL (`\0` / `chr(0)`) is preserved everywhere. Immutable | 4 |
 | List | `[1, "a", [2]]`, spread `[*a, *b]`, trailing comma allowed. Shared by reference | 5 |
 | Byte list | No literal: `bytes_repeat(0, n)`, `to_bytes(x)`. A list that holds only Ints 0..255, one byte each | 5 |
-| Dict | `{name: 1, "two words": 2}`, spread `{**d1, **d2}`. Keys are identifiers or string literals, always strings at run time. Insertion ordered. Shared by reference. Classes and class instances are dicts (a dict carrying `"__call__"` is callable) | 6 |
+| Dict | `{name: 1, "two words": 2}`, spread `{**d1, **d2}`. Keys are identifiers, words of the language (`{if: 1}`) or string literals, always strings at run time. Insertion ordered. Shared by reference. Classes and class instances are dicts (a dict carrying `"__call__"` is callable) | 6 |
 | Frozen dict | `freeze(d)`: read only, shallowly | 6 |
 | Proc | A top-level, nested, or anonymous `proc(...) { ... }`, or a closure | 7 |
 
@@ -86,8 +86,11 @@ there is no `e`, `%` or `_`. The fill character cannot be a bracket, a
 quote or `#`. An unknown format is a SyntaxError; a value that does not fit
 (`f"{"a":x}"`) a TypeError, and a negative width a ValueError.
 
-How values print with `emit`: strings without quotes, also inside
-lists (`[1, a, [2], {k: v}]`); none as nothing; an object as its class and
+How values print with `emit`, and what text `+` and f-strings make of them:
+strings as they are and none as nothing, but inside a list, dict or object as
+they are written in a program (`[1, "a", none, {k: "v", "two words": 2}]`, with
+`\"`, `\\`, `\n`, `\t`, `\r` and `\xNN` in the quotes). `"" + [x]` is the way to a
+quoted text, `list_join(xs, ", ")` to one without quotes. An object is its class and
 fields (`P {x: 1}`) or what its `__str__` gives, a class as `<class P>`, a proc
 as `<proc>`; floats with the fewest
 digits that read back as the same number, in plain decimal from `0.0001`
@@ -245,15 +248,15 @@ Rules:
   expressions left-to-right with `==` (short-circuiting on the first
   match), and runs the optional `else` block if none matched. `break`,
   `continue` and `return` work inside `match` arms.
-- A call to a top-level proc with the wrong number of arguments is a
-  SyntaxError at compile time. Through a value (a closure, a module
-  member) it is a TypeError at run time, and so is a call to a builtin
-  with a wrong number of arguments.
+- A call with the wrong number of arguments is a SyntaxError before the
+  program begins where the call names what it calls: a proc or class of the
+  file, a builtin, `super.init`, or `module.name` of a file that is imported
+  at the top level (decision 107). Through a value (a closure, a parameter, an item of a list)
+  and for `call_builtin` it is a TypeError at run time.
 - `module.name` where the module has no such name is an
   UndefinedIdentError before the program begins, too, when the file imports
   the module at its top level; for an `import` inside of a proc, when the
-  line is reached. `str.newer ?? older` asks whether it has. A wrong number of arguments for a proc of a module
-  is found by `omg --check file.omg`, or while the program runs.
+  line is reached. `str.newer ?? older` asks whether it has.
 
 ## Expressions and precedence
 
@@ -533,7 +536,8 @@ for key: String, value: Int in {a: 1} { emit key + value }
   also where no types are written: it follows values through the whole program,
   so it knows a misspelt field, a key that nothing puts into a dict, and a proc
   that gets too few arguments through a variable. It says nothing when it does
-  not know, and nothing about a proc that nothing calls.
+  not know, and nothing about a proc that nothing calls. It also says when a
+  proc with a type for its result can get to its end without a `return`.
 - The names in `alloc [a: Int, b] := ...`, in `for` and in a comprehension can have
   types, and so can the [fields of a class](#fields-with-types). The name in `except` and names in
   `[a, b] := ...` (declared elsewhere) never. Raw mode has no types.
@@ -762,14 +766,13 @@ emit shapes.area(3)
 
 - The path is relative to the importing file, and is resolved at
   compile time: the module's code is inlined into the program. A module
-  body runs once however many times it is imported: where its first
-  import stands, or, if that is inside a proc or a loop, before the
-  top-level statement that has the proc or the loop.
-- A first import in an `if` or a `try` at the top level runs the module
-  only when it is reached, and an import further down does not run it
-  then: of its names only the procs are there, and when it declares
-  anything else that import is an UndefinedIdentError. Import what
-  several places need at the top.
+  body runs once however many times it is imported: where an import of
+  it is first reached, or, if that is inside a proc or a loop, before the
+  statement that has the proc or the loop.
+- So an import in an `if` or a `try` at the top level runs the module only
+  when it is reached, and otherwise the next one does. A module that ended
+  with an error runs again at the next import
+  ([decision 108](../adr/0108-an-import-runs-where-it-is-reached.md)).
 - The two branches of an `if` cannot import two files under one name, which
   would declare it twice. Import both, and choose one:
   `alloc sys := WINDOWS ? a : b`.

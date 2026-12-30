@@ -1,0 +1,117 @@
+;;;omg
+
+# tools/bluetooth/client.omg
+#
+# How programs talk to the service omg-bluetooth: the command and the settings. What can be asked and what comes back is at the
+# top of service.omg.
+#
+#     alloc c := client.Client("")            # raises when the service does not run
+#     c.now                                   # how it is, none until the first word has come
+#     c.ask({"do": "connect", "id": id}, proc(answer) { ... })
+#     c.look(proc(near, done) { ... })
+#     c.pair(id, proc(asks) { ... }, proc(answer) { ... })
+#     tcp_poll([c.h], [], ms), then c.read()  # false when the service has gone
+#
+# Answers with "ok" come in the order of the questions, but for that of pair(), which waits for a person.
+
+import "std/bytes" as bytes
+import "std/dict" as dict
+import "std/json" as json
+import "std/path" as path
+import "std/str" as str
+
+alloc SOCKET := "/run/bluetooth"
+alloc USED := ["keyboard", "mouse", "sound", "other"]      # this computer has no use for the rest: phones and other computers
+alloc LARGEST := 1_500_000              # bytes in a file of a maker
+
+class Client {
+    proc init(root) {
+        self.h := tcp_connect("unix:" + root + SOCKET, 0)
+        self.part := ""
+        self.now := none
+        self.waits := []                # for each question what to do with the answer
+        self.looks := none
+        self.pairs := none
+        self.changed := none            # a proc that is called when `now` is another one
+    }
+    proc say(m) {
+        alloc b := string_bytes(json.stringify(m) + "\n")
+        alloc at := 0
+        try { loop at < length(b) { at += tcp_write(self.h, at == 0 ? b : b[at:]) } } except e { }      # read() sees it
+        return none
+    }
+    proc ask(question, then) {
+        append(self.waits, then)
+        return self.say(question)
+    }
+    # `then` hears of all that is near again and again, until `done`: nobody looks any more.
+    proc look(then) {
+        self.looks := then
+        return self.say({"do": "look"})
+    }
+    proc enough() {
+        self.looks := none
+        return self.ask({"do": "enough"}, proc(r) { return none })
+    }
+    # `asks` is told what a person has to do: {ask, id, name, number}. answer() has what that person says.
+    proc pair(id, asks, then) {
+        self.pairs := {asks: asks, then: then}
+        return self.say({"do": "pair", "id": id})
+    }
+    proc answer(what) { return self.say(type_of(what) == type_of(0) ? {"do": "answer", "number": what} : {"do": "answer", "yes": what}) }
+    proc stop() { return self.say({"do": "stop"}) }
+
+    proc read() {
+        alloc b := to_bytes([])
+        try { b := tcp_read(self.h, 65536) } except e { }
+        if length(b) == 0 { return false }
+        alloc all := str.split(self.part + bytes_to_string(b), "\n")
+        self.part := all[length(all) - 1]
+        for line in all[:length(all) - 1] {
+            alloc m := none
+            try { m := json.parse(line) } except e { return false }
+            self._heard(m)
+        }
+        return true
+    }
+    proc _heard(m) {
+        if has_key(m, "adapter") {
+            self.now := m
+            return self.changed == none ? none : self.changed()
+        }
+        if has_key(m, "near") {
+            alloc then := self.looks
+            if m.done { self.looks := none }
+            return then == none ? none : then(m.near, m.done)
+        }
+        if has_key(m, "ask") { return self.pairs == none ? none : self.pairs.asks(m) }
+        if has_key(m, "pair") {
+            alloc p := self.pairs
+            self.pairs := none
+            return p == none ? none : p.then(m)
+        }
+        return length(self.waits) == 0 ? none : list_pop(self.waits, 0)(m)
+    }
+    proc close() { return tcp_close(self.h) }
+
+    # Hand in the file of the maker that an adapter needs. Raises when it cannot be read.
+    proc hand_in(file, then) {
+        if file_size(file) > LARGEST { return then({ok: false, how: "refused", why: "this file is none for this chip"}) }
+        alloc h := file_open(file, "rb")
+        alloc b := none
+        try { b := file_read(h) } finally { file_close(h) }
+        return self.ask({"do": "firmware", "name": path.basename(file), "bytes": bytes.base64_encode(b)}, then)
+    }
+
+    # For programs that have nothing else to do: ask, and wait for the answer.
+    proc wait(question) {
+        alloc got := []
+        self.ask(question, proc(m) { return append(got, m) })
+        self.until(proc() { return length(got) > 0 })
+        return got[0]
+    }
+    proc until(done) {
+        loop not done() { if not self.read() { raise("the service has ended") } }
+        return none
+    }
+}

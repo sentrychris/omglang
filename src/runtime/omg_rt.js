@@ -591,12 +591,11 @@ function omg_error_taken(text) {
 // An error that nothing caught: a traceback, then `Kind: message`.
 function omg_uncaught(e) {
     e = _omg_error_of(e);
-    if (e.message === 'out of memory' && typeof process !== 'undefined') {
-        process.stderr.write(e.message + '\n');
-        process.exit(1);
-    }
-    if (!(e instanceof OmgError)) throw e;
-    const trace = omg_format_traceback(e.kind + ': ' + e.omgMessage, e.trail);
+    if (!(e instanceof OmgError) && e.message !== 'out of memory') throw e;
+    const ask = e instanceof OmgError ? null : omg_ask_where;
+    omg_ask_where = null;
+    const trace = ask !== null ? omg_call0(ask)
+        : omg_format_traceback(e instanceof OmgError ? e.kind + ': ' + e.omgMessage : e.message, e.trail);
     if (typeof process !== 'undefined') {
         process.stderr.write(trace + '\n');
         process.exit(1);
@@ -664,6 +663,15 @@ function omg_float_text(v) {
     return v.toExponential().replace(/e([+-])(\d)$/, 'e$10$2');
 }
 
+// What a List or Dict holds, as it is written in a program (ADR 103).
+const OMG_ESCAPED = { '"': '\\"', '\\': '\\\\', '\n': '\\n', '\t': '\\t', '\r': '\\r' };
+function omg_quoted(s) {
+    return '"' + s.replace(/["\\\x00-\x1f\x7f]/g, (c) => OMG_ESCAPED[c] || '\\x' + c.charCodeAt(0).toString(16).padStart(2, '0')) + '"';
+}
+function omg_inside(v, seen) {
+    return v === null ? 'none' : typeof v === 'string' ? omg_quoted(v) : omg_to_string(v, seen);
+}
+
 // Mirrors omg_rt.h's omg_value_to_cstr / omg_print_value. Used by
 // `emit` and by string concatenation when one side is non-string.
 function omg_to_string(v, seen) {
@@ -679,7 +687,7 @@ function omg_to_string(v, seen) {
         if (seen === undefined) seen = new Set();
         if (seen.has(v)) return '[...]';
         seen.add(v);
-        const out = '[' + v.map((x) => omg_to_string(x, seen)).join(', ') + ']';
+        const out = '[' + v.map((x) => omg_inside(x, seen)).join(', ') + ']';
         seen.delete(v);
         return out;
     }
@@ -694,7 +702,7 @@ function omg_to_string(v, seen) {
         if (seen.has(v)) return before + '{...}';
         seen.add(v);
         const parts = [];
-        for (const [k, val] of v) if (!named || k !== '__class__') parts.push(k + ': ' + omg_to_string(val, seen));
+        for (const [k, val] of v) if (!named || k !== '__class__') parts.push((/^[A-Za-z_][A-Za-z0-9_]*$/.test(k) ? k : omg_quoted(k)) + ': ' + omg_inside(val, seen));
         seen.delete(v);
         return before + '{' + parts.join(', ') + '}';
     }
@@ -1364,6 +1372,14 @@ function omg_bind(d, m) {
     return bound;
 }
 
+// at_no_memory(f): when there is no memory left, the program ends with the text that f()
+// gives. Only for the interpreter: it knows where the program is that it runs.
+let omg_ask_where = null;
+function omg_at_no_memory(f) {
+    omg_ask_where = f;
+    return null;
+}
+
 // method_self(p): the object of a method that was taken from one, or
 // none. Only for call_builtin: the VM asks.
 function omg_method_self(p) {
@@ -1399,10 +1415,10 @@ function omg_attr(base, name) {
 // there is `__static_types__`. __omg_gives of a class is the first of them. __omg_frozen of a
 // dict is `true`, or the one that whatever is stored into it has to fit.
 
-// Is `up` the class c, or one below it?
+// Is `up` the class c, or one below it? The class itself counts, not a copy of it.
 function _omg_is_below(up, c) {
     for (let steps = 0; up instanceof Map && steps < 100000; up = up.get('__parent__'), steps++) {
-        if (up === c || up.has('__id__') && up.get('__id__') === c.get('__id__')) return true;
+        if (up === c) return true;
     }
     return false;
 }
@@ -1489,7 +1505,7 @@ function _omg_marks(d, name, v) {
         if (tests !== undefined) {
             // A class that is an object of such a class as well.
             const both = new Map(tests);
-            for (const [k, more] of own) both.set(k, both.has(k) ? both.get(k).concat(more) : more);
+            for (const [k, more] of own) if (Array.isArray(more)) both.set(k, Array.isArray(both.get(k)) ? both.get(k).concat(more) : more);
             tests = both;
         } else tests = own;
     }
@@ -2908,6 +2924,7 @@ const _omg_builtins = {
     ffi_callback_free: omg_ffi_callback_free,
     fork: omg_fork,
     method_self: omg_method_self,
+    at_no_memory: omg_at_no_memory,
 };
 
 // === Real-time terminal I/O (Node) =======================================
@@ -3411,6 +3428,7 @@ function omg_arity_error(f, got) {
 // the one that takes most arguments first, and `itself` says whether they
 // get the value as their first argument.
 function omg_call_shorter(f, args) {
+    if (f.fn === null) omg_panic('TypeError', 'a coroutine is not called: co_run() goes on with it');
     const all = f.fn.shorter;
     const missing = f.count - args.length;
     if (missing < 1 || !all || missing > all.length) omg_arity_error(f, args.length);
@@ -3641,7 +3659,11 @@ function omg_co_step(c, value, error, held) {
     } catch (e) {
         const known = _omg_error_of(e);
         c.state = OMG_CO_FAILED;
-        if (!(known instanceof OmgError)) throw e;
+        if (!(known instanceof OmgError)) {
+            // It ends the program, and says where that was: here, and in c.
+            known.trail = [[place, depth > 0 ? frames[depth - 1].name : '<top-level>']].concat(omg_trail_of(known, 1));
+            throw known;
+        }
         c.trail = omg_trail_of(known, 1);
         c.value = known.kind + ': ' + known.omgMessage;
     } finally {

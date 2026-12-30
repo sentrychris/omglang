@@ -1,4 +1,4 @@
-<!-- Translated from English page a9a9cec5. -->
+<!-- Translated from English page f7c98521. -->
 
 # Paramètres
 
@@ -19,6 +19,8 @@ et les personnes.
   micro, lequel c’est, et quels programmes écoutent
 - **Réseau**: comment l’ordinateur est relié, et les réseaux sans fil ; l’adresse vient du
   routeur, ou vous la tapez
+- **Bluetooth**: quels claviers, souris, casques et haut-parleurs sans fil cet ordinateur connaît, et
+  d’autres qui sont à proximité
 - **Pare-feu**: qui peut appeler cet ordinateur, et qui a été refusé dernièrement. « Laisser entrer… » fait
   une règle de l’un d’eux
 - **Connexion à distance**: si d’autres peuvent se connecter ici avec [ssh](../commands/ssh.md), qui, d’où, et avec

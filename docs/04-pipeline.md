@@ -55,7 +55,9 @@ emit x * 6
 
 Plain UTF-8 text. The `;;;omg` header is conventional and stripped by the
 lexer if present (see [03-language-tour.md](03-language-tour.md#the-header)).
-The rest is OMG syntax.
+The rest is OMG syntax. A file that is not UTF-8, also only in a text or a
+comment, is a SyntaxError that names the line. A byte order mark (U+FEFF) at
+the beginning is skipped.
 
 ## Stage 1 — Tokens
 

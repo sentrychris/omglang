@@ -1,0 +1,371 @@
+;;;omg
+
+# tools/sheet/values.omg
+#
+# What a cell can hold, and how one kind becomes another:
+#
+#     none               nothing
+#     1.5                a number, always a Float. A date is one too: days since 1899-12-30
+#     "text"
+#     true, false
+#     [ERROR, "#N/A"]    something went wrong
+#
+# While a formula is worked out there are three more, which never stay in a cell:
+#
+#     [AREA, sheet, r0, c0, r1, c1]    cells, both ends included; the sheet by its id
+#     [MATRIX, rows, columns, items]   values that are in no cell, row by row
+#     [UNION, areas]                   several areas at once, as in (A1:A3,C1)
+#
+# So a list is never an ordinary value, and its first item says what it is.
+# What cannot be done raises a "Fault" with the name of an error, fault("#NUM!"),
+# which calc.omg turns into that error.
+
+import "../lang/order.omg" as order
+import "../lib/big.omg" as big
+import "../lib/utf8.omg" as utf8
+import "../ui/core.omg" as core
+
+alloc ERROR := 0
+alloc AREA := 1
+alloc MATRIX := 2
+alloc UNION := 3
+
+# Day 0 as days since 1970: 1899-12-30, or 1904-01-01 (-24107) in books that began on a Mac.
+# In a list, so that the book that is in use can change it.
+alloc epoch := [-25569]
+# How the book of now looks for texts, from its settings: what a pattern is ("wild" for * and ?,
+# "regex", or "plain" for none), whether it has to fit the whole cell, and whether "a" = "A" is false.
+alloc signs := ["wild", true, false]
+
+alloc ROWS := 1048576
+alloc COLUMNS := 16384
+
+alloc NULL := [ERROR, "#NULL!"]
+alloc DIV0 := [ERROR, "#DIV/0!"]
+alloc VALUE := [ERROR, "#VALUE!"]
+alloc REF := [ERROR, "#REF!"]
+alloc NAME := [ERROR, "#NAME?"]
+alloc NUM := [ERROR, "#NUM!"]
+alloc NA := [ERROR, "#N/A"]
+alloc SPILL := [ERROR, "#SPILL!"]
+alloc CALC := [ERROR, "#CALC!"]
+alloc CIRCULAR := [ERROR, "#CIRCULAR!"]         # Excel shows a 0 there, and LibreOffice "Err:522"
+alloc ERRORS := {}
+for e in [NULL, DIV0, VALUE, REF, NAME, NUM, NA, SPILL, CALC, CIRCULAR] { ERRORS[e[1]] := e }
+
+proc fault(name) { raise("Fault", name) }
+proc is_error(v) { return type_of(v) == 5 and v[0] == 0 }
+
+# --- names of cells -----------------------------------------------------------------------
+
+alloc LETTERS := "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+alloc column_names := []
+proc column_name(c) {
+    if length(column_names) == 0 {
+        for i in 0..COLUMNS {
+            if i < 26 { append(column_names, LETTERS[i]) } else { append(column_names, column_names[i // 26 - 1] + LETTERS[i % 26]) }
+        }
+    }
+    return column_names[c]
+}
+proc cell_name(r, c) { return f"{column_name(c)}{r + 1}" }
+proc area_name(r0, c0, r1, c1) { return r0 == r1 and c0 == c1 ? cell_name(r0, c0) : f"{cell_name(r0, c0)}:{cell_name(r1, c1)}" }
+
+# "B12" or "$B$12" from byte `at` on: [row, column, where it ends], or none.
+proc read_cell(b: Bytes, at: Int) {
+    alloc n := length(b)
+    alloc i := at
+    if i < n and b[i] == 36 { i += 1 }
+    alloc c := 0
+    alloc from := i
+    loop i < n {
+        alloc ch := b[i] | 32
+        if ch < 97 or ch > 122 or b[i] < 65 { break }
+        c := c * 26 + ch - 96
+        i += 1
+        if i - from > 3 { return none }
+    }
+    if i == from or c > COLUMNS { return none }
+    if i < n and b[i] == 36 { i += 1 }
+    from := i
+    alloc r := 0
+    loop i < n and b[i] >= 48 and b[i] <= 57 {
+        r := r * 10 + b[i] - 48
+        i += 1
+        if i - from > 7 { return none }
+    }
+    if i == from or r == 0 or r > ROWS { return none }
+    return [r - 1, c - 1, i]
+}
+# "B2:C5" or "B2": [r0, c0, r1, c1], or none.
+proc read_area(text) {
+    alloc b := string_bytes(text)
+    alloc one := read_cell(b, 0)
+    if one == none { return none }
+    if one[2] == length(b) { return [one[0], one[1], one[0], one[1]] }
+    if b[one[2]] != 58 { return none }
+    alloc two := read_cell(b, one[2] + 1)
+    if two == none or two[2] != length(b) { return none }
+    return [core.least_of(one[0], two[0]), core.least_of(one[1], two[1]), core.most_of(one[0], two[0]), core.most_of(one[1], two[1])]
+}
+
+# --- numbers as digits ----------------------------------------------------------------------
+
+# [is it below zero, its digits as a byte list, where the point is]: 0.00123 is
+# [false, "123", -2] and 45 is [false, "45", 2]. At most `most` digits, rounded as
+# people do: halves go away from zero. A double has more digits than it can be
+# trusted with, so 1.005 is 1.005 here, and not 1.00499999999999989.
+proc digits_of(x: Float, most: Int) {
+    alloc b := string_bytes(f"{x}")
+    alloc i := 0
+    alloc below := b[0] == 45
+    if below { i := 1 }
+    alloc out := to_bytes([])
+    alloc point := 0
+    alloc seen := false
+    alloc n := length(b)
+    loop i < n {
+        alloc c := b[i]
+        if c == 46 {
+            seen := true
+        } elif c == 101 {
+            point += int(bytes_to_string(b[i + 1] == 43 ? b[i + 2:] : b[i + 1:]))
+            break
+        } else {
+            if c != 48 or length(out) > 0 {
+                append(out, c)
+                if not seen { point += 1 }
+            } elif seen {
+                point -= 1
+            }
+        }
+        i += 1
+    }
+    if most == length(out) - 1 and out[most] == 53 and not is_beyond(below ? f"{x}"[1:] : f"{x}", out, point) { out[most] := 52 }
+    return cut(below, out, point, most > 17 ? 17 : most)
+}
+# Is x further from zero than what its own shortest digits d say? 0.9589242746631385, which has 16
+# digits, is really ...38469, so that 15 digits of it end in 138.
+proc is_beyond(text, d, point) {
+    alloc bits := float_bits(text)
+    alloc e := bits >> 52 & 2047
+    alloc m := bits & 4503599627370495
+    if e > 0 { m += 4503599627370496 } else { e := 1 }
+    e -= 1075
+    alloc places := point - length(d)
+    # m * 2 ** e against d * 10 ** places
+    alloc one := big.of(m)
+    alloc two := big.parse(bytes_to_string(d))
+    if e > 0 { one := big.mul(one, big.power(big.of(2), e)) } else { two := big.mul(two, big.power(big.of(2), 0 - e)) }
+    if places > 0 { two := big.mul(two, big.ten(places)) } else { one := big.mul(one, big.ten(0 - places)) }
+    return big.order(one, two) >= 0
+}
+proc cut(below, d, point, keep) {
+    if keep < 0 { return [below, to_bytes([]), 0] }
+    if length(d) > keep {
+        alloc up := d[keep] >= 53
+        list_truncate(d, keep)
+        if up {
+            alloc k := keep - 1
+            loop k >= 0 and d[k] == 57 {
+                list_pop(d)
+                k -= 1
+            }
+            if k < 0 {
+                append(d, 49)
+                point += 1
+            } else {
+                d[k] := d[k] + 1
+            }
+        }
+    }
+    loop length(d) > 0 and d[length(d) - 1] == 48 { list_pop(d) }
+    return length(d) == 0 ? [below, d, 0] : [below, d, point]
+}
+# The same number with `places` digits behind the point.
+proc round_to(x: Float, places: Int) {
+    if x == 0.0 or x - x != 0.0 { return x }
+    alloc d := digits_of(x, 15)
+    if d[2] + places >= 15 { return x }
+    return number_from(cut(d[0], d[1], d[2], d[2] + places))
+}
+proc number_from(d) {
+    if length(d[1]) == 0 { return 0.0 }
+    return float((d[0] ? "-0." : "0.") + bytes_to_string(d[1]) + f"e{d[2]}")
+}
+
+# A number as a formula writes it into a text, with up to 15 digits: 0.1, 1E-05, 1E+20.
+proc plain_number(x: Float, most := 15) {
+    if x == 0.0 { return "0" }
+    alloc d := digits_of(x, most)
+    return written(d, 21 , -4, "E")
+}
+# Digits with a point, or with a power of ten if the point is not between these two.
+proc written(d, high, low, letter) {
+    alloc s := bytes_to_string(d[1])
+    alloc n := length(s)
+    alloc p := d[2]
+    alloc sign := d[0] ? "-" : ""
+    if p > high or p < low {
+        alloc e := p - 1
+        alloc size := abs(e)
+        return sign + s[:1] + (n > 1 ? "." + s[1:] : "") + letter + (e < 0 ? "-" : "+") + (size < 10 ? f"0{size}" : f"{size}")
+    }
+    if p <= 0 { return sign + "0." + zeros(0 - p) + s }
+    if n <= p { return sign + s + zeros(p - n) }
+    return sign + s[:p] + "." + s[p:]
+}
+alloc ZEROS := "0000000000000000000000000000000000000000"
+proc zeros(n) {
+    if n <= 40 { return ZEROS[:n] }
+    return ZEROS + zeros(n - 40)
+}
+
+# --- one kind for another -----------------------------------------------------------------
+
+# How a text is read as a number: typed.omg puts its own here, which knows
+# dates, percent and the language of the user.
+alloc reads := [proc(text) { return none }]
+
+proc number(v): Float {
+    alloc k := type_of(v)
+    if k == 3 { return v }
+    if k == 0 { return 0.0 }
+    if k == 1 { return v ? 1.0 : 0.0 }
+    if k == 2 { return float(v) }
+    if k == 4 {
+        alloc x := reads[0](v)
+        if x == none { fault("#VALUE!") }
+        return x
+    }
+    if v[0] == 0 { fault(v[1]) }
+    fault("#VALUE!")
+    return 0.0
+}
+# A whole number: what is behind the point goes away.
+proc whole(v): Int {
+    alloc x := number(v)
+    if x >= 9.0e15 or x <= -9.0e15 { fault("#NUM!") }
+    alloc r := floor(x)
+    # 2.9999999999999996 is meant to be 3
+    if x - r > 0.999999999 { return r + 1 }
+    return x < 0 and x != r ? r + 1 : r
+}
+proc text(v): String {
+    alloc k := type_of(v)
+    if k == 4 { return v }
+    if k == 3 { return plain_number(v) }
+    if k == 0 { return "" }
+    if k == 1 { return v ? "TRUE" : "FALSE" }
+    if k == 2 { return f"{v}" }
+    if v[0] == 0 { fault(v[1]) }
+    fault("#VALUE!")
+    return ""
+}
+proc truth(v): Bool {
+    alloc k := type_of(v)
+    if k == 1 { return v }
+    if k == 3 { return v != 0.0 }
+    if k == 0 { return false }
+    if k == 2 { return v != 0 }
+    if k == 4 {
+        alloc s := core.lower(v)
+        if s == "true" { return true }
+        if s == "false" { return false }
+        fault("#VALUE!")
+    }
+    if v[0] == 0 { fault(v[1]) }
+    fault("#VALUE!")
+    return false
+}
+# What has come out as a number: none that is too large.
+proc fine(x: Float): Float {
+    if x - x != 0.0 { fault("#NUM!") }
+    return x
+}
+
+# --- comparing ------------------------------------------------------------------------------
+
+alloc NEAR := 3.552713678800501e-15            # 2 ** -48
+
+# Doubles that differ only by what rounding leaves behind, as 0.1 + 0.2 and 0.3 do.
+proc alike(a: Float, b: Float): Bool {
+    if a == b { return true }
+    alloc d := abs(a - b)
+    alloc x := abs(a)
+    alloc y := abs(b)
+    if d >= x * NEAR or d >= y * NEAR { return false }
+    # from 2 ** 52 on every number is whole, and floor() may not be asked about the largest ones
+    return x < 4503599627370496.0 or y < 4503599627370496.0 and floor(b) != b
+}
+# Are both without a fraction, and so small that their difference is exact?
+proc are_whole(a: Float, b: Float): Bool { return abs(a) < 9007199254740992.0 and abs(b) < 9007199254740992.0 and floor(a) == a and floor(b) == b }
+proc plus(a: Float, b: Float): Float {
+    alloc r := a + b
+    if r != 0.0 and (a < 0.0) != (b < 0.0) and alike(a, 0.0 - b) { return 0.0 }
+    return r
+}
+
+# Texts in the order of a dictionary, without a difference between a and A.
+alloc keys := {}
+alloc many := [0]
+proc key_of(s) {
+    if has_key(keys, s) { return keys[s] }
+    if many[0] > 20000 {
+        for k in dict_keys(keys) { dict_delete(keys, k) }
+        many[0] := 0
+    }
+    alloc k := order.key(s)
+    keys[s] := k
+    many[0] += 1
+    return k
+}
+# "=" and "<" between two texts in a formula: some books ask for small and capital letters too.
+proc order_in_formula(a: String, b: String): Int {
+    alloc o := order_of_texts(a, b)
+    if o != 0 or a == b { return o }
+    for i in 0..length(a) { if a[i] != b[i] { return a[i] == core.lower(a[i]) ? -1 : 1 } }
+    return 0
+}
+proc order_of_texts(a: String, b: String): Int {
+    if a == b { return 0 }
+    alloc x := core.lower(a)
+    alloc y := core.lower(b)
+    if x == y { return 0 }
+    alloc p := key_of(x)
+    alloc q := key_of(y)
+    if p == q { return x < y ? -1 : 1 }
+    return p < q ? -1 : 1
+}
+proc same_text(a: String, b: String): Bool {
+    if a == b { return true }
+    return length(a) == length(b) and core.lower(a) == core.lower(b)
+}
+proc lower(s) { return core.lower(s) }
+proc rank(k) { return k == 3 or k == 2 ? 0 : (k == 4 ? 1 : (k == 1 ? 2 : 3)) }
+
+# -1, 0 or 1. Numbers come before texts, and texts before FALSE and TRUE. An
+# empty cell is what the other one would be if it were empty: 0, "" or FALSE.
+proc order_of(a, b): Int {
+    alloc j := type_of(a)
+    alloc k := type_of(b)
+    if j == 3 and k == 3 { return a == b or alike(a, b) ? 0 : (a < b ? -1 : 1) }
+    if j == 5 { fault(a[0] == 0 ? a[1] : "#VALUE!") }
+    if k == 5 { fault(b[0] == 0 ? b[1] : "#VALUE!") }
+    if j == 0 {
+        if k == 0 { return 0 }
+        a := k == 3 ? 0.0 : (k == 4 ? "" : false)
+        j := k
+    } elif k == 0 {
+        b := j == 3 ? 0.0 : (j == 4 ? "" : false)
+        k := j
+    }
+    if j != k { return rank(j) < rank(k) ? -1 : 1 }
+    if j == 4 { return order_of_texts(a, b) }
+    if j == 1 { return a == b ? 0 : (b ? -1 : 1) }
+    return a == b or alike(a, b) ? 0 : (a < b ? -1 : 1)
+}
+proc same(a, b): Bool {
+    if type_of(a) == 4 and type_of(b) == 4 { return same_text(a, b) }
+    return order_of(a, b) == 0
+}

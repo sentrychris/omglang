@@ -112,6 +112,8 @@ made() {
     local source="$1" omg="$2" out="$3"
     mkdir -p "$out/first/x64"
     cp "$source"/src/runtime/x64/*.omg "$out/first/x64/"
+    # Beside omg comes before the folder that this runs in: that one has the std/ of today.
+    cp -r "$source/std" "$out/first/std"
     # .exe does no harm where it means nothing. Where omg goes through C the
     # first step would take minutes: there $2 has to be from this source.
     if "$omg" --help | grep -q "default here: c"; then
@@ -145,7 +147,7 @@ if [ "$HOW" = --since ]; then
         n=$((n + 1))
         here="$WORK/$n"
         mkdir -p "$here/made"
-        git archive "$commit" bin src | tar -x -C "$here" || exit 2
+        git archive "$commit" bin src std | tar -x -C "$here" || exit 2
         omg=$(omg_in "$trusted") || { echo "The binaries at $SINCE do not run here."; exit 2; }
         if made "$here" "$omg" "$here/made"; then
             same "$here/bin" "$here/made" "$(git log -1 --format=%h "$commit")"

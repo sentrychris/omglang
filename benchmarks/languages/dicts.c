@@ -32,7 +32,7 @@ int main(int argc, char **argv) {
     char key[32];
     for (int64_t i = 0; i < n; i++) {
         x = (x * 1103515245 + 12345) & 0x7fffffff;
-        sprintf(key, "w%ld", (long)(x % 50021));
+        sprintf(key, "w%lld", (long long)(x % 50021));
         Entry *e = find(&counts, key);
         if (e->key) {
             e->value++;
@@ -54,6 +54,6 @@ int main(int argc, char **argv) {
         counts.count--;
     }
     char answer[96];
-    sprintf(answer, "%zu %zu %ld", before, counts.count, (long)most);
+    sprintf(answer, "%zu %zu %lld", before, counts.count, (long long)most);
     finish(answer);
 }

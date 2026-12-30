@@ -8,11 +8,11 @@ Tested with `tests/cycles.sh` and `tests/memory.sh`.
 
 Not tested: there is no way to ask for it in a program.
 
-**[memory.out]** When there is no memory left for a value, the program ends with the message `out of memory` and the exit code 1. That is no error that `try` could take, and `finally` is not carried out.
+**[memory.out]** When there is no memory left for a value, the program ends with the message `out of memory` and the exit code 1. That is no error that `try` could take, and `finally` is not carried out. What the program has written before is not lost, and above the message stands the traceback, as with an error that nobody takes: it names the line that needed the memory. Under Node only a String that would be longer than one can be there ends like this. When its own memory is used up, Node ends the program with a message of its own.
 
-Tested with `tests/long.sh`.
+Tested with `tests/places/memory.omg`, 22 ways to use up the memory, and `tests/long.sh`.
 
-**[memory.asked]** `list_repeat`, `bytes_repeat` and `bytes_shared` are asked for a number of items at once, and that number may have come from anywhere. When the system has no room for so many, that is a `SystemError.Limit`, nothing was taken, and the program goes on. For less than 16 MB [memory.out] may hold instead, and so it does when a system promises more memory than it has.
+**[memory.asked]** `list_repeat`, `bytes_repeat` and `bytes_shared` are asked for a number of items at once, and that number may have come from anywhere. When the system has no room for so many, that is a `SystemError.Limit`, nothing was taken, and the program goes on. So it is for a range as a value, `alloc xs := 0..n`. For less than 16 MB, or less than 1 GB for a range, [memory.out] may hold instead, and so it does when a system promises more memory than it has.
 
 ```omg
 ;;;omg
@@ -21,6 +21,7 @@ proc room(n) {
 }
 emit room(1000)                 # 1000
 emit room(1 << 60)              # too much
+try { alloc xs := 0..(1 << 60) } except _: SystemError.Limit { emit "too many" }   # too many
 ```
 
 **[memory.depth]** Calls that are too deep are a RuntimeError, which can be taken like others. At least 5,000 calls of small procs go into each other in every way to run a program. The same holds for values that are in each other when they are shown, compared or written as bytes.
@@ -37,6 +38,6 @@ try { endless(1) } except _: RuntimeError { emit "too deep" }   # too deep
 
 Not tested: it takes more memory than the machines have on which the tests run.
 
-**[memory.compile]** Expressions and blocks can stand in each other at least 5,000 deep, and a proc can have 3,000 parameters and 20,000 variables. Where the compiler gives up, that is a SyntaxError, and never a wrong program.
+**[memory.compile]** Expressions and blocks can stand in each other at least 5,000 deep, and a proc can have 3,000 parameters and 20,000 variables. Where the compiler gives up, that is a SyntaxError with its line, and never a wrong program.
 
 Tested with `tests/spec/limits.omg`.

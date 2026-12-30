@@ -1,4 +1,4 @@
-<!-- Translated from English page a9a9cec5. -->
+<!-- Translated from English page f7c98521. -->
 
 # Configurações
 
@@ -19,6 +19,8 @@ rede e as pessoas.
   microfone, qual é ele e quais programas estão ouvindo
 - **Rede**: como o computador está conectado, e as redes sem fio; o endereço vem do roteador, ou
   você o digita
+- **Bluetooth**: quais teclados, mouses, fones e alto-falantes sem cabo este computador conhece, e
+  outros que estão perto
 - **Firewall**: quem pode chamar este computador, e quem foi recusado ultimamente. “Deixar entrar…” faz uma
   regra de um deles
 - **Acesso remoto**: se outros podem entrar aqui com [ssh](../commands/ssh.md), quem, de onde e com quais

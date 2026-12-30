@@ -66,6 +66,9 @@ operator of a class, and somebody who goes from one to the other, ends some earl
 go of others. The reference does this with coroutines of its own, so a mistake that machine
 code makes there may be made twice. The other ways show it.
 Then:
+In three programs of ten the classes come from two files, one with the parents and one with
+procs that make a class from a parent they get, imported in either order: whichever comes first
+is compiled before anybody has read the other.
 
 - the text parses to the same tree again;
 - `omg --check` has nothing to say about it;

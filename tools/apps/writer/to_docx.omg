@@ -1,0 +1,1027 @@
+;;;omg
+
+# tools/apps/writer/to_docx.omg: our documents as documents of Word (.docx)
+#
+#     alloc b := to_docx.written(doc, flow.Edges(doc))
+#
+# What is written is ISO 29500 in its transitional form, with every element in the order that the
+# standard asks for: Word opens nothing else. All that docx.omg reads into a document is written so
+# that it reads the same again. What a document of ours can say and Word cannot is told by unkept()
+# in texts.omg.
+
+import "std/str" as str
+import "../../draw/unicode.omg" as unicode
+import "../../lib/parts.omg" as parts
+import "../../lib/utf8.omg" as utf8
+import "../../lib/xml.omg" as xml
+import "model.omg" as model
+import "numerals.omg" as numerals
+import "review.omg" as review
+
+alloc W := "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+alloc SPACES := {
+    "xmlns:w": W, "xmlns:r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+    "xmlns:wp": "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing",
+    "xmlns:a": "http://schemas.openxmlformats.org/drawingml/2006/main", "xmlns:pic": "http://schemas.openxmlformats.org/drawingml/2006/picture",
+    "xmlns:mc": "http://schemas.openxmlformats.org/markup-compatibility/2006", "xmlns:w14": "http://schemas.microsoft.com/office/word/2010/wordml", "xmlns:w15": "http://schemas.microsoft.com/office/word/2012/wordml", "mc:Ignorable": "w14 w15"
+}
+alloc TYPE := "application/vnd.openxmlformats-officedocument.wordprocessingml."
+alloc ENDS := {"image/png": "png", "image/jpeg": "jpeg", "image/jpg": "jpg", "image/gif": "gif", "image/webp": "webp", "image/svg+xml": "svg", "image/bmp": "bmp", "image/tiff": "tiff", "image/x-emf": "emf", "image/x-wmf": "wmf"}
+# Names of styles that Word knows by itself, as it writes them.
+alloc OWN := ["header", "footer", "caption", "footnote text", "footnote reference", "endnote text", "endnote reference"]
+alloc KINDS := {"01": "decimalZero", a: "lowerLetter", A: "upperLetter", i: "lowerRoman", I: "upperRoman", ab: "lowerLetter", AB: "upperLetter"}
+alloc FIELDS := {page: "PAGE", pages: "NUMPAGES", date: "DATE", time: "TIME", title: "TITLE", author: "AUTHOR", subject: "SUBJECT"}
+
+proc twips(v) { return int(floor(v * 20 + 0.5)) }
+proc emu(v) { return int(floor(v * 12700 + 0.5)) }
+proc hex(v) { return f"{v:06X}" }
+proc on(v) { return v ? none : "0" }
+proc between(v, from, to) { return v < from ? from : v > to ? to : v }
+
+class Writer {
+    proc init(doc, edges) {
+        self.doc := doc
+        self.edges := edges                      # flow.Edges, or none: how high headers are
+        self.z := parts.Writer("docx")
+        self.w := none                           # what the part that is being written goes to
+        self.part := ""                          # and its name
+        self.ids := {}                           # "p Heading 1" -> the id of a style
+        self.nums := {}                          # id of a list -> its number
+        self.media := {}                         # number of a picture -> its part
+        self.notes := {foot: [], end: []}        # the stories, in their order
+        self.count := 0                          # of pictures and bookmarks: each has a number
+        self.stories := {}                       # id of a header or footer -> its part
+        self.open := none                        # the table of contents that is open
+        alloc away := [c.id for c in review.comments_in_edges(doc)]    # Word has none in headers and footers
+        self.remarks := [c for c in review.comments(doc) if not (c.id in away)]    # in the order of the text; their number there is their id
+        self.talks := {}                         # id of a comment -> its number and those of its answers
+        self.left := {}                          # and in how many more pieces of text it is
+        self.begun := {}                         # those whose text has begun
+        self.find_talks()
+        self.para_id := none                     # for the next paragraph
+        self.around := {}                        # who has added the row that is written, or would take it away
+        # Word 2013 and later lay out some things in another way than those before
+        self.new := not has_key(doc.settings, "shrinks") or doc.settings.shrinks
+    }
+
+    proc all() {
+        alloc z := self.z
+        if has_key(self.doc.settings, "from_left") and self.doc.settings.from_left { self.tabs_moved() }
+        self.name_styles()
+        self.number_lists()
+        z.relate("", "officeDocument", "word/document.xml")
+        alloc main := "word/document.xml"
+        self.begin(main, "w:document")
+        self.w.open("w:body", {})
+        self.body()
+        self.w.close()
+        self.finish("document.main+xml", "")
+        for [which, name] in [["foot", "footnotes"], ["end", "endnotes"]] { self.write_notes(which, name) }
+        if length(self.remarks) > 0 { self.write_comments() }
+        self.begin("word/styles.xml", "w:styles")
+        self.write_styles()
+        self.finish("styles+xml", "styles")
+        if length(self.doc.lists) > 0 {
+            self.begin("word/numbering.xml", "w:numbering")
+            self.write_lists()
+            self.finish("numbering+xml", "numbering")
+        }
+        self.begin("word/settings.xml", "w:settings")
+        self.write_settings()
+        self.finish("settings+xml", "settings")
+        z.about(self.doc.about)
+        return z.bytes()
+    }
+    proc begin(name, element) {
+        self.part := name
+        self.w := xml.Writer(none)
+        self.w.open(element, SPACES)
+        return none
+    }
+    # The part is done; kind is what leads to it from the document.
+    proc finish(type, kind) {
+        self.z.add(self.part, self.w.bytes(), TYPE + type)
+        return kind == "" ? "" : self.z.relate("word/document.xml", kind, self.part)
+    }
+
+    # --- styles ---
+
+    proc name_styles() {
+        alloc taken := {"DefaultParagraphFont": true, "TableNormal": true}
+        for [letter, all] in [["p", self.doc.styles], ["c", self.doc.marks]] {
+            for name in dict_keys(all) {
+                alloc id := ""
+                for c in utf8.cps(name) { if c >= 48 and c <= 57 or c >= 65 and c <= 90 or c >= 97 and c <= 122 { id := id + chr(c) } }
+                if id == "" { id := "Style" }
+                alloc more := 1
+                alloc tried := id
+                loop has_key(taken, tried) {
+                    more += 1
+                    tried := f"{id}{more}"
+                }
+                taken[tried] := true
+                self.ids[letter + " " + name] := tried
+            }
+        }
+        return none
+    }
+    proc write_styles() {
+        alloc w := self.w
+        w.open("w:docDefaults", {})
+        w.open("w:rPrDefault", {})
+        # only what is not so anyway: other programs take what is said here for more than a default
+        alloc bare := model.blank().base
+        alloc plain := {**bare.looks, kern: 0.0}
+        self.letters({k: v for k, v in self.doc.base.looks if not has_key(plain, k) or k in ["font", "size"] or v != plain[k]}, false)
+        w.close()
+        w.open("w:pPrDefault", {})
+        self.paragraph_says({shape: {k: v for k, v in self.doc.base.shape if k == "id" or v != bare.shape[k]}, style: "", list: none}, none, [], true)
+        w.close()
+        w.close()
+        for name, s in self.doc.styles {
+            w.open("w:style", {"w:type": "paragraph", "w:default": name == "Normal" ? "1" : none, "w:customStyle": is_word(name) ? none : "1", "w:styleId": self.ids["p " + name]})
+            w.one("w:name", {"w:val": word_name(name)})
+            if s.based != "" and has_key(self.ids, "p " + s.based) { w.one("w:basedOn", {"w:val": self.ids["p " + s.based]}) }
+            if s.next != "" and has_key(self.ids, "p " + s.next) { w.one("w:next", {"w:val": self.ids["p " + s.next]}) }
+            w.one("w:qFormat", {})
+            alloc before := []
+            for b in model.chain(self.doc.styles, s.based) { if has_key(b.shape, "tabs") {
+                before := b.shape.tabs
+                break
+            } }
+            self.paragraph_says({shape: s.shape, style: "", list: s.list}, none, before, false)
+            self.letters(s.looks, false)
+            w.close()
+        }
+        w.open("w:style", {"w:type": "character", "w:default": "1", "w:styleId": "DefaultParagraphFont"})
+        w.one("w:name", {"w:val": "Default Paragraph Font"})
+        w.one("w:uiPriority", {"w:val": 1})
+        w.one("w:semiHidden", {})
+        w.close()
+        w.open("w:style", {"w:type": "table", "w:default": "1", "w:styleId": "TableNormal"})
+        w.one("w:name", {"w:val": "Normal Table"})
+        w.one("w:uiPriority", {"w:val": 99})
+        w.one("w:semiHidden", {})
+        w.open("w:tblPr", {})
+        w.one("w:tblInd", {"w:w": 0, "w:type": "dxa"})
+        self.pads("w:tblCellMar", [0.0, 5.4, 0.0, 5.4])
+        w.close()
+        w.close()
+        for name, m in self.doc.marks {
+            w.open("w:style", {"w:type": "character", "w:customStyle": is_word(name) ? none : "1", "w:styleId": self.ids["c " + name]})
+            w.one("w:name", {"w:val": word_name(name)})
+            w.one("w:basedOn", {"w:val": m.based != "" and has_key(self.ids, "c " + m.based) ? self.ids["c " + m.based] : "DefaultParagraphFont"})
+            w.one("w:qFormat", {})
+            self.letters(m.looks, false)
+            w.close()
+        }
+        return none
+    }
+
+    # A w:rPr with what these looks say, or nothing when they say nothing. right: letters of a script
+    # that is written from the right.
+    # ends: what is suggested about the end of a paragraph that this is the mark of.
+    proc letters(l, right, ends := none) {
+        alloc w := self.w
+        alloc n := 0
+        for k in dict_keys(l) { if not (k in ["id", "link", "thing", "notes", "added", "gone"]) { n += 1 } }
+        if n == 0 and not right and ends == none { return none }
+        w.open("w:rPr", {})
+        if ends != none { for [k, name] in [["added", "w:ins"], ["gone", "w:del"]] { if has_key(ends, k) { w.one(name, self.by(ends[k])) } } }
+        if has_key(l, "mark") and has_key(self.ids, "c " + l.mark) { w.one("w:rStyle", {"w:val": self.ids["c " + l.mark]}) }
+        if has_key(l, "font") { w.one("w:rFonts", {"w:ascii": l.font, "w:hAnsi": l.font, "w:eastAsia": has_key(l, "east") ? l.east : none, "w:cs": l.font}) } elif has_key(l, "east") { w.one("w:rFonts", {"w:eastAsia": l.east}) }
+        if has_key(l, "bold") {
+            w.one("w:b", {"w:val": on(l.bold)})
+            w.one("w:bCs", {"w:val": on(l.bold)})
+        }
+        if has_key(l, "italic") {
+            w.one("w:i", {"w:val": on(l.italic)})
+            w.one("w:iCs", {"w:val": on(l.italic)})
+        }
+        if has_key(l, "caps") {
+            w.one("w:caps", {"w:val": on(l.caps == "all")})
+            w.one("w:smallCaps", {"w:val": on(l.caps == "small")})
+        }
+        if has_key(l, "strike") { w.one("w:strike", {"w:val": on(l.strike)}) }
+        if has_key(l, "hidden") { w.one("w:vanish", {"w:val": on(l.hidden)}) }
+        if has_key(l, "color") { w.one("w:color", {"w:val": l.color < 0 ? "auto" : hex(l.color)}) }
+        if has_key(l, "space") { w.one("w:spacing", {"w:val": twips(l.space)}) }
+        if has_key(l, "kern") { w.one("w:kern", {"w:val": int(floor(l.kern * 2 + 0.5))}) }
+        if has_key(l, "rise") { w.one("w:position", {"w:val": int(floor(l.rise * 2 + 0.5))}) }
+        if has_key(l, "size") {
+            alloc half := int(floor(l.size * 2 + 0.5))
+            w.one("w:sz", {"w:val": half < 2 ? 2 : half})
+            w.one("w:szCs", {"w:val": half < 2 ? 2 : half})
+        }
+        if has_key(l, "back") and l.back < 0 { w.one("w:highlight", {"w:val": "none"}) }
+        if has_key(l, "under") { w.one("w:u", {"w:val": l.under == "dashed" ? "dash" : l.under}) }
+        if has_key(l, "back") { w.one("w:shd", {"w:val": "clear", "w:color": "auto", "w:fill": l.back < 0 ? "auto" : hex(l.back)}) }
+        if has_key(l, "lift") { w.one("w:vertAlign", {"w:val": l.lift == "up" ? "superscript" : l.lift == "down" ? "subscript" : "baseline"}) }
+        if right { w.one("w:rtl", {}) }
+        if has_key(l, "lang") and l.lang != "" { w.one("w:lang", {"w:val": l.lang, "w:bidi": right ? l.lang : none}) }
+        w.close()
+        return none
+    }
+    proc edge(name, e) {
+        alloc [wide, color, kind, gap] := e
+        if wide <= 0 { return self.w.one(name, {"w:val": "nil"}) }
+        return self.w.one(name, {"w:val": kind, "w:sz": between(int(floor(wide * 8 / (kind == "double" ? 3 : 1) + 0.5)), 2, 96), "w:space": int(floor(gap + 0.5)), "w:color": color < 0 ? "auto" : hex(color)})
+    }
+    # A w:pPr. p: {shape, style, list, mark}; section: the sectPr goes into it; before: the tabs
+    # of the style. all: what holds where nobody says anything.
+    proc paragraph_says(p, section, before, all) {
+        alloc w := self.w
+        alloc s := p.shape
+        alloc marked := has_key(p, "mark") and length(p.mark) > 1
+        alloc ends := has_key(p, "ends") ? p.ends : none
+        if length(self.around) > 0 and has_key(p, "ends") { ends := {**self.around, **(ends ?? {})} }
+        if length(s) < 2 and (p.style == "" or p.style == "Normal") and p.list == none and section == none and not marked and ends == none { return none }
+        w.open("w:pPr", {})
+        if p.style != "" and p.style != "Normal" and has_key(self.ids, "p " + p.style) { w.one("w:pStyle", {"w:val": self.ids["p " + p.style]}) }
+        if has_key(s, "keep") { w.one("w:keepNext", {"w:val": on(s.keep)}) }
+        if has_key(s, "whole") { w.one("w:keepLines", {"w:val": on(s.whole)}) }
+        if has_key(s, "breaks") { if s.breaks == "page" or not all and s.breaks == "" { w.one("w:pageBreakBefore", {"w:val": on(s.breaks == "page")}) } }
+        if has_key(s, "widow") { w.one("w:widowControl", {"w:val": on(s.widow)}) }
+        if p.list != none {
+            w.open("w:numPr", {})
+            w.one("w:ilvl", {"w:val": p.list.level})
+            w.one("w:numId", {"w:val": has_key(self.nums, p.list.id) ? self.nums[p.list.id] : 0})
+            w.close()
+        }
+        if has_key(s, "edges") {
+            w.open("w:pBdr", {})
+            for side in ["top", "left", "bottom", "right"] {
+                if has_key(s.edges, side) { self.edge("w:" + side, s.edges[side]) } elif not all { self.edge("w:" + side, [0.0, 0, "single", 0.0]) }
+            }
+            w.close()
+        }
+        if has_key(s, "shade") { w.one("w:shd", {"w:val": "clear", "w:color": "auto", "w:fill": s.shade < 0 ? "auto" : hex(s.shade)}) }
+        if has_key(s, "tabs") {
+            alloc list := []
+            for t in before {
+                alloc stays := false
+                for o in s.tabs { if abs(o[0] - t[0]) < 0.3 { stays := true } }
+                if not stays { append(list, [t[0], "clear", ""]) }
+            }
+            for t in s.tabs { append(list, t) }
+            if length(list) > 0 {
+                w.open("w:tabs", {})
+                for [at, kind, sign] in list {
+                    w.one("w:tab", {
+                        "w:val": kind == "point" ? "decimal" : kind,
+                        "w:leader": sign == "." ? "dot" : sign == "-" ? "hyphen" : sign == "_" ? "underscore" : sign == "·" ? "middleDot" : none, "w:pos": twips(at)
+                    })
+                }
+                w.close()
+            }
+        }
+        if has_key(s, "rtl") { w.one("w:bidi", {"w:val": on(s.rtl)}) }
+        if has_key(s, "snaps") { w.one("w:snapToGrid", {"w:val": on(s.snaps)}) }
+        if has_key(s, "before") or has_key(s, "after") or has_key(s, "line") or has_key(s, "web_before") or has_key(s, "web_after") {
+            w.one("w:spacing", {
+                "w:before": has_key(s, "before") ? twips(s.before) : none, "w:beforeAutospacing": has_key(s, "web_before") ? s.web_before ? 1 : 0 : none,
+                "w:after": has_key(s, "after") ? twips(s.after) : none, "w:afterAutospacing": has_key(s, "web_after") ? s.web_after ? 1 : 0 : none,
+                "w:line": has_key(s, "line") ? int(floor(s.line[0] * (s.line[1] == 0 ? 240 : 20) + 0.5)) : none,
+                "w:lineRule": has_key(s, "line") ? ["auto", "exact", "atLeast"][s.line[1]] : none
+            })
+        }
+        if has_key(s, "left") or has_key(s, "right") or has_key(s, "first") {
+            w.one("w:ind", {
+                "w:left": has_key(s, "left") ? twips(s.left) : none, "w:right": has_key(s, "right") ? twips(s.right) : none,
+                "w:firstLine": has_key(s, "first") and s.first >= 0 ? twips(s.first) : none, "w:hanging": has_key(s, "first") and s.first < 0 ? twips(0 - s.first) : none
+            })
+        }
+        if has_key(s, "tight") { w.one("w:contextualSpacing", {"w:val": on(s.tight)}) }
+        if has_key(s, "align") { w.one("w:jc", {"w:val": s.align == "both" ? "both" : s.align == "center" ? "center" : s.align == "end" ? "right" : "left"}) }
+        if has_key(s, "level") and not (all and s.level == 0) { w.one("w:outlineLvl", {"w:val": s.level == 0 ? 9 : s.level - 1}) }
+        if marked or ends != none { self.letters(marked ? p.mark : {}, false, ends) }
+        if section != none { self.section(section) }
+        w.close()
+        return none
+    }
+
+    # --- lists ---
+
+    proc number_lists() {
+        for id in dict_keys(self.doc.lists) { self.nums[id] := length(self.nums) + 1 }
+        return none
+    }
+    # Which styles belong to levels of lists: "L3 0" -> its id.
+    proc styled_levels() {
+        alloc out := {}
+        for name, s in self.doc.styles { if s.list != none and has_key(self.nums, s.list.id) { out[f"{s.list.id} {s.list.level}"] := self.ids["p " + name] } }
+        return out
+    }
+    proc write_lists() {
+        alloc w := self.w
+        alloc series := {}                       # name of a series -> [its number, its first list]
+        alloc styled := self.styled_levels()
+        for id, l in self.doc.lists {
+            if has_key(series, l.series) { continue }
+            alloc k := length(series)
+            series[l.series] := [k, id]
+            w.open("w:abstractNum", {"w:abstractNumId": k})
+            w.one("w:multiLevelType", {"w:val": "multilevel"})
+            for n in 0..9 { self.level(n, l.levels[n], has_key(styled, f"{id} {n}") ? styled[f"{id} {n}"] : none) }
+            w.close()
+        }
+        for id, l in self.doc.lists {
+            alloc [k, first] := series[l.series]
+            alloc with := self.doc.lists[first].levels
+            w.open("w:num", {"w:numId": self.nums[id]})
+            w.one("w:abstractNumId", {"w:val": k})
+            for n in 0..9 {
+                alloc own := l.levels[n]
+                alloc anew := has_key(own, "anew")
+                alloc other := id != first and not same_level(own, with[n])
+                if not anew and not other { continue }
+                w.open("w:lvlOverride", {"w:ilvl": n})
+                if anew { w.one("w:startOverride", {"w:val": own.start}) }
+                if other { self.level(n, own, none) }
+                w.close()
+            }
+            w.close()
+        }
+        return none
+    }
+    proc level(n, l, style) {
+        alloc w := self.w
+        w.open("w:lvl", {"w:ilvl": n})
+        w.one("w:start", {"w:val": l.start})
+        self.how("w:numFmt", "w:val", l.kind)
+        if l.again < 9 { w.one("w:lvlRestart", {"w:val": l.again}) }
+        if style != none { w.one("w:pStyle", {"w:val": style}) }
+        if has_key(l, "plain") { w.one("w:isLgl", {}) }
+        if l.after != "tab" { w.one("w:suff", {"w:val": l.after == "none" ? "nothing" : "space"}) }
+        w.one("w:lvlText", {"w:val": l.text})
+        w.one("w:lvlJc", {"w:val": l.align == "end" ? "right" : l.align == "center" ? "center" : "left"})
+        w.open("w:pPr", {})
+        if l.tab != none {
+            w.open("w:tabs", {})
+            w.one("w:tab", {"w:val": "num", "w:pos": twips(l.tab)})
+            w.close()
+        }
+        w.one("w:ind", {"w:left": twips(l.left), "w:firstLine": l.first >= 0 ? twips(l.first) : none, "w:hanging": l.first < 0 ? twips(0 - l.first) : none})
+        w.close()
+        self.letters(l.looks, false)
+        w.close()
+        return none
+    }
+    # How numbers are written: an element whose attribute says so.
+    proc how(element, name, kind) {
+        alloc w := self.w
+        alloc said := {}
+        if numerals.is_padded(kind) and kind != "01" {
+            # 001 came with Word 2010, and those before are to have something too
+            alloc examples := list_join([numerals.written(kind, n) for n in 1..4], ", ")
+            w.open("mc:AlternateContent", {})
+            w.open("mc:Choice", {Requires: "w14"})
+            said[name] := "custom"
+            said["w:format"] := f"{examples}, ..."
+            w.one(element, said)
+            w.close()
+            w.open("mc:Fallback", {})
+            w.one(element, {**said, "w:val": "decimal", "w:format": none})
+            w.close()
+            w.close()
+            return none
+        }
+        said[name] := has_key(KINDS, kind) ? KINDS[kind] : kind
+        return w.one(element, said)
+    }
+
+    # --- settings ---
+
+    proc write_settings() {
+        alloc w := self.w
+        alloc s := self.doc.settings
+        proc has(name) { return has_key(s, name) and s[name] }
+        if has("mirrored") { w.one("w:mirrorMargins", {}) }
+        if has("suggests") { w.one("w:trackRevisions", {}) }
+        w.one("w:defaultTabStop", {"w:val": twips(s.tab)})
+        if has("hyphens") { w.one("w:autoHyphenation", {}) }
+        for id, sec in self.doc.sections { if has_key(sec, "other_even") and sec.other_even {
+            w.one("w:evenAndOddHeaders", {})
+            break
+        } }
+        for [which, name, element] in [["foot", "foot_how", "w:footnotePr"], ["end", "end_how", "w:endnotePr"]] {
+            if not has_key(s, name) and length(self.notes[which]) == 0 { continue }
+            w.open(element, {})
+            if has_key(s, name) { self.how("w:numFmt", "w:val", s[name]) }
+            if length(self.notes[which]) > 0 { for id in [-1, 0] { w.one(which == "foot" ? "w:footnote" : "w:endnote", {"w:id": id}) } }
+            w.close()
+        }
+        w.open("w:compat", {})
+        if has("ragged") { w.one("w:noColumnBalance", {}) }
+        if has("sums") { w.one("w:doNotUseHTMLParagraphAutoSpacing", {}) }
+        if has("grid_in_tables") { w.one("w:adjustLineHeightInTable", {}) }
+        if has("splits") { w.one("w:splitPgBreakAndParaMark", {}) }
+        w.one("w:compatSetting", {"w:name": "compatibilityMode", "w:uri": "http://schemas.microsoft.com/office/word", "w:val": self.new ? 15 : 14})
+        w.close()
+        return none
+    }
+
+    # --- pages ---
+
+    # Where the text and the headers of a section stand: {top, bottom, head, foot, heads, feet}. A page says
+    # there where its text begins and ends, however high the header is. Where a document says how much room is
+    # between the two, that has to be measured. The last two are what the headers of some pages have to push
+    # the text away, where its place is not the same on all pages.
+    proc places(s) {
+        alloc r := {top: s.top, bottom: s.bottom, head: s.head, foot: s.foot, heads: {all: 0.0, even: 0.0, first: 0.0}, feet: {all: 0.0, even: 0.0, first: 0.0}}
+        if self.edges == none or not has_key(s, "opening") and not has_key(s, "head_gap") and not has_key(s, "foot_gap") { return r }
+        alloc tops := {}
+        alloc lows := {}
+        for at in ["all", "even", "first"] {
+            if at == "even" and not (has_key(s, "other_even") and s.other_even) or at == "first" and not s.other_first { continue }
+            alloc o := at == "first" and has_key(s, "opening") ? model.opening_of(s) : s
+            alloc high := s.heads[at] == "" ? 0.0 : self.edges.high(o, s.heads[at])
+            alloc low := s.feet[at] == "" ? 0.0 : self.edges.high(o, s.feet[at])
+            alloc gap := has_key(o, "foot_gap") ? o.foot_gap : 0.0
+            alloc area := has_key(o, "foot_high") ? o.foot_high : 0.0
+            if has_key(o, "foot_gives") { gap := larger(0.0, smaller(gap, area - low)) }
+            if s.feet[at] != "" { area := larger(area, low + gap) }
+            alloc under := s.feet[at] == "" ? o.foot : o.foot + area - gap - low
+            if at == "all" { r.foot := under }
+            tops[at] := {needs: larger(o.top, s.heads[at] == "" ? 0.0 : o.head + high + (has_key(o, "head_gap") ? o.head_gap : 0.0)), has: s.heads[at] == "" ? 0.0 : s.head + high}
+            lows[at] := {needs: larger(o.bottom, s.feet[at] == "" ? 0.0 : o.foot + area), has: low}
+        }
+        for [all, name, more] in [[tops, "top", r.heads], [lows, "bottom", r.feet]] {
+            r[name] := all.all.needs
+            for at, v in all { if v.needs < r[name] { r[name] := v.needs } }
+            alloc some := false
+            for at, v in all {
+                alloc has := name == "bottom" and s.feet[at] != "" ? r.foot + v.has : v.has
+                if v.needs > r[name] + 0.5 and v.needs > has + 0.5 { more[at] := v.needs - (has > 0 ? has : name == "top" ? s.head : r.foot) }
+                if more[at] > 0 or s[name == "top" ? "heads" : "feet"][at] != "" { some := true }
+            }
+            # where only some pages have a header, others may be given an empty one, which takes room as well
+            for at in dict_keys(all) { if some and s[name == "top" ? "heads" : "feet"][at] == "" and more[at] == 0 { more[at] := 0.2 } }
+        }
+        return r
+    }
+
+    proc section(s) {
+        alloc w := self.w
+        alloc places := self.places(s)
+        w.open("w:sectPr", {})
+        for [which, element, kind] in [["heads", "w:headerReference", "header"], ["feet", "w:footerReference", "footer"]] {
+            for at in ["all", "even", "first"] {
+                alloc id := s[which][at]
+                alloc more := places[which][at]
+                alloc old := has_key(self.said, which + at) ? self.said[which + at] : ["", 0.0]
+                # what is not said is that of the section before
+                if id == old[0] and abs(more - old[1]) < 0.1 { continue }
+                self.said[which + at] := [id, more]
+                w.one(element, {"w:type": at == "all" ? "default" : at, "r:id": self.edge_part(id, kind, more)})
+            }
+        }
+        # Word looks for this in the settings, others look here
+        for [name, element] in [["foot_how", "w:footnotePr"], ["end_how", "w:endnotePr"]] { if has_key(self.doc.settings, name) {
+            w.open(element, {})
+            self.how("w:numFmt", "w:val", self.doc.settings[name])
+            w.close()
+        } }
+        w.one("w:type", {"w:val": s.kind == "here" ? "continuous" : s.kind == "even" ? "evenPage" : s.kind == "odd" ? "oddPage" : "nextPage"})
+        w.one("w:pgSz", {"w:w": twips(s.w), "w:h": twips(s.h), "w:orient": s.w > s.h ? "landscape" : none})
+        w.one("w:pgMar", {"w:top": twips(places.top), "w:right": twips(s.right), "w:bottom": twips(places.bottom), "w:left": twips(s.left), "w:header": twips(places.head), "w:footer": twips(places.foot), "w:gutter": 0})
+        if s.number != none or s.how != "decimal" { self.page_numbers(s) }
+        alloc c := s.cols
+        if has_key(c, "widths") {
+            w.open("w:cols", {"w:num": c.n, "w:sep": c.line ? 1 : none, "w:space": twips(c.gap), "w:equalWidth": 0})
+            for [wide, gap] in c.widths { w.one("w:col", {"w:w": twips(wide), "w:space": twips(gap)}) }
+            w.close()
+        } else { w.one("w:cols", {"w:num": c.n > 1 ? c.n : none, "w:sep": c.line ? 1 : none, "w:space": twips(c.gap)}) }
+        if s.other_first { w.one("w:titlePg", {}) }
+        if has_key(s, "grid") { w.one("w:docGrid", {"w:type": "lines", "w:linePitch": twips(s.grid)}) }
+        w.close()
+        return none
+    }
+    alloc said := {}                             # what the section before said of its headers
+    proc page_numbers(s) {
+        alloc start := s.number == none ? none : s.number
+        if numerals.is_padded(s.how) and s.how != "01" {
+            # there is no way to say more than two digits here that all programs know
+            return self.w.one("w:pgNumType", {"w:fmt": "custom", "w:format": f"{numerals.written(s.how, 1)}, {numerals.written(s.how, 2)}, ...", "w:start": start})
+        }
+        return self.w.one("w:pgNumType", {"w:fmt": has_key(KINDS, s.how) ? KINDS[s.how] : s.how, "w:start": start})
+    }
+    # The part with a header or footer: the id that leads to it. "" is one with nothing in it.
+    # more: the room it keeps free towards the text.
+    proc edge_part(id, kind, more) {
+        alloc key := f"{kind} {twips(more)} {id}"
+        if not has_key(self.stories, key) {
+            alloc w := self.w
+            alloc part := self.part
+            alloc open := self.open
+            alloc n := length(self.stories) + 1
+            self.open := none
+            self.stories[key] := ""
+            self.begin(f"word/{kind}{n}.xml", kind == "header" ? "w:hdr" : "w:ftr")
+            self.blocks(self.with_room(id, kind, more))
+            self.stories[key] := self.finish(kind + "+xml", kind)
+            self.w := w
+            self.part := part
+            self.open := open
+        }
+        return self.stories[key]
+    }
+
+    proc with_room(id, kind, more) {
+        if not has_key(self.doc.stories, id) { return [more <= 0 ? model.para([], "Normal") : self.room(more)] }
+        alloc list := self.doc.stories[id].blocks
+        if more <= 0.5 { return list }
+        alloc k := kind == "header" ? length(list) - 1 : 0
+        if list[k].kind != "para" { return kind == "header" ? list + [self.room(more)] : [self.room(more)] + list }
+        alloc full := model.shape_of(self.doc, list[k])
+        alloc own := {**list[k], shape: model.reshaped(list[k].shape, kind == "header" ? {after: full.after + more} : {before: full.before + more})}
+        return list[:k] + [own] + list[k + 1:]
+    }
+    proc room(high) { return {**model.para([], "Normal"), shape: model.shape({before: 0.0, after: 0.0, line: [high, 1]})} }
+
+    # --- text ---
+
+    proc body() {
+        alloc blocks := self.doc.stories.body.blocks
+        alloc now := has_key(self.doc.sections, self.doc.first) ? self.doc.sections[self.doc.first] : model.section(595.3, 841.9)
+        for k, b in blocks {
+            alloc after := none                  # the section that begins behind this block
+            if k + 1 < length(blocks) and blocks[k + 1].begins != none and has_key(self.doc.sections, blocks[k + 1].begins) { after := self.doc.sections[blocks[k + 1].begins] }
+            self.next := k + 1 < length(blocks) ? blocks[k + 1] : none
+            if after == none {
+                self.block(b, none)
+                continue
+            }
+            # What a section says stands in its last paragraph. An empty one that has nothing but this is
+            # left out by those who read it.
+            if b.kind == "para" and length(b.text) > 0 { self.block(b, now) } else {
+                self.block(b, none)
+                self.w.open("w:p", {})
+                self.paragraph_says({shape: model.shape({before: 0.0, after: 0.0, line: [1.0, 1]}), style: "", list: none, mark: model.looks({size: 1.0})}, now, [], false)
+                self.w.close()
+            }
+            now := after
+        }
+        self.section(now)
+        return none
+    }
+    alloc next := none
+    proc blocks(list) {
+        for k, b in list {
+            self.next := k + 1 < length(list) ? list[k + 1] : none
+            self.block(b, none)
+        }
+        return none
+    }
+    proc block(b, section) { return b.kind == "para" ? self.para(b, section) : self.table(b) }
+
+    # Places of tabs that count from where the text begins, counted from the margin as Word does.
+    proc tabs_moved() {
+        alloc styles := {}
+        for name, s in self.doc.styles {
+            alloc full := model.said_by(self.doc.styles, name, "shape", self.doc.base.shape)
+            styles[name] := length(full.tabs) > 0 and (has_key(s.shape, "tabs") or has_key(s.shape, "left")) ? {**s, shape: model.reshaped(s.shape, {tabs: [[t[0] + full.left, t[1], t[2]] for t in full.tabs]})} : s
+        }
+        self.plain_doc := self.doc
+        self.doc := {**self.doc, styles: styles, found: {}}
+        return none
+    }
+    alloc plain_doc := none
+    proc para(p, section) {
+        alloc w := self.w
+        if self.plain_doc != none {
+            alloc full := model.shape_of(self.plain_doc, p)
+            alloc left := full.left
+            alloc now := model.shape_of(self.doc, p).tabs
+            alloc want := [[t[0] + left, t[1], t[2]] for t in full.tabs]
+            if now != want { p := {**p, shape: model.reshaped(p.shape, {tabs: want})} }
+        }
+        alloc next := self.next
+        w.open("w:p", {"w14:paraId": self.para_id})
+        self.para_id := none
+        alloc before := []
+        if has_key(p.shape, "tabs") { for s in model.chain(self.doc.styles, p.style) { if has_key(s.shape, "tabs") {
+            before := s.shape.tabs
+            break
+        } } }
+        self.paragraph_says(p, section, before, false)
+        for name in p.names {
+            self.count += 1
+            w.one("w:bookmarkStart", {"w:id": self.count, "w:name": name})
+            w.one("w:bookmarkEnd", {"w:id": self.count})
+        }
+        if p.of != none and (self.open == none or self.open.id != p.of.id) {
+            self.open := p.of
+            self.mark("begin")
+            w.open("w:r", {})
+            w.leaf("w:instrText", {"xml:space": "preserve"}, f" {p.of.code} ")
+            w.close()
+            self.mark("separate")
+        }
+        if has_key(p.shape, "breaks") and p.shape.breaks == "column" {
+            w.open("w:r", {})
+            w.one("w:br", {"w:type": "column"})
+            w.close()
+        }
+        alloc from := 0
+        alloc link := ""
+        if length(p.text) == 0 and has_key(p.mark, "notes") { self.about(p.mark, true, true, true) }
+        for i, [end, l] in p.runs {
+            alloc to := has_key(l, "link") ? l.link : ""
+            if to != link {
+                if link != "" { w.close() }
+                link := to
+                if to != "" {
+                    alloc at := str_find(to, "#")
+                    w.open("w:hyperlink", at == 0 ? {"w:anchor": to[1:]} : {"r:id": self.z.relate(self.part, "hyperlink", to, true)})
+                }
+            }
+            alloc about := has_key(l, "notes")
+            if about { self.about(l, true, false) }
+            alloc change := self.change_of(l)
+            for [k, name] in [["added", "w:ins"], ["gone", "w:del"]] { if has_key(change, k) { w.open(name, self.by(change[k])) } }
+            self.gone := has_key(change, "gone")
+            if has_key(l, "thing") and l.thing != none { self.thing(l, length(change) > 0) } else { self.letters_of(p.text, from, end, l) }
+            self.gone := false
+            for _, _ in change { w.close() }
+            from := end
+            alloc next_link := i + 1 < length(p.runs) and has_key(p.runs[i + 1][1], "link") ? p.runs[i + 1][1].link : ""
+            if link != "" and next_link != link {
+                w.close()
+                link := ""
+            }
+            if about { self.about(l, false, true) }
+        }
+        if self.open != none and (next == none or next.kind != "para" or next.of == none or next.of.id != self.open.id) {
+            self.mark("end")
+            self.open := none
+        }
+        w.close()
+        return none
+    }
+    # Letters of a row that somebody has added are added, too.
+    proc change_of(l) { return {**self.around, **review.change_in(l)} }
+    alloc gone := false
+    proc by(v) {
+        self.count += 1
+        return {"w:id": self.count, "w:author": v[0], "w:date": v[1] == 0 ? none : parts.written_here(v[1]) + "Z"}
+    }
+    # The beginning, middle or end of a field.
+    proc mark(kind) {
+        self.w.open("w:r", {})
+        self.w.one("w:fldChar", {"w:fldCharType": kind})
+        self.w.close()
+        return none
+    }
+    # Letters that look the same: cut where the script turns around, because letters from the right
+    # have a size and a weight of their own in Word.
+    proc letters_of(text, from, to, l) {
+        alloc start := from
+        alloc right := false
+        for i in from..to {
+            alloc c := text[i]
+            if c < 0x590 and not (c >= 65 and c <= 90 or c >= 97 and c <= 122 or c >= 0xC0) { continue }
+            alloc r := is_right(c)
+            if r != right and not is_neutral(c) {
+                if i > start { self.run(text, start, i, l, right) }
+                start := i
+                right := r
+            }
+        }
+        if to > start { self.run(text, start, to, l, right) }
+        return none
+    }
+    proc run(text, from, to, l, right) {
+        alloc w := self.w
+        w.open("w:r", {})
+        self.letters(l, right)
+        alloc start := from
+        proc flush(i) {
+            if i > start { w.leaf(self.gone ? "w:delText" : "w:t", {"xml:space": "preserve"}, utf8.encode(text[start:i])) }
+            start := i + 1
+        }
+        for i in from..to {
+            alloc c := text[i]
+            if c > 0xAD and c != 0x2011 and c != model.THING or c >= 32 and c < 0xAD { continue }
+            flush(i)
+            match c {
+                case model.TAB { w.one("w:tab", {}) }
+                case model.LINE { w.one("w:br", {}) }
+                case model.PAGE { w.one("w:br", {"w:type": "page"}) }
+                case model.COLUMN { w.one("w:br", {"w:type": "column"}) }
+                case 0x2011 { w.one("w:noBreakHyphen", {}) }
+                case 0xAD { w.one("w:softHyphen", {}) }
+            }
+        }
+        flush(to)
+        w.close()
+        return none
+    }
+
+    # --- pictures, notes, fields ---
+
+    # changing: somebody has suggested it; then a field has to be written in pieces.
+    proc thing(l, changing) {
+        alloc w := self.w
+        alloc t := l.thing
+        if t.kind == "field" and t.what != "number" {
+            alloc code := has_key(t, "code") and t.code != "" ? t.code : has_key(FIELDS, t.what) ? FIELDS[t.what] : ""
+            if code == "" { return none }
+            alloc says := t.says == "" and t.what in ["page", "pages"] ? "1" : t.says
+            if changing {
+                self.mark("begin")
+                w.open("w:r", {})
+                w.leaf(self.gone ? "w:delInstrText" : "w:instrText", {"xml:space": "preserve"}, f" {code} ")
+                w.close()
+                self.mark("separate")
+                w.open("w:r", {})
+                self.letters(l, false)
+                w.leaf(self.gone ? "w:delText" : "w:t", {"xml:space": "preserve"}, says)
+                w.close()
+                return self.mark("end")
+            }
+            w.open("w:fldSimple", {"w:instr": f" {code} "})
+            w.open("w:r", {})
+            self.letters(l, false)
+            w.leaf("w:t", {"xml:space": "preserve"}, says)
+            w.close()
+            w.close()
+            return none
+        }
+        if t.kind == "other" { return none }
+        w.open("w:r", {})
+        self.letters(l, false)
+        if t.kind == "field" { w.one(self.kind_of_note(t.story) == "end" ? "w:endnoteRef" : "w:footnoteRef", {}) }
+        if t.kind == "note" {
+            alloc list := self.notes[t.end ? "end" : "foot"]
+            append(list, t.story)
+            alloc own := has_key(t, "says") and t.says != ""
+            w.one(t.end ? "w:endnoteReference" : "w:footnoteReference", {"w:customMarkFollows": own ? 1 : none, "w:id": length(list)})
+        }
+        if t.kind == "picture" { self.picture(t) }
+        w.close()
+        return none
+    }
+    proc kind_of_note(story) { return self.part == "word/endnotes.xml" ? "end" : "foot" }
+    proc picture(t) {
+        alloc w := self.w
+        alloc key := f"{t.pic.v}"
+        if not has_key(self.media, key) {
+            alloc end := has_key(ENDS, t.pic.type) ? ENDS[t.pic.type] : "bin"
+            self.media[key] := f"word/media/image{length(self.media) + 1}.{end}"
+            self.z.add(self.media[key], t.pic.bytes, "")
+        }
+        alloc id := self.z.relate(self.part, "image", self.media[key])
+        self.count += 1
+        alloc size := {cx: emu(t.w), cy: emu(t.h)}
+        alloc says := t.says == "" ? none : t.says
+        w.open("w:drawing", {})
+        alloc p := has_key(t, "place") ? t.place : none
+        if p == none { w.open("wp:inline", {distT: 0, distB: 0, distL: 0, distR: 0}) } else {
+            alloc gap := has_key(p, "gap") ? p.gap : [0.0, 9.0, 0.0, 9.0]
+            w.open("wp:anchor", {distT: emu(gap[0]), distB: emu(gap[2]), distL: emu(gap[3]), distR: emu(gap[1]), simplePos: 0, relativeHeight: self.count, behindDoc: p.behind ? 1 : 0, locked: 0, layoutInCell: 1, allowOverlap: 1})
+            w.one("wp:simplePos", {x: 0, y: 0})
+            self.position("wp:positionH", p.across, true)
+            self.position("wp:positionV", p.down, false)
+        }
+        w.one("wp:extent", size)
+        if p != none {
+            if p.wrap == "beside" { w.one("wp:wrapSquare", {wrapText: has_key(p, "side") ? p.side : "bothSides"}) } elif p.wrap == "over" { w.one("wp:wrapTopAndBottom", {}) } else { w.one("wp:wrapNone", {}) }
+        }
+        w.one("wp:docPr", {id: self.count, name: f"Picture {self.count}", descr: says})
+        w.open("a:graphic", {})
+        w.open("a:graphicData", {uri: "http://schemas.openxmlformats.org/drawingml/2006/picture"})
+        w.open("pic:pic", {})
+        w.open("pic:nvPicPr", {})
+        w.one("pic:cNvPr", {id: self.count, name: f"Picture {self.count}", descr: says})
+        w.one("pic:cNvPicPr", {})
+        w.close()
+        w.open("pic:blipFill", {})
+        w.one("a:blip", {"r:embed": id})
+        if has_key(t, "crop") and t.crop != none {
+            alloc c := [int(floor(v * 100000 + 0.5)) for v in t.crop]
+            w.one("a:srcRect", {l: c[0], t: c[1], r: c[2], b: c[3]})
+        }
+        w.open("a:stretch", {})
+        w.one("a:fillRect", {})
+        w.close()
+        w.close()
+        w.open("pic:spPr", {})
+        w.open("a:xfrm", {})
+        w.one("a:off", {x: 0, y: 0})
+        w.one("a:ext", size)
+        w.close()
+        w.open("a:prstGeom", {prst: "rect"})
+        w.one("a:avLst", {})
+        w.close()
+        w.close()
+        for _ in 0..5 { w.close() }
+        return none
+    }
+    proc position(element, p, across) {
+        alloc w := self.w
+        w.open(element, {relativeFrom: p.from == "para" ? "paragraph" : p.from})
+        if has_key(p, "align") {
+            w.leaf("wp:align", {}, p.align == "center" ? "center" : p.align == "end" ? across ? "right" : "bottom" : across ? "left" : "top")
+        } else { w.leaf("wp:posOffset", {}, f"{emu(p.at)}") }
+        w.close()
+        return none
+    }
+
+    proc write_notes(which, name) {
+        if length(self.notes[which]) == 0 { return none }
+        alloc element := which == "foot" ? "w:footnote" : "w:endnote"
+        self.begin(f"word/{name}.xml", f"w:{name}")
+        alloc w := self.w
+        for [id, type, line] in [[-1, "separator", "w:separator"], [0, "continuationSeparator", "w:continuationSeparator"]] {
+            w.open(element, {"w:type": type, "w:id": id})
+            w.open("w:p", {})
+            w.open("w:pPr", {})
+            w.one("w:spacing", {"w:after": 0, "w:line": 240, "w:lineRule": "auto"})
+            w.close()
+            w.open("w:r", {})
+            w.one(line, {})
+            w.close()
+            w.close()
+            w.close()
+        }
+        # a note in a note would go on here, so this is not a loop over a fixed list
+        alloc k := 0
+        loop k < length(self.notes[which]) {
+            w.open(element, {"w:id": k + 1})
+            alloc id := self.notes[which][k]
+            self.blocks(has_key(self.doc.stories, id) ? self.doc.stories[id].blocks : [model.para([], "Normal")])
+            w.close()
+            k += 1
+        }
+        self.finish(name + "+xml", name)
+        return none
+    }
+
+    # --- comments ---
+
+    proc find_talks() {
+        for k, c in self.remarks {
+            if c.to == "" { self.talks[c.id] := [int(k)] } elif has_key(self.talks, c.to) { append(self.talks[c.to], int(k)) }
+        }
+        if length(self.remarks) == 0 { return none }
+        for id in review.stories(self.doc) {
+            review.each(self.doc.stories[id].blocks, [], proc(path, p, next) {
+                for [_, l] in p.runs { if has_key(l, "notes") { for n in l.notes { self.left[n] := (has_key(self.left, n) ? self.left[n] : 0) + 1 } } }
+                }, proc(path, r, row) { })
+        }
+        return none
+    }
+    # Where the text that a comment is about begins and ends, around a piece of it.
+    proc about(l, begins, ends, empty := false) {
+        for n in l.notes {
+            if not has_key(self.talks, n) or empty and (has_key(self.left, n) or has_key(self.begun, n)) { continue }
+            alloc c := self.remarks[self.talks[n][0]]
+            if begins and not c.point and not has_key(self.begun, n) and has_key(self.left, n) { for k in self.talks[n] { self.w.one("w:commentRangeStart", {"w:id": k}) } }
+            self.begun[n] := true
+            if not ends { continue }
+            if has_key(self.left, n) {
+                self.left[n] -= 1
+                if self.left[n] > 0 { continue }
+            }
+            for k in self.talks[n] {
+                if not c.point and has_key(self.left, n) { self.w.one("w:commentRangeEnd", {"w:id": k}) }
+                self.w.open("w:r", {})
+                self.w.one("w:commentReference", {"w:id": k})
+                self.w.close()
+            }
+        }
+        return none
+    }
+    proc write_comments() {
+        self.begin("word/comments.xml", "w:comments")
+        alloc w := self.w
+        for k, c in self.remarks {
+            w.open("w:comment", {"w:id": int(k), "w:author": c.who, "w:date": c.when == 0 ? none : parts.written_here(c.when) + "Z", "w:initials": c.short == "" ? none : c.short})
+            alloc blocks := self.doc.stories[c.id].blocks
+            for i, b in blocks {
+                self.next := none
+                if i == length(blocks) - 1 { self.para_id := para_id(k) }
+                self.block(b, none)
+            }
+            w.close()
+        }
+        self.finish("comments+xml", "comments")
+        self.begin("word/commentsExtended.xml", "w15:commentsEx")
+        for k, c in self.remarks { self.w.one("w15:commentEx", {"w15:paraId": para_id(k), "w15:paraIdParent": c.to == "" or not has_key(self.talks, c.to) ? none : para_id(self.talks[c.to][0]), "w15:done": c.done ? 1 : 0}) }
+        self.finish("commentsExtended+xml", "commentsExtended")
+        return none
+    }
+
+    # --- tables ---
+
+    proc pads(element, v) {
+        self.w.open(element, {})
+        for [name, k] in [["w:top", 0], ["w:left", 3], ["w:bottom", 2], ["w:right", 1]] { self.w.one(name, {"w:w": twips(v[k]), "w:type": "dxa"}) }
+        self.w.close()
+        return none
+    }
+    proc table(t) {
+        alloc w := self.w
+        alloc wide := 0.0
+        for v in t.widths { wide += v }
+        w.open("w:tbl", {})
+        w.open("w:tblPr", {})
+        if has_key(t, "rtl") and t.rtl { w.one("w:bidiVisual", {}) }
+        w.one("w:tblW", {"w:w": twips(wide), "w:type": "dxa"})
+        if t.align != "start" { w.one("w:jc", {"w:val": t.align == "center" ? "center" : "right"}) }
+        # until 2010 the text in a table stood where it says, later the table itself
+        if t.align == "start" { w.one("w:tblInd", {"w:w": twips(t.left + (self.new ? 0.0 : t.pads[3])), "w:type": "dxa"}) }
+        w.one("w:tblLayout", {"w:type": "fixed"})
+        self.pads("w:tblCellMar", t.pads)
+        w.one("w:tblLook", {"w:val": "0000"})
+        w.close()
+        w.open("w:tblGrid", {})
+        for v in t.widths { w.one("w:gridCol", {"w:w": twips(v)}) }
+        w.close()
+        for r in t.rows {
+            w.open("w:tr", {})
+            alloc outer := self.around
+            alloc change := review.change_in(r)
+            if length(change) > 0 { self.around := {**outer, **change} }
+            if r.whole or r.high > 0 or r.head or length(change) > 0 {
+                w.open("w:trPr", {})
+                if r.whole { w.one("w:cantSplit", {}) }
+                if r.high > 0 { w.one("w:trHeight", {"w:val": twips(r.high), "w:hRule": r.exact ? "exact" : "atLeast"}) }
+                if r.head { w.one("w:tblHeader", {}) }
+                for [k, name] in [["added", "w:ins"], ["gone", "w:del"]] { if has_key(change, k) { w.one(name, self.by(change[k])) } }
+                w.close()
+            }
+            alloc k := 0
+            for c in r.cells {
+                alloc own := 0.0
+                for j in k..k + c.span { if j < length(t.widths) { own += t.widths[j] } }
+                k += c.span
+                self.cell(c, own, c.down == 0 or c.down == 1 and self.goes_on(t, r, k - c.span))
+            }
+            self.around := outer
+            w.close()
+        }
+        w.close()
+        return none
+    }
+    # Does the cell in this row that begins at column x go on in the row below?
+    proc goes_on(t, r, x) {
+        alloc at := -1
+        for k, row in t.rows { if row.id == r.id { at := k } }
+        if at < 0 or at + 1 >= length(t.rows) { return false }
+        alloc k := 0
+        for c in t.rows[at + 1].cells {
+            if k == x { return c.down == 0 }
+            k += c.span
+        }
+        return false
+    }
+    proc cell(c, wide, joined) {
+        alloc w := self.w
+        w.open("w:tc", {})
+        w.open("w:tcPr", {})
+        w.one("w:tcW", {"w:w": twips(wide), "w:type": "dxa"})
+        if c.span > 1 { w.one("w:gridSpan", {"w:val": c.span}) }
+        if joined { w.one("w:vMerge", {"w:val": c.down == 0 ? none : "restart"}) }
+        if length(c.edges) > 0 {
+            w.open("w:tcBorders", {})
+            for side in ["top", "left", "bottom", "right"] { if has_key(c.edges, side) { self.edge("w:" + side, c.edges[side]) } }
+            w.close()
+        }
+        if c.shade >= 0 { w.one("w:shd", {"w:val": "clear", "w:color": "auto", "w:fill": hex(c.shade)}) }
+        if c.pads != none { self.pads("w:tcMar", c.pads) }
+        if c.stand != "top" { w.one("w:vAlign", {"w:val": c.stand}) }
+        w.close()
+        alloc next := self.next
+        self.blocks(c.blocks)
+        self.next := next
+        w.close()
+        return none
+    }
+}
+
+# A number of its own for a paragraph: eight digits, below 80000000.
+proc para_id(k) { return f"{0x20000000 + k:08X}" }
+proc is_right(c) {
+    alloc d := unicode.direction(c)
+    return d == unicode.R or d == unicode.AL
+}
+proc is_neutral(c) {
+    alloc d := unicode.direction(c)
+    return d != unicode.L and d != unicode.R and d != unicode.AL
+}
+proc same_level(a, b) {
+    for k in ["kind", "text", "start", "left", "first", "after", "align", "again", "tab"] { if a[k] != b[k] { return false } }
+    return a.looks.id == b.looks.id and has_key(a, "plain") == has_key(b, "plain")
+}
+proc is_word(name) { return word_name(name) != name or name in ["Normal", "Title", "Subtitle", "Quote", "Intense Quote", "Strong", "Emphasis", "List Paragraph", "Hyperlink", "No Spacing", "TOC Heading", "List Bullet", "List Number", "Body Text"] }
+proc word_name(name) {
+    alloc low := str.to_lower(name)
+    if low in OWN or str.starts_with(low, "heading ") and length(low) == 9 or str.starts_with(low, "toc ") and length(low) == 5 { return low }
+    return name
+}
+
+proc written(doc, edges) { return Writer(doc, edges).all() }
+proc larger(a, b) { return a > b ? a : b }
+proc smaller(a, b) { return a < b ? a : b }

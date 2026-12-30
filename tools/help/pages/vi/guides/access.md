@@ -1,4 +1,4 @@
-<!-- Translated from English page 0f64cedc. -->
+<!-- Translated from English page ea59f828. -->
 
 # Nhìn, nghe và đôi tay
 
@@ -39,6 +39,12 @@ Trên máy tính mới, trình đọc cũng giúp trong những bước đầu t
 - `Ctrl+Shift+H`: danh sách các đề mục; `Enter` đi đến một đề mục
 - `F7`: một con trỏ trong trang, các phím mũi tên đưa nó đi trong văn bản
 - `H`, `Shift+H`, `1` đến `6`: khi có con trỏ, đến đề mục tiếp theo, đề mục trước, đề mục tiếp theo của cấp đó
+
+### Thư trên giấy
+
+Với máy quét, máy tính đọc thư cho bạn nghe. Hãy mở [Quét](../programs/scan.md), quét trang rồi
+đến trang đó bằng `Tab`: trình đọc màn hình nói những gì được viết ở đó. Nó cũng làm vậy với các
+tệp PDF chỉ gồm hình ảnh, trong [Tài liệu](../programs/documents.md).
 
 ## Không cần chuột
 

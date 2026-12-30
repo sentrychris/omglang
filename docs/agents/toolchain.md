@@ -31,7 +31,7 @@ starts another program (`cc`).
 | `omg --vm f.omg` | the same on the VM (`use_vm`); also `--vm f.omgb` and `--vm -e` |
 | `omg f.omgb` | `run_omgb` |
 | `omg -e` / `--eval` | `run_source_text(code, "<eval>", args)` |
-| `omg --fmt [--check]` | `fmt_files` → `fmt_source` (4-space brace/bracket/paren-aware formatter; `--check` exits 1 if any file differs) |
+| `omg --fmt [--check]` | `fmt_files` → `src/format.omg` (all of the one style, from tokens, [ADR 104](../adr/0104-one-way-to-write-a-program.md); `--check` exits 1 if any file differs) |
 | `omg --test [--only TEXT] [--all] [path...]` | `run_tests` → `test_collect_files` finds the `*_test.omg` files, `test_names` their procs `test_*`. A file that has some runs in a process of its own through `omg -e` and `test_program`, a few lines that call `run` of `std/test`; any other file runs as it is and counts as one test. `--cover`: [below](#srccoveromg-which-statements-ran) |
 | REPL | `run_repl`, `repl_compile_and_run` (globals persist: `compile_source_with_globals`) |
 | `--compile` | `compile_only` |
@@ -886,7 +886,7 @@ end:
   `setup_runs`): each text is in `omg_lits`, and a list or dict of constants, a class or
   a row of procs is a piece of `omg_parts`, which `omg_build_parts()` goes through.
 - **How long the C compiler takes counts**, more than how fast the top level runs
-  ([ADR 114](../adr/0114-c-that-is-compiled-quickly.md)). What is rare goes into a proc of
+  ([ADR 127](../adr/0127-c-that-is-compiled-quickly.md)). What is rare goes into a proc of
   the runtime with `OMG_NOINLINE`, not into each place where it could happen.
 - **Rows**: in a program with a `try`, what a proc owns is also on a second
   stack, from which an error gives it back

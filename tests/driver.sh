@@ -25,7 +25,7 @@ EOF
 # === Mode 1: omg <file.omg> ============================================
 section "Driver: omg <file.omg>"
 
-expected="args: [$TMPDIR_TEST/fixture.omg, foo, bar]
+expected="args: [\"$TMPDIR_TEST/fixture.omg\", \"foo\", \"bar\"]
 len: 3
 square(7) = 49"
 assert_stdout "compile and run with forwarded args" "$expected" \
@@ -50,7 +50,7 @@ section "Driver: omg <file.omgb>"
 
 # Compile fixture once, then run via the bytecode path.
 "$OMG_NATIVE" --compile "$TMPDIR_TEST/fixture.omg" "$TMPDIR_TEST/fixture.omgb" >/dev/null
-expected="args: [$TMPDIR_TEST/fixture.omgb, x, y]
+expected="args: [\"$TMPDIR_TEST/fixture.omgb\", \"x\", \"y\"]
 len: 3
 square(7) = 49"
 assert_stdout "run precompiled bytecode" "$expected" \
@@ -59,11 +59,11 @@ assert_stdout "run precompiled bytecode" "$expected" \
 # === Machine code in memory, and omg --vm ==============================
 section "Driver: omg --vm"
 
-assert_stdout "--vm forwards arguments too" "args: [$TMPDIR_TEST/fixture.omg, x, y]
+assert_stdout "--vm forwards arguments too" "args: [\"$TMPDIR_TEST/fixture.omg\", \"x\", \"y\"]
 len: 3
 square(7) = 49" \
     "$OMG_NATIVE" --vm "$TMPDIR_TEST/fixture.omg" x y
-assert_stdout "--vm runs bytecode" "args: [$TMPDIR_TEST/fixture.omgb, x, y]
+assert_stdout "--vm runs bytecode" "args: [\"$TMPDIR_TEST/fixture.omgb\", \"x\", \"y\"]
 len: 3
 square(7) = 49" \
     "$OMG_NATIVE" --vm "$TMPDIR_TEST/fixture.omgb" x y
@@ -86,7 +86,7 @@ emit outer()
 EOF
 for way in "" --vm; do
     ways_out=$(echo "from stdin" | "$OMG_NATIVE" $way "$TMPDIR_TEST/ways.omg" a b 2>"$TMPDIR_TEST/ways.err") && ways_rc=0 || ways_rc=$?
-    assert_eq "omg ${way:-file.omg}: output, arguments and stdin" "[3, true, from stdin]" "$ways_out"
+    assert_eq "omg ${way:-file.omg}: output, arguments and stdin" '[3, true, "from stdin"]' "$ways_out"
     assert_eq "omg ${way:-file.omg}: an uncaught error → exit 1" "1" "$ways_rc"
     assert_eq "omg ${way:-file.omg}: the traceback" "line 10, column 6, in <top-level>
 line 7, column 18, in outer
@@ -339,7 +339,7 @@ is_executable "$TMPDIR_TEST/fixture-aot" && pass "--build produces an executable
 # first argument is its own path, which Windows spells its own way
 # (see assert_program_path), so that line is checked separately.
 aot_out=$("$TMPDIR_TEST/fixture-aot" p q 2>/dev/null)
-aot_self=$(printf '%s\n' "$aot_out" | sed -n '1s/^args: \[\(.*\), p, q\]$/\1/p')
+aot_self=$(printf '%s\n' "$aot_out" | sed -n '1s/^args: \["\(.*\)", "p", "q"\]$/\1/p' | sed 's/\\\\/\\/g')
 assert_program_path "AOT binary sees its own path and arguments" \
     "$TMPDIR_TEST/fixture-aot" "$aot_self"
 assert_eq "AOT binary produces correct output" \
@@ -544,14 +544,14 @@ many_says() {
     done | tr -d '\r'
 }
 many_wanted='shared begins
-[first, 2, 1, 7, x]
+["first", 2, 1, 7, "x"]
 first ends
 exit 0
 own begins
 shared begins
 of the second
 not yet
-[second, 1, 2]
+["second", 1, 2]
 exit 3
 third
 Traceback (most recent call last):
@@ -567,8 +567,8 @@ assert_eq "each program in it does what it does, and nothing of the others" "$ma
 if [ -z "$OMG_WINDOWS" ] && [ -z "${OMG_NATIVE_WRAPPED:-}" ]; then
     ln -s all "$MANY/first"
     ln -s all "$MANY/second"
-    assert_eq "a link to it is the program whose name that has" "[first, 2, 1, 7, a]" "$("$MANY/first" a | grep 7)"
-    assert_eq "with the arguments it would have" "[second, 1, 1]" "$("$MANY/second" | tail -n 1)"
+    assert_eq "a link to it is the program whose name that has" '["first", 2, 1, 7, "a"]' "$("$MANY/first" a | grep 7)"
+    assert_eq "with the arguments it would have" '["second", 1, 1]' "$("$MANY/second" | tail -n 1)"
 fi
 assert_contains "without a name it says which there are" "first, second, third" "$("$MANY/all" 2>&1)"
 assert_exit_code "and that is an error" 1 "$MANY/all" fourth
@@ -664,6 +664,24 @@ if [ -c /dev/full ] && [ -z "$OMG_WINDOWS" ]; then
     one_line "omg --build, disk full" "omg: cannot write '/dev/full'" --build "$TMPDIR_TEST/fixture.omg" /dev/full
 fi
 
+# A program that runs is built again, and an old one stays when the new one does not fit.
+if [ -z "$OMG_WINDOWS" ]; then
+    mkdir -p "$TMPDIR_TEST/anew"
+    printf ';;;omg\nemit "old"\nstdin_read()\n' > "$TMPDIR_TEST/anew.omg"
+    "$OMG_NATIVE" --build "$TMPDIR_TEST/anew.omg" "$TMPDIR_TEST/anew/p" > /dev/null
+    mkfifo "$TMPDIR_TEST/anew.in"
+    "$TMPDIR_TEST/anew/p" < "$TMPDIR_TEST/anew.in" > "$TMPDIR_TEST/anew.out" &
+    exec 9> "$TMPDIR_TEST/anew.in"
+    printf ';;;omg\nemit "new"\n' > "$TMPDIR_TEST/anew.omg"
+    "$OMG_NATIVE" --build "$TMPDIR_TEST/anew.omg" "$TMPDIR_TEST/anew/p" > /dev/null
+    assert_eq "a program that runs can be built again" "new" "$("$TMPDIR_TEST/anew/p" 2>&1)"
+    exec 9>&-
+    wait $!
+    assert_eq "and goes on as it was" "0 old" "$? $(cat "$TMPDIR_TEST/anew.out")"
+    (trap '' XFSZ; ulimit -f 4; "$OMG_NATIVE" --build "$REPO_ROOT/examples/hello_world.omg" "$TMPDIR_TEST/anew/p") > /dev/null 2>&1
+    assert_eq "without room for the new one, the old one stays" "1 new p" "$? $("$TMPDIR_TEST/anew/p" 2>&1) $(ls -A "$TMPDIR_TEST/anew")"
+fi
+
 # === What a program that is made for later calls its files =============
 section "Driver: a built program does not say where it was made"
 
@@ -748,7 +766,7 @@ section "Driver: one stage at a time"
     fail "--compile didn't produce output"
 
 # `omg foo.omgb` runs the bytecode directly, with nothing written to disk.
-expected_vm="args: [$TMPDIR_TEST/fixture-direct.omgb, hi]
+expected_vm="args: [\"$TMPDIR_TEST/fixture-direct.omgb\", \"hi\"]
 len: 2
 square(7) = 49"
 assert_stdout "omg runs .omgb in-process" "$expected_vm" \
@@ -788,7 +806,7 @@ fi
 # And the resulting binary runs correctly. Its own path is checked
 # apart from the rest, as for the --build fixture above.
 direct_out=$("$TMPDIR_TEST/fixture-direct" z 2>/dev/null)
-direct_self=$(printf '%s\n' "$direct_out" | sed -n '1s/^args: \[\(.*\), z\]$/\1/p')
+direct_self=$(printf '%s\n' "$direct_out" | sed -n '1s/^args: \["\(.*\)", "z"\]$/\1/p' | sed 's/\\\\/\\/g')
 assert_program_path "binary built from --emit-c output sees its own path" \
     "$TMPDIR_TEST/fixture-direct" "$direct_self"
 assert_eq "binary built from --emit-c output runs" \
@@ -1091,10 +1109,10 @@ assert_eq "--fmt is quiet when already formatted" "" "$fmt_again_out"
 fmt_lines=$(sed -n '/elif/,/return/p' "$TMPDIR_TEST/fmt-sample.omg")
 assert_eq "--fmt indents what carries on an expression" \
 "    } elif x == 0 and
-        x < 1 or # a comment
+        x < 1 or  # a comment
 
         (x == 9 and
-        x > 8) {
+            x > 8) {
         return [\"zero\", \"\"]" "$fmt_lines"
 
 # A comment that goes on under one behind some code stays there.
@@ -1105,7 +1123,7 @@ proc f() {
                      # and more
                      # of it
     1,          # one
-                     # not under it
+              # nearly under it
   ]
 
                  # alone
@@ -1123,7 +1141,7 @@ proc f() {
                        # and more
                        # of it
         1,          # one
-        # not under it
+                    # nearly under it
     ]
 
     # alone
@@ -1135,8 +1153,36 @@ f()" "$(cat "$TMPDIR_TEST/fmt-notes.omg")"
 fmt_after_run=$("$OMG_NATIVE" "$TMPDIR_TEST/fmt-sample.omg")
 assert_eq "formatted file runs identically to original" "$fmt_before_run" "$fmt_after_run"
 
-assert_exit_code "--fmt --check passes on src/omg.omg" 0 \
-    "$OMG_NATIVE" --fmt --check "$REPO_ROOT/src/omg.omg"
+assert_exit_code "--fmt --check passes on its own source" 0 \
+    "$OMG_NATIVE" --fmt --check "$REPO_ROOT/src/format.omg" "$REPO_ROOT/src/omg.omg"
+
+# Spaces and empty lines, all files in a folder, and a program from stdin.
+mkdir -p "$TMPDIR_TEST/fmt-folder/in/.hidden"
+printf ';;;omg\r\nproc f( a,b ){\r\nreturn a+b\r\n}\r\n\r\n\r\n\r\nemit f(1 , 2)' > "$TMPDIR_TEST/fmt-folder/in/a.omg"
+cp "$TMPDIR_TEST/fmt-folder/in/a.omg" "$TMPDIR_TEST/fmt-folder/in/.hidden/b.omg"
+cp "$TMPDIR_TEST/fmt-folder/in/a.omg" "$TMPDIR_TEST/fmt-folder/in/c.txt"
+fmt_folder_out=$("$OMG_NATIVE" --fmt "$TMPDIR_TEST/fmt-folder" 2>&1 | tr -d '\r')
+assert_eq "--fmt of a folder names what it has changed" "formatted: $TMPDIR_TEST/fmt-folder/in/a.omg" "$fmt_folder_out"
+fmt_wanted=";;;omg
+proc f(a, b) {
+    return a + b
+}
+
+emit f(1, 2)"
+assert_eq "--fmt writes spaces, empty lines and ends of lines" "$fmt_wanted" "$(cat "$TMPDIR_TEST/fmt-folder/in/a.omg")"
+assert_eq "--fmt - writes to stdout" "$fmt_wanted" "$("$OMG_NATIVE" --fmt - < "$TMPDIR_TEST/fmt-folder/in/c.txt" | tr -d '\r')"
+fmt_in_out=$("$OMG_NATIVE" --fmt --check - < "$TMPDIR_TEST/fmt-folder/in/c.txt" 2>&1) && fmt_in_rc=0 || fmt_in_rc=$?
+assert_eq "--fmt --check - only looks" "1 needs formatting: <stdin>" "$fmt_in_rc $(printf '%s' "$fmt_in_out" | tr -d '\r')"
+
+# What is no program stays as it is; the others are done.
+printf 'emit [1 2]\nemit   3\n' > "$TMPDIR_TEST/fmt-folder/in/a.omg"
+printf 'emit   4\n' > "$TMPDIR_TEST/fmt-folder/in/d.omg"
+fmt_bad_out=$("$OMG_NATIVE" --fmt "$TMPDIR_TEST/fmt-folder" 2>&1) && fmt_bad_rc=0 || fmt_bad_rc=$?
+assert_eq "--fmt ends with 1 after a syntax error" "1" "$fmt_bad_rc"
+assert_contains "--fmt shows the syntax error" "SyntaxError: Expected ']'" "$fmt_bad_out"
+assert_eq "--fmt leaves the file alone and does the next" "emit [1 2]
+emit   3
+emit 4" "$(cat "$TMPDIR_TEST/fmt-folder/in/a.omg" "$TMPDIR_TEST/fmt-folder/in/d.omg")"
 
 # === omg --test ==========================================================
 section "Driver: omg --test"
@@ -1239,6 +1285,35 @@ assert_eq "--test --only, with those that pass" "  ok    test_tea (N ms)
 1 test(s): 1 passed, 0 failed (N ms)
 exit code 0" "$(test_procs --test --only tea --all .)"
 assert_contains "--test on the interpreter" "5 test(s): 2 passed, 2 failed, 1 skipped" "$(test_procs --vm --test shop_test.omg)"
+cat > "$TMPDIR_TEST/test_procs/calls_test.omg" <<'EOF'
+;;;omg
+import "std/test" as test
+proc test_login(name) { test.eq(length(name), 3) }
+proc test_step() { emit "a step" }
+proc test_ada() { test_login("Ada") }
+proc test_all() { test_step() }
+EOF
+assert_eq "--test leaves alone what the file calls itself" "a step
+  PASS  calls_test.omg (2 tests, N ms)
+---
+2 test(s): 2 passed, 0 failed (N ms)
+exit code 0" "$(test_procs --test calls_test.omg)"
+cat > "$TMPDIR_TEST/test_procs/ends_test.omg" <<'EOF'
+;;;omg
+import "std/test" as test
+proc test_count() { test.eq(1, 2) }
+proc test_usage() { exit(0) }
+proc test_more() { emit "not reached" }
+EOF
+assert_eq "--test: a test that ends the program is not a pass" "  FAIL  test_count: expected 2, got 1
+          File \"ends_test.omg\", line 3, column 26, in test_count
+            proc test_count() { test.eq(1, 2) }
+                                     ^^
+  FAIL  the program ended before all of its tests had run: something in it calls exit()
+  FAIL  ends_test.omg (N ms)
+---
+1 test(s): 0 passed, 1 failed (N ms)
+exit code 1" "$(test_procs --test ends_test.omg)"
 printf ';;;omg\nimport "std/test" as test\nproc test_x() { test.eq(1, 1 }\n' > "$TMPDIR_TEST/test_procs/broken_test.omg"
 assert_contains "--test on a file that is not written correctly" "FAIL  broken_test.omg (" "$(test_procs --test broken_test.omg)"
 

@@ -22,6 +22,8 @@ and the list of people belong to the computer, so the program asks for your pass
 - **To work here from another computer**: the page "Remote login".
 - **A program here is to be reached by others**: the page "Firewall". See
   [The network](network.md).
+- **A keyboard, a mouse or headphones without a cable**: the page "Bluetooth" finds and connects
+  them.
 - **No network**: see [when something goes wrong](trouble.md).
 - **The screen is locked** after ten minutes without a key, for people who have a
   password. "Look" is not the place for that yet: write `lock = 30` into the file

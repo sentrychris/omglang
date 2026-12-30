@@ -18,10 +18,10 @@ the networks that are here; choose yours, type its password, and the computer jo
 then on by itself. "Forget" makes it forget the network and the password. The page "Network"
 of the settings has the same list, and in the terminal it is [omg-wifi](../commands/omg-wifi.md).
 
-- The computer knows two kinds so far: the Intel Wireless-AC 9461, 9462 and 9560 inside of
-  notebooks with an 11th-generation Intel processor, and adapters on USB with the chip
-  MT7601U. **A real 9461 has joined one
-  network so far**, the hotspot of a phone; nobody has tried an adapter on USB. Please tell us
+- The computer knows two kinds so far: the Intel Wireless-AC 9461, 9462 and 9560, AX101, AX201
+  and AX211 inside of notebooks with an Intel processor of the 10th to 14th generation and the
+  AX200 and AX210 in any computer, and adapters on USB with the chip MT7601U. **A real 9461 has joined one network so
+  far**, the hotspot of a phone; nobody has tried an adapter on USB. Please tell us
   how it went with yours.
 - Both need a file of their maker. OMG OS has it, so there is nothing to do.
 - WPA2 and WPA3 with a password work, and networks without one. Those of companies, where

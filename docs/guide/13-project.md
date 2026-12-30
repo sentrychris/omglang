@@ -71,10 +71,11 @@ class Trip {
     proc payments(): [Dict] {
         alloc open := self.balances()
         alloc result := []
+        if length(self.people) == 0 { return result }
         loop true {
             alloc from := list.min_on(self.people, proc(name) { return open[name] })
             alloc to := list.max_on(self.people, proc(name) { return open[name] })
-            if from == none or open[from] == 0 { return result }
+            if open[from] == 0 { return result }
             alloc amount := math.min(-open[from], open[to])
             append(result, {from: from, to: to, amount: amount})
             open[from] += amount
@@ -105,7 +106,6 @@ Write them now, while you know what should come out. Work the amounts out by han
 <!-- omg: not on a page -->
 ```omg
 ;;;omg
-import "std/list" as list
 import "std/test" as test
 import "costs.omg" as costs
 
@@ -140,6 +140,32 @@ $ omg --test .
 Think of what is unusual: nobody at all, a cent that cannot be shared, an amount of 0. Mistakes
 live there. And when you find one later, write the test that shows it before you repair it. Then
 it does not come back.
+
+Was anything forgotten? With `--cover`, `omg` also says what no test ever ran:
+
+```console
+$ omg --test --cover .
+  PASS  costs_test.omg (4 tests, ... ms)
+---
+4 test(s): 4 passed, 0 failed (... ms)
+
+  ran  statements  file
+  96%       31/32  costs.omg
+                   never ran: 15:35
+```
+
+That is line 15, from column 35 on: the error for a cost that nobody shares. So this one belongs
+into `costs_test.omg` as well:
+
+<!-- omg: part -->
+```omg
+proc test_nobody_shares() {
+    test.raises(proc() { costs.Trip().pay("Ada", 500, "tea", []) }, "ValueError")
+}
+```
+
+The number alone does not say that the tests are good. A line that ran was not checked for that
+reason.
 
 ## The command
 
@@ -222,9 +248,11 @@ Try 'trip pay --help'.
 ```console
 $ omg --check trip.omg
 $ omg --fmt --check trip.omg costs.omg costs_test.omg
-$ omg --test .
+$ omg --test --cover .
 ...
-4 test(s): 4 passed, 0 failed (... ms)
+---
+... passed, 0 failed (... ms)
+...
 ```
 
 `--check` finds mistakes without running anything, in all files that `trip.omg` imports. It says

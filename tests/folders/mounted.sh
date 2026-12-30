@@ -102,6 +102,16 @@ no_memory
 in_memory -6
 same "answers in any order" "$D/m" 103 500
 no_memory
+# Names of 100 Chinese characters, as Windows and Macs have them, are too long for a kernel.
+in_memory long
+is "a name with more than 255 bytes is cut, and says so" "~3ca5024b.text ~5f56ca41.txt" "$(cd "$D/m"/*/ && ls | tr -d 漢 | tr '\n' ' ' | sed 's/ $//')"
+is "what is cut can be read, replaced, moved and removed" "one three two gone" "$(cd "$D/m"/*/ && { cat *.txt && echo three > new && mv new *.txt && cat *.txt &&
+    mv *.text .. && cat ../*.text && rm ../*.text && ls ../*.text 2> /dev/null || echo gone; } | tr '\n' ' ' | sed 's/ $//')"
+long=$(ls "$D/m"/*/*.txt)
+no_memory
+in_memory long
+is "whoever knows it from an earlier time finds it" "one" "$(cat "$long")"
+no_memory
 in_memory 0 write 3 28
 is "a disk that gets full says so" "No space left on device" "$(dd if=/dev/zero of="$D/m/x" bs=131072 count=20 2>&1 | grep -o "No space left on device" | head -1)"
 no_memory
@@ -161,7 +171,7 @@ done
 on_usb phone:plain:spills
 for size in 3000 20000000; do
     head -c $size "$D/large" > "$D/moved"
-    is "the file manager keeps a file of $size bytes that did not arrive" "[the disk cannot be read or written here, not all of it could be copied, so it is still here too] $size" \
+    is "the file manager keeps a file of $size bytes that did not arrive" "[\"the disk cannot be read or written here\", \"not all of it could be copied, so it is still here too\"] $size" \
         "$("$BIN/files_test" --move "$D/moved" "$at/moved" 2>&1) $(stat -c %s "$D/moved")"
 done
 is "and nothing of it stays there" "" "$(ls -A "$at" | grep "moved\|part")"
@@ -270,7 +280,7 @@ for i in 1 2 3 4; do ip address add 10.9.9.$i/32 dev lo; done
 ip route add 239.0.0.0/8 dev lo src 10.9.9.1 || exit 1
 "$1/neighbours" 5300 < "$2/go-on" > "$2/neighbours.log" 2>&1 &
 exec 3> "$2/go-on"
-for i in $(seq 100); do grep -q ready "$2/neighbours.log" && break; sleep 0.1; done
+for i in $(seq 100); do grep -q ready "$2/neighbours.log" 2> /dev/null && break; sleep 0.1; done
 OMG_NAMES_PORT=5300 "$1/omg-folder" find 2>&1 | sort
 END
 is "computers that say that they have folders for others" "Other smb://10.9.9.3

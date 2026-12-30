@@ -179,13 +179,16 @@ proc procfd_path(d, out) {
     alloc kind := __peek64(d + FD_KIND)
     alloc file := __peek64(d + FD_FILE)
     alloc r := 0
-    alloc object := kind == FD_LINK ? file : fd_object(d)
-    if kind == FD_LIST or kind == FD_MADE_LINK { return cstr_copy(out, file, PATH_MAX) }
+    alloc object := fd_object(d)
+    if kind == FD_LIST or kind == FD_NAMED_MADE { return cstr_copy(out, file, PATH_MAX) }
     if kind == FD_TEXT { return cstr_copy(out, __peek64(file + TF_PATH), PATH_MAX) }
     if kind == FD_DIR {
         r := fs_path_of(file, out, PATH_MAX)
     } elif object != 0 {
-        r := of_path(object, out)
+        fs_enter()
+        alloc node := fd_node(d)
+        r := node < 0 ? 0 : fs_path_by(node, __peek64(d + FD_BY) - 1, out, PATH_MAX)
+        fs_leave()
     } else {
         r := dev_path(file_dev(d), out)
     }
@@ -256,6 +259,7 @@ proc procfd_text(d, out) {
     if kind == FD_TIMER { return cstr_copy_omg(out, "anon_inode:[timerfd]", PATH_MAX) }
     if kind == FD_NOTIFY { return cstr_copy_omg(out, "anon_inode:inotify", PATH_MAX) }
     if kind == FD_PROGRAM { return cstr_copy_omg(out, "anon_inode:[pidfd]", PATH_MAX) }
+    if kind == FD_LAND { return cstr_copy_omg(out, "anon_inode:[landlock-ruleset]", PATH_MAX) }
     if kind == FD_QUEUE {
         cstr_copy_omg(out, "/", PATH_MAX)
         return cstr_cat(out, mq_name(file), PATH_MAX)
@@ -322,7 +326,9 @@ proc procfd_follow(p, path, last, target) {
     if d < 0 {
         return d
     }
-    alloc n := procfd_path(d, target)
+    # One that names a link itself is as far as it goes: that link is not followed.
+    alloc n := 0
+    if __peek64(d + FD_KIND) != FD_NAMED or named_is_link(d) == 0 { n := procfd_path(d, target) }
     file_put(d)
     if n == 0 {
         if more != 0 { return 0 - ENOTDIR }
@@ -353,13 +359,15 @@ proc procfd_program(p, path) {
         return d
     }
     alloc r := 0 - EACCES
-    if __peek64(d + FD_KIND) == FD_DISK {
+    if __peek64(d + FD_KIND) == FD_DISK or __peek64(d + FD_KIND) == FD_NAMED {
         alloc f := __peek64(d + FD_FILE)
         fs_enter()
         alloc node := fd_node(d)
         alloc may := 0
-        if node >= 0 {
-            may := (fs_mode(node) & 0x49) != 0 and fs_may(node, MAY_RUN) != 0
+        if node >= 0 and fs_node_kind(node) == ENT_LINK {
+            r := 0 - ELOOP
+        } elif node >= 0 {
+            may := (fs_mode(node) & 0x49) != 0 and fs_may(node, MAY_RUN) != 0 and land_may(node, fd_by(d, node), LAND_RUN | LAND_READ) == 0
         } elif __peek64(f + OF_MODE) != 0 {
             may := (__peek64(f + OF_MODE) & 0x49) != 0 and memfile_may(p, f, MAY_RUN) != 0
         }
@@ -410,11 +418,50 @@ proc procfd_open(p, at, flags) {
         fd := 0 - ENOTDIR
     } elif fd_is_pipe(kind) {
         fd := procfd_open_pipe(p, d, file, flags)
-    } elif kind == FD_DISK {
-        fd := procfd_open_file(p, d, file, flags)
+    } elif fd_object(d) != 0 {
+        fs_enter()
+        alloc node := fd_node(d)
+        alloc by := node >= 0 ? fd_by(d, node) : -1
+        fs_leave()
+        fd := node >= 0 ? node_open(p, node, by, flags) : procfd_open_file(p, d, file, flags)
     }
     file_put(d)
     return fd
+}
+
+# The same for O_PATH: a descriptor that names what that one is for. A pipe or a socket that
+# never had a name in a directory cannot be had like this yet.
+proc procfd_named(p, at, flags) {
+    alloc d := procfd_take(p, at)
+    if d < 0 { return d }
+    alloc fd := 0 - ENXIO
+    alloc f := fd_object(d)
+    if (flags & O_DIRECTORY) != 0 {
+        fd := 0 - ENOTDIR
+    } elif f != 0 {
+        fs_enter()
+        __poke64(f + OF_REFS, __peek64(f + OF_REFS) + 1)
+        fd := named_file(p, f, __peek64(d + FD_BY) - 1, flags)
+        fs_leave()
+    }
+    file_put(d)
+    return fd
+}
+
+# One more name for the file behind such a link, `path` in directory `dir`, or its first: only
+# one that was made without (O_TMPFILE) can get one here.
+proc procfd_link(p, at, dir, path) {
+    alloc d := procfd_take(p, at)
+    if d < 0 { return d }
+    alloc r := 0 - EXDEV
+    if fd_object(d) != 0 {
+        fs_enter()
+        alloc node := fd_node(d)
+        r := node < 0 ? 0 - ENOENT : fs_link_node(node, fd_by(d, node), dir, path)
+        fs_leave()
+    }
+    file_put(d)
+    return r
 }
 
 proc procfd_open_pipe(p, d, pipe, flags) {
@@ -441,12 +488,14 @@ proc procfd_may_open(d, flags) {
     return node >= 0 ? ok : had == O_RDWR or had == (flags & O_ACCMODE)
 }
 
-# A file that never had a name says itself who may do what with it. For one that has lost its
-# name nothing says that any more, so it is not for more than the descriptor was.
+# A file that never had a name says itself who may do what with it. For one on a FAT disk that
+# has lost its name nothing says that any more, so it is not for more than the descriptor was.
 proc procfd_open_file(p, d, f, flags) {
     alloc had := __peek64(d + FD_FLAGS) & O_ACCMODE
     alloc how := flags & O_ACCMODE
-    if __peek64(f + OF_MODE) != 0 ? memfile_may(p, f, open_wants(flags)) == 0 : had != O_RDWR and had != how {
+    if __peek64(f + OF_MODE) != 0 {
+        if memfile_may(p, f, open_wants(flags)) == 0 { return 0 - EACCES }
+    } elif __peek64(d + FD_KIND) == FD_NAMED or (had != O_RDWR and had != how) {
         return 0 - EACCES
     }
     if how == O_RDONLY { flags := flags & (-1 ^ O_TRUNC) }
@@ -459,8 +508,12 @@ proc procfd_open_file(p, d, f, flags) {
         return 0 - EBADF                        # another thread has closed it
     }
     fs_enter()
-    __poke64(f + OF_REFS, __peek64(f + OF_REFS) + 1)
-    alloc r := sys_open_file(new, f, flags, 0)
+    alloc r := 0
+    if File(f).last_dir > 0 and __peek64(f + OF_MODE) == 0 { r := land_may(File(f).last_dir - 1, -1, land_wants(flags, 0)) }
+    if r == 0 {
+        __poke64(f + OF_REFS, __peek64(f + OF_REFS) + 1)
+        r := sys_open_file(new, f, flags, 0)
+    }
     fs_leave()
     if r < 0 {
         fd_drop(p, fd)

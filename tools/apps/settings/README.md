@@ -20,6 +20,7 @@ mouse button on the background.
 | Language (`language`) | One of [19 languages](../../lang/README.md), each called what it calls itself, and how dates and numbers are written in it |
 | Date and time (`time`) | 24 or 12 hours, and the time zone, by the name of a place. On OMG OS also who sets the clock: [servers on the network](../../timed/README.md), which ones, how far off it is as they see it, or somebody by hand |
 | Network (`network`) | How the computer is connected, and its address: given out by the network, or set by hand. With an adapter for them, also the [wireless networks](../../wifi/README.md). Only on OMG OS |
+| Bluetooth (`bluetooth`) | The keyboards, mice and headphones that this computer knows, whether they are here, and getting to know others. Only where the [service for Bluetooth](../../bluetooth/README.md) runs. Whoever sits at the computer may do that, without a password |
 | Firewall (`firewall`) | [Who may call this computer](../../os/README.md), in words, and who was turned away lately: a click lets them in. Only on OMG OS |
 | Remote login (`remote`) | Whether others can log in with [SSH](../../ssh/README.md), from where, with a password or only with a key, who may, and the keys that let in whoever uses the window. Only on OMG OS |
 | People (`people`) | Another name and password for yourself, who uses the computer, and who may change the system. Only where the [login service](../../login/) runs |

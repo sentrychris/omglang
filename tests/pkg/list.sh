@@ -2,7 +2,6 @@
 # files that omg-index makes for its keeper to a package that somebody else
 # finds there. Ada, Mallory and the keeper have different homes.
 
-"$OMG_NATIVE" --build tools/pkg/index.omg "$PKG_W/bin/omg-index" > "$PKG_W/index.log" 2>&1
 is_executable "$PKG_W/bin/omg-index" || fail "omg-index builds" "$(tail -n 5 "$PKG_W/index.log")"
 pkg_config="$XDG_CONFIG_HOME"
 # `as NAME`: who does what comes next.

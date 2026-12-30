@@ -43,7 +43,7 @@ emit 0.1 + 0.2 == 0.3           # false
 ```omg
 ;;;omg
 alloc word := "né😀"
-emit [length(word), word[1], word[-1]]  # [3, é, 😀]
+emit [length(word), word[1], word[-1]]  # [3, "é", "😀"]
 word[0] := "m"                  # TypeError
 ```
 
@@ -68,7 +68,7 @@ append(b, 256)                  # ValueError
 ;;;omg
 alloc d := {name: "Ada", "birth year": 1815}
 d.name := "Ada Lovelace"
-emit d                          # {name: Ada Lovelace, birth year: 1815}
+emit d                          # {name: "Ada Lovelace", "birth year": 1815}
 ```
 
 **[values.keys]** A key that is no String is turned into the text that it is [shown as](#how-values-are-shown).
@@ -78,7 +78,7 @@ emit d                          # {name: Ada Lovelace, birth year: 1815}
 alloc d := {}
 d[1] := "one"
 d[none] := "nothing"
-emit [d["1"], d[""], 1 in d]    # [one, nothing, true]
+emit [d["1"], d[""], 1 in d]    # ["one", "nothing", true]
 emit d[1.0]                     # KeyError
 ```
 
@@ -239,12 +239,15 @@ emit [1.0, 0.1, 1 / 3, 1e16, 1e17, 0.0001, 0.00001, 1.5e300]
 [1.0, 0.1, 0.3333333333333333, 10000000000000000.0, 1e+17, 0.0001, 1e-05, 1.5e+300]
 ```
 
-**[values.text-list]** A List is shown as `[a, b]` and a Dict as `{key: value, key: value}`, with the same texts in them. So Strings have no quotes there, and `none` leaves nothing between
-two commas. What holds itself is shown as `[...]` or `{...}` where it comes again. *This will change before 1.0: texts in quotes, and `none` as a word ([ADR 103](../adr/0103-texts-in-lists-are-in-quotes.md)).*
+**[values.text-list]** A List is shown as `[a, b]` and a Dict as `{key: value, key: value}`. What they hold is shown as it is written in a program: a String in quotes, with
+`\"`, `\\`, `\n`, `\t` and `\r` for these characters and `\xNN` for the others below 32 and for 127, and `none` as a word. A key has no quotes when it consists of
+the letters `a` to `z` and `A` to `Z`, digits and `_` and begins with no digit. What holds itself is shown as `[...]` or `{...}` where it comes again.
 
 ```omg
 ;;;omg
-emit [1, "a b", none, [2.0], {k: "v"}]  # [1, a b, , [2.0], {k: v}]
+emit [1, "a b", none, [2.0], {k: "v"}]  # [1, "a b", none, [2.0], {k: "v"}]
+emit ["1", "", "a\n\"b\"\x00é"]     # ["1", "", "a\n\"b\"\x00é"]
+emit {if: 1, "two words": 2, "1": 3}  # {if: 1, "two words": 2, "1": 3}
 alloc a := [1]
 append(a, a)
 emit a                          # [1, [...]]
@@ -258,7 +261,7 @@ class P {
     alloc x := 1
     proc init(y) { self.y := y }
 }
-emit [P(["a"]), P]              # [P {x: 1, y: [a]}, <class P>]
+emit [P(["a"]), P]              # [P {x: 1, y: ["a"]}, <class P>]
 ```
 
 **[values.text-proc]** How a Proc is shown is left open.

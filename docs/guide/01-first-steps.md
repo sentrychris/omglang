@@ -197,7 +197,8 @@ For **Neovim**, **Emacs**, **Vim**, **Helix** and others that know language serv
 `omg-lsp`, [with the few lines that each of them needs](../../tools/lsp/README.md#editors).
 In any other editor, choose the colours of Python for `.omg` files to begin with.
 
-`omg --fmt FILE` tidies up a file: indentation, blanks and line ends.
+`omg --fmt FILE` writes a file in the one style that OMG has: indentation, spaces and empty
+lines. Where a line ends is up to you, and the program does the same as before.
 
 ## Try it yourself
 

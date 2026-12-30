@@ -32,6 +32,8 @@ console disk. It does not exercise account creation.
   Dovecot, Postfix and a server of our own were on the same machine.
 - Signed and encrypted mails with somebody who uses Thunderbird or Outlook. GnuPG and openssl
   have read them and written some.
+- [The calendar and the contacts](../../tools/calendar/README.md) with an account of a real provider, with invitations from and to Outlook
+  and Google, and in step with a telephone. Radicale, Xandikos and SabreDAV were on the same machine. Its pages on real paper.
 - `git daemon` in a network that strangers reach. Broken, slow and very many requests
   were tried on one computer.
 - The login, `admin` and the locked screen by an attacker from outside. Two
@@ -164,6 +166,21 @@ console disk. It does not exercise account creation.
 - In `os-system` Ada gets and sends mails, and her password for them opens after the
   restart with the one that she logs in with.
 
+**Calendar and contacts**
+- The rules are in [big programs](../agents/big-programs.md), the reasons in
+  [ADR 56](../adr/0056-calendars-are-files-that-programs-share.md).
+- Try a change in `dav.omg` or `sync.omg` with real servers too, each on this machine and with several seeds of
+  `sync_test.omg --random`. Servers need not give a mark (ETag) for what they were just sent, and may keep another
+  text than that (`tests/calendar/server.py --without etag`).
+- `--check` does not see that a widget has no attribute of a name, or that an attribute hides a method.
+  Both fail only when the line runs, so every dialog has a test that opens it.
+- SabreDAV answers when others have time only if one user may see that another one is there. By default it hides them:
+  the principals need a `getACL` with `{DAV:}read` for `{DAV:}authenticated`.
+- What comes up while `omg-agenda` talks to a server is noted (`again` in `service.omg`): the end of that talk
+  sets the time for the next one, and forgot it once.
+- What is left is G69 in the [backlog](../../BACKLOG.md). Next would be a published calendar that wants a password: it is
+  refused with the advice to add an account, and an account finds no calendar that is only a file.
+
 **Commands**
 - Compare after every change: `tests/unix/compare.py` makes up calls and asks
   GNU's commands of the machine too. For the shell, `tests/shell/compare.omg
@@ -203,6 +220,60 @@ console disk. It does not exercise account creation.
 - The dialog for signing says what a service for the time gets to know. No address is set by
   default, and none should be.
 - Left: keys on cards and sticks, lists of authorities for people, changing what is on a page.
+
+**Word processor** (`tools/apps/writer`, [decision 55](../adr/0055-a-word-processor.md))
+- Nothing in a document is ever changed in place, not even while it is read into the window: what was
+  laid out, undo and drafts are found by the numbers of blocks. A value that is changed gets
+  a new `model.number()`; forgetting that shows the old text on the page.
+- `lost` is a promise to the user. A reader that skips something counts it, and `texts.lost()` has a
+  sentence for it in all languages. Whatever element or part it has never heard of counts by itself.
+- A window can go without a question, when the desktop crashes. `end()` in `window.omg` keeps what is
+  not saved then, and so do mail and the spreadsheet: `on_close` never means that somebody agreed.
+- `tools/lib/saving.omg` writes every document. The old one stays whole until the new one is on the disk, also
+  where it has to be written in place (a second name, somebody else's file).
+- Before a rule of the layout is changed, compare: `tests/writer/compare.py` over a few hundred
+  documents, before and after, file by file. A rule that repairs one document often breaks ten. How LibreOffice
+  lays something out is found quickest with a document of ten lines and the places of its words.
+- Rules that depend on the document are settings of it (`model.omg`, `settings`): the two formats and
+  documents of different ages want different things. LibreOffice writes them into `settings.xml`.
+- A `.docx` without `settings.xml` is laid out by other rules than one with it. Files made for a
+  test need one.
+- LibreOffice writes an `.odt` that says less than the format asks for, and reads one in ways of its own:
+  `to_odt.omg` says why where it writes more than seems needed.
+- Suggested changes are marks on letters, ends of paragraphs and rows (`review.omg`), never a list of
+  steps. Whatever deletes something in `desk.omg` goes through `without`, or it is gone without a trace while
+  changes are suggested. `review_test --random` finds such places: it refuses all and wants the old text.
+- In `.odt` what is to go stands in a list of its own, and rows of tables are an addition of
+  LibreOffice to the format. How that is said was found by saving with LibreOffice and by giving it our files.
+- No file of it was opened in Word. Whoever has Word should do that first.
+- Left: checking of spelling (begun: dictionaries of Hunspell are read and words suggested, not in
+  the repository yet, see the backlog), drawings and charts, cropping in the window. All
+  pictures of a long document stay in memory as pixels once they were seen (`paint.pixels`).
+
+**Spreadsheet** (`tools/sheet`, `tools/apps/sheets`, [decision 54](../adr/0054-a-spreadsheet.md))
+- A wrong number in a table is the worst fault, because nobody notices it. A function that is new or changed needs lines
+  in `tests/sheet/formulas.txt` with the answers of LibreOffice, or of mathematics in `chances.py`. Where Excel says
+  something else than LibreOffice, Excel counts, and `ours.txt` says why.
+- Whatever changes a cell goes through `Work.step` of `book.omg`. `book_test --random` finds what does not: after each
+  step everything is undone and has to be as it was.
+- `lost` is a promise to the user, as in the word processor. `strange.omg` has the sentences.
+- A cell is empty (`none`), or has a Float, a String, a Bool or an error, never an Int: `1 == 1.0`, but two trees
+  of formulas with them are not the same.
+- Rows and columns of a dict are texts once they are keys (`{3: x}` gives `"3"` back): `grid.numbers_in`.
+- Looks for whole rows and columns are looks of those, not of a million cells (`change_look`). Anything that goes over all
+  cells of an area has to end where the sheet has something in it (`extent`).
+- After a change to a reader or writer, run `files_test --random` and `--damage` with many more books, and a few hundred
+  books of LibreOffice's tests through both ([how](../../tests/sheet/README.md#other-peoples-files)).
+- Tests never open a dialog for files: a random user in Arabic once wrote beside its folder, because the test knew
+  that dialog by its English name. `Desk.pick` stands in for it.
+- No file of it was opened in Excel. Whoever has Excel should do that first.
+- Looks that depend on values are worked out in `rules.omg` and nowhere else; the window, paper and both kinds of files ask
+  it. After a change there let `rules_compare.py` compare the colours with LibreOffice's.
+- One cell in the last row of the last column has made finding, sorting, moving, printing and `.csv` hang before
+  (`test_far` in the tests of the window). Go through a sheet by `grid.parts` or `grid.last_in`, never by row and column.
+- Left, most frequent in other people's files first (G71): pictures, charts, rules for what can be typed, pivot tables,
+  `LET` and `LAMBDA`, looks when copying between windows. None of it is begun. The readers count what
+  they skip, so `strange.omg` is where each of them starts.
 
 ## What comes next
 

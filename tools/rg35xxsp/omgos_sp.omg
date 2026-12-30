@@ -352,6 +352,7 @@ alloc show_fps := false            # Live native SDL2 HUD FPS badge in-game
 alloc auto_frameskip := false      # Off / Auto (skip at most 1 video frame if >18 ms)
 alloc hud_last_key := ""           # Tracks last OMG_HUD string sent to SDL2 HAL
 alloc mix_how := blend.FLICKER     # whether pictures are mixed, see tools/gb/blend.omg
+alloc mix_told := -1               # on the card omg_bare_mix.h does it, and was told this
 alloc MIX_NAMES := ["Off", "What Flickers", "Slow Screen"]
 alloc volume := 6                  # 0..10, and 1..10: the layer below has these two, and
 alloc light := 8                   # says when their keys changed them
@@ -2158,6 +2159,51 @@ proc apply_rom_filter() {
     return none
 }
 
+proc read_dir_or_none(path) {
+    try {
+        return read_dir(path)
+    } except {
+        return []
+    }
+}
+
+alloc STICKS := "/mnt/usb"
+alloc sticks := []
+alloc sticks_ms := 0
+alloc home_touched := false                 # a button was pressed since the start
+
+proc sticks_now() { return read_dir_or_none(STICKS) }
+
+# Once a second while the list is there: has one been plugged in or pulled out? A game that
+# is being played is in memory and goes on without its stick; what it saves is on the card.
+proc sticks_look() {
+    if clock_ms() - sticks_ms < 1000 { return none }
+    sticks_ms := clock_ms()
+    alloc now := sticks_now()
+    if now == sticks { return none }
+    alloc more := length(now) > length(sticks)
+    sticks := now
+    alloc chosen := length(filtered_roms) > 0 ? filtered_roms[rom_sel] : false
+    scan_rom_library()
+    if chosen != false {
+        for i in 0..length(filtered_roms) {
+            if rom_name(filtered_roms[i]) == rom_name(chosen) { rom_sel := i }
+        }
+    }
+    alloc games := 0
+    for r in all_roms { if r.source == "USB" { games += 1 } }
+    set_os_toast(more ? f"USB stick: {games} {games == 1 ? "game" : "games"}" : "USB stick unplugged")
+    # The handheld was switched off in one of its games.
+    if more and not home_touched {
+        alloc again := carry_find()
+        if again != false {
+            carry_forget()
+            launch_and_play_rom(again)
+        }
+    }
+    return none
+}
+
 proc scan_rom_library() {
     alloc built := [
         {
@@ -2197,6 +2243,19 @@ proc scan_rom_library() {
     scan_rom_folder("/mnt/sdcard/Roms/GBC", 3, "TF2", seen, found)
     scan_rom_folder("/mnt/sdcard/Roms/GB", 3, "TF2", seen, found)
     scan_rom_folder("/mnt/sdcard/Roms", 0, "TF2", seen, found)
+
+    # Sticks at the USB-C socket (omg_bare_first.h puts them there). People drop games
+    # anywhere on one: at the top and in the folders there, and deeper in those that are
+    # named like the ones on the card.
+    for stick in sticks_now() {
+        alloc top := join_path(STICKS, stick)
+        for name in read_dir_or_none(top) {
+            alloc low := ascii_lower(name)
+            alloc ours := low == "roms" or low == "gba" or low == "gbc" or low == "gb"
+            scan_rom_folder(join_path(top, name), ours ? 4 : 0, "USB", seen, found)
+        }
+        scan_rom_folder(top, 0, "USB", seen, found)
+    }
 
     # Extra CLI --rom-dir directories
     for rdir in extra_rom_dirs {
@@ -3124,7 +3183,11 @@ proc carry_path(ending) {
 # What tells a game from all others.
 proc rom_name(entry) {
     if entry.builtin != "" { return ":" + entry.builtin }
-    return entry.inside == "" ? entry.path : entry.path + "|" + entry.inside
+    alloc path := entry.path
+    if entry.source == "USB" {              # each system has a name of its own for a stick
+        path := "usb:" + path[str_find(path, "/", length(STICKS) + 1):]
+    }
+    return entry.inside == "" ? path : path + "|" + entry.inside
 }
 
 proc carry_sum(data) {
@@ -3259,7 +3322,7 @@ proc menu_change(what, step) {
         cycle_in_game_palette(step)
     } else if what == "mix" {
         mix_how := (mix_how + step + 3) % 3
-        blend.start()
+        mix_start()
     } else if what == "light" {
         change_light(step)
     } else if what == "audio" {
@@ -3431,11 +3494,22 @@ proc sync_emu_joypad() {
     return none
 }
 
+# The next picture has nothing to do with the last one.
+proc mix_start() {
+    blend.start()
+    mix_told := -1
+    return none
+}
+
 proc present_emu_frame() {
     update_game_hud(clock_ms())
     alloc fb := emu_get_fb()
     # Fast forward leaves pictures out, so two that are shown do not follow each other.
-    if mix_how != blend.OFF { fb := blend.next(fb, fb_w * fb_h, cur_turbo ? blend.OFF : mix_how) }
+    alloc how := cur_turbo ? blend.OFF : mix_how
+    if on_card {
+        if how != mix_told { safe_set_hud_raw(f"OMG_SET:mix {how}") }
+        mix_told := how
+    } else if mix_how != blend.OFF { fb := blend.next(fb, fb_w * fb_h, how) }
     # Zero-copy native-resolution present (SDL2 Mali-G31 scales to 640x480 + draws crisp HUD!)
     window_draw(win, fb, fb_w)
     return none
@@ -3483,7 +3557,7 @@ proc back_by(seconds) {
     if b == none { return false }
     past.add(b)
     past_due := BACK_EVERY
-    blend.start()
+    mix_start()
     emu_clear_buttons()
     set_game_toast(f"{seconds} seconds back")
     return emu_load_state(b)
@@ -3493,7 +3567,7 @@ proc back_by(seconds) {
 proc back_show() {
     alloc began := clock_ms()
     if back_step() {
-        blend.start()
+        mix_start()
         # A state has no picture of its own.
         emu_step_frame_opts(true, false)
     }
@@ -3780,7 +3854,7 @@ proc launch_and_play_rom(entry) {
     alloc going_back := false
     past.clear()
     past_due := 0
-    blend.start()
+    mix_start()
 
     loop playing and not app_quit and win_open {
         # Poll all pending window/gamepad events
@@ -5453,6 +5527,7 @@ proc run_interactive() {
     settings_read()
     on_card := file_exists("/mnt/mmc/omgos/card.txt")
     if on_card { start_read() }
+    sticks := sticks_now()
     scan_rom_library()
 
     try {
@@ -5502,8 +5577,10 @@ proc run_interactive() {
             window_draw(win, canvas, SCR_W)
             ui_dirty := false
         }
+        sticks_look()
         alloc keys := poll_menu_keys()
         for k in keys {
+            home_touched := true
             handle_home_key(k)
             if app_quit or not win_open {
                 break

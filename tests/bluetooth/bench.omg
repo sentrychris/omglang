@@ -1,0 +1,165 @@
+;;;omg
+# The computer's side of Bluetooth (tools/bluetooth/lib/host.omg) with an adapter behind a socket, which
+# speaks as adapters on a serial line do ("H4"). With Bumble that can be one of its imitated ones:
+# README.md says how.
+#
+#     bench ADDRESS KNOWN [NAME]
+#
+# ADDRESS is unix:PATH or a number of a port, KNOWN a file for what is to be remembered. Lines on
+# the standard input say what to do: look, stop, pair ID, yes, no, 123456 (a number that is typed),
+# leave ID, connect ID, forget ID, lights, play ID FILE (sound for headphones: 48,000 moments a second, two channels, 16 bits),
+# loud ID VOLUME (0 to 127), quit. When NAME is there, a device with this name is paired as soon as
+# it is found, and yes is said to everything.
+
+import "std/bytes" as bytes
+import "std/str" as str
+import "../../tools/wifi/lib/jobs.omg" as jobs_of
+import "../../tools/bluetooth/lib/host.omg" as host
+
+alloc jobs := jobs_of.Jobs()
+alloc wire := tcp_connect(str.starts_with(args[1], "unix:") ? args[1] : "127.0.0.1", str.starts_with(args[1], "unix:") ? 0 : int(args[1]))
+alloc keeps := args[2]
+alloc wants := length(args) > 3 ? args[3] : ""
+alloc known := {}
+alloc plays := {}                       # what is played on which device: {b, at, last}
+alloc runs := {}
+proc least(a, b) { return a < b ? a : b }
+alloc st := {over: false, part: to_bytes([]), told: "", busy: false}
+
+proc save() {
+    alloc h := file_open(keeps, "wb")
+    file_write(h, value_to_bytes([known[k] for k in dict_keys(known)]))
+    file_close(h)
+    return none
+}
+proc load() {
+    if not file_exists(keeps) { return none }
+    alloc h := file_open(keeps, "rb")
+    for d in bytes_to_value(file_read(h)) { known[d.id] := d }
+    return file_close(h)
+}
+load()
+
+alloc h := none
+alloc port := {
+    command: proc(b) { return tcp_write(wire, to_bytes([1]) + b) },
+    data: proc(b) { return tcp_write(wire, to_bytes([2]) + b) },
+}
+alloc on := {
+    ready: proc(about) { emit f"ready: {about}" return wants == "" or length(known) > 0 ? none : h.look(true) },
+    broken: proc(why) {
+        emit f"broken: {why}"
+        st.over := true
+        return none
+    },
+    found: proc(list) {
+        alloc s := str.join([f"{d.id} {d.name == "" ? "?" : d.name} ({d.what})" for d in list], ", ")
+        if s != st.told { emit "near: " + s }
+        st.told := s
+        for d in list { if wants != "" and d.name == wants and not st.busy and not d.known {
+            st.busy := true
+            h.pair(d.id)
+        } }
+        return none
+    },
+    ask: proc(id, how, number) {
+        emit f"ask {id}: {how} {number:06}"
+        return wants != "" and how == "compare" ? jobs.at(50, proc() { return h.answer(true) }) : none
+    },
+    paired: proc(id, why, how) {
+        emit f"paired {id}: {why == "" ? "yes" : why + " (" + how + ")"}"
+        return wants != "" ? h.look(false) : none
+    },
+    keep: proc(d) {
+        known[d.id] := d
+        return save()
+    },
+    changed: proc(id, s) { emit f"{id}: {s.state}{s.battery < 0 ? "" : f", battery {s.battery} %"}{s.why == "" ? "" : ": " + s.why}" return none },
+    acted: proc(id, what) {
+        alloc out := [f"{c}{down ? "+" : "-"}" for [c, down] in what.keys]
+        if what.dx != 0 or what.dy != 0 { append(out, f"moves {what.dx},{what.dy}") }
+        if what.wheel != 0 { append(out, f"wheel {what.wheel}") }
+        if what.buttons != 0 { append(out, f"buttons {what.buttons}") }
+        emit f"{id}: {str.join(out, " ")}"
+        return none
+    },
+    note: proc(text) { emit f"note: {text}" return none },
+    runs: proc(id, yes) {
+        emit f"{id}: time {yes ? "passes" : "stands still"}"
+        runs[id] := yes
+        return none
+    },
+    late: proc(id, ms) { emit f"{id}: is {ms} ms late" return none },
+    loud: proc(id, volume) { emit f"{id}: volume {volume}" return none },
+}
+# As much as time has passed, and a little more: what a sound card would have taken.
+proc send(id) {
+    alloc p := plays[id]
+    alloc now := clock_ms()
+    alloc yes := id in runs and runs[id]
+    if yes or p.first {
+        alloc n := 4 * 48 * (p.first ? 60 : least(now - p.last, 1000))
+        h.play(id, p.b[p.at:least(p.at + n, length(p.b))])
+        p.at := p.at + n
+        p.first := false
+    }
+    p.last := now
+    if p.at < length(p.b) { return jobs.at(10, proc() { return send(id) }) }
+    emit f"{id}: that was all"
+    return none
+}
+proc play(id, file) {
+    alloc f := file_open(file, "rb")
+    plays[id] := {b: file_read(f), at: 0, last: clock_ms(), first: true}
+    file_close(f)
+    return send(id)
+}
+h := host.Host(port, on, jobs)
+h.begin([known[k] for k in dict_keys(known)], "omg", 0x10C)
+
+proc hear() {
+    alloc b := tcp_read(wire, 65536)
+    if length(b) == 0 {
+        st.over := true
+        return none
+    }
+    st.part := st.part + b
+    loop length(st.part) > 0 {
+        alloc p := st.part
+        alloc n := p[0] == 4 ? (length(p) >= 3 ? 3 + p[2] : 99999) : (length(p) >= 5 ? 5 + bytes.read_u16_le(p, 3) : 99999)
+        if length(p) < n { break }
+        st.part := p[n:]
+        if p[0] == 4 { h.hci.event(p[1:n]) } elif p[0] == 2 { h.hci.data(p[1:n]) }
+    }
+    return none
+}
+alloc input := file_open("/dev/stdin", "rb")
+alloc listens := true
+loop not st.over {
+    alloc [r, w] := tcp_poll(listens ? [wire, input] : [wire], [], jobs.wait())
+    if wire in r { hear() }
+    jobs.tick()
+    if listens and input in r {
+        alloc b := tcp_read(input, 4096)
+        if length(b) == 0 { listens := false }
+        for line in str.split(str.trim(bytes_to_string(b)), "\n") {
+            alloc words := str.split(line, " ")
+            match words[0] {
+                case "look" { h.look(true) }
+                case "stop" { h.look(false) }
+                case "pair" { h.pair(words[1]) }
+                case "yes" { h.answer(true) }
+                case "no" { h.answer(none) }
+                case "leave" { h.leave(words[1]) }
+                case "connect" { h.connect(words[1]) }
+                case "forget" { h.forget(words[1]) }
+                case "lights" { h.set_lights(true, true) }
+                case "play" { play(words[1], words[2]) }
+                case "loud" { h.loud(words[1], int(words[2])) }
+                case "quit" { st.over := true }
+                case "" { }
+                else { h.answer(int(words[0])) }
+            }
+        }
+    }
+}

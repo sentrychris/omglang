@@ -1,0 +1,171 @@
+;;;omg
+
+# tools/os/foreign/apfs_keys.omg
+#
+# The keys of encrypted volumes of APFS (apfs.omg).
+#
+#     alloc k := keys.Keys(container)
+#     k.hint(volume)                     # what somebody has written down to remember the password, or ""
+#     k.unlock(volume, text)             # the 32 bytes that apfs.Volume wants, or none if that is wrong
+#
+# All files of a volume are encrypted with one key that never changes. It is encrypted with a second one, and that
+# is there once for each user of the Mac, encrypted with what a slow calculation makes of the password. One
+# more can be there for the recovery key, "ABCD-EFGH-...", which macOS shows once. They are in two boxes, one for all of the
+# disk and one for each volume. These are encrypted, too, but only with numbers that lie open on
+# the disk: that is not to hide them, but whoever overwrites those numbers has erased everything.
+#
+# The numbers are in "Apple File System Reference". What is inside of a key is not said there, but in the documentation of
+# libfsapfs by Joachim Metz: pieces with a kind and a length, as in certificates (DER). Keys are wrapped as RFC 3394 says.
+#
+# Macs with a chip for that (T2, or Apple's own processors) encrypt their built-in disk in another way, with a key
+# that never leaves the chip.
+
+import "../../lib/aes.omg" as aes
+import "../../lib/pbkdf2.omg" as pbkdf2
+import "../../lib/xts.omg" as xts
+import "apfs.omg" as apfs
+import "disk.omg" as disk
+import "std/str" as str
+
+alloc u16 := disk.u16
+alloc u32 := disk.u32
+alloc u64 := disk.u64
+
+alloc FOR_ALL := 0x6B65_7973            # "keys" and "recs": the kinds of the two boxes
+alloc FOR_ONE := 0x7265_6373
+
+alloc A_KEY := 2                        # in the first box: the key of a volume,
+alloc A_PLACE := 3                      # and where its box is. In that: the second key,
+alloc A_HINT := 4                       # and the hint
+
+alloc RECOVERY := to_bytes([0xEB, 0xC6, 0xC0, 0x64, 0, 0, 0x11, 0xAA, 0xAA, 0x11, 0, 0x30, 0x65, 0x43, 0xEC, 0xAC])
+alloc OLD_KIND := 2                     # from before APFS: keys with 128 bits
+alloc LARGEST := 1_048_576
+# What it may cost to try a password, all users of all volumes together: turns of the slow calculation. A Mac takes some 100,000 for each.
+alloc MOST_TURNS := 100_000_000
+
+class Keys {
+    proc init(c) {
+        self.c := c
+        self.boxes := {}
+        self.left := MOST_TURNS         # for this try, all volumes together: whoever asks again begins again
+        self.all := c.keys.at == 0 or c.keys.many == 0 ? [] : self._box(c.keys, c.id, FOR_ALL)
+    }
+
+    # What is in a box: [{id, kind, b}, ...].
+    proc _box(place, id, kind) {
+        alloc n := place.many * self.c.block
+        if place.many < 1 or n > LARGEST { disk.damaged("the keys on this disk") }
+        alloc at := self.c.at(place.at)
+        alloc b := self.c.d.read(at, n)
+        # Seen without encryption as well.
+        if not apfs.is_right(b) { xts.open(xts.key(id + id), b, 0, n, at // 512) }
+        if not apfs.is_right(b) or u32(b, 24) != kind or u16(b, 32) != 2 { disk.damaged("the keys on this disk") }
+        alloc end := 32 + u32(b, 36)
+        if end > n { disk.damaged("the keys on this disk") }
+        alloc out := []
+        alloc from := 48
+        for i in 0..u16(b, 34) {
+            if from + 24 > end { disk.damaged("the keys on this disk") }
+            alloc size := u16(b, from + 18)
+            if from + 24 + size > end { disk.damaged("the keys on this disk") }
+            append(out, {id: b[from:from + 16], kind: u16(b, from + 16), b: b[from + 24:from + 24 + size]})
+            from += (24 + size + 15) // 16 * 16
+        }
+        return out
+    }
+
+    proc _of(v) {
+        alloc name := f"{v.id}"
+        if name in self.boxes { return self.boxes[name] }
+        alloc out := []
+        for e in self.all {
+            if e.id == v.id and e.kind == A_PLACE and length(e.b) >= 16 { out := self._box({at: u64(e.b, 0), many: u64(e.b, 8)}, v.id, FOR_ONE) }
+        }
+        self.boxes[name] := out
+        return out
+    }
+
+    proc hint(v) {
+        for e in self._of(v) { if e.kind == A_HINT { try { return str.trim(apfs.text_of(e.b)) } except e { } } }
+        return ""
+    }
+
+    proc unlock(v, text) {
+        alloc wrapped := [e.b for e in self.all if e.id == v.id and e.kind == A_KEY]
+        if length(wrapped) == 0 { disk.damaged("the key of this volume is missing") }
+        alloc main := _inside(wrapped[0])
+        for e in self._of(v) {
+            if e.kind != A_PLACE { continue }
+            alloc k := none
+            try { k := _inside(e.b) } except e { continue }
+            if not (0x84 in k and 0x85 in k) { continue }
+            alloc turns := 0
+            for x in k[0x84] { turns := turns < MOST_TURNS ? turns * 256 + x : turns }
+            self.left -= turns
+            if turns < 1 or self.left < 0 { disk.damaged("how a password is kept") }
+            # The recovery key has only capital letters.
+            alloc said := string_bytes(e.id == RECOVERY ? str.to_upper(str.trim(text)) : text)
+            alloc size := _is_old(k) ? 16 : 32
+            alloc second := unwrapped(pbkdf2.derive("sha256", said, k[0x85], turns, size), k[0x83])
+            if second == none { continue }
+            alloc key := unwrapped(length(second) == 32 and _is_old(main) ? second[:16] : second, main[0x83])
+            if key == none { disk.damaged("the key of this volume") }
+            # The older ones have only the first half. The second one is made of it.
+            return length(key) == 16 ? key + pbkdf2.hash("sha256", key + v.id)[:16] : key
+        }
+        return none
+    }
+}
+
+proc _is_old(k) { return 0x82 in k and length(k[0x82]) > 0 and k[0x82][0] & OLD_KIND != 0 }
+
+# {kind: bytes} of the pieces in b.
+proc _pieces(b) {
+    alloc out := {}
+    alloc at := 0
+    loop at + 2 <= length(b) and b[at] != 0 {
+        alloc kind := b[at]
+        alloc size := b[at + 1]
+        at += 2
+        if size > 0x80 {
+            alloc many := size - 0x80
+            if many > 2 or at + many > length(b) { disk.damaged("a key on this disk") }
+            size := 0
+            for i in 0..many { size := size * 256 + b[at + i] }
+            at += many
+        }
+        if at + size > length(b) { disk.damaged("a key on this disk") }
+        out[kind] := b[at:at + size]
+        at += size
+    }
+    return out
+}
+proc _inside(b) {
+    alloc outer := _pieces(b)
+    alloc k := 0x30 in outer ? _pieces(outer[0x30]) : outer
+    k := 0xA3 in k ? _pieces(k[0xA3]) : k
+    if not (0x83 in k) or length(k[0x83]) % 8 != 0 or length(k[0x83]) < 24 or length(k[0x83]) > 40 { disk.damaged("a key on this disk") }
+    return k
+}
+
+# RFC 3394: what is in `b`, or none if it was not wrapped with this key.
+proc unwrapped(key, b) {
+    alloc n := length(b) // 8 - 1
+    alloc w := aes.key(key, 0, length(key)).back
+    alloc r := b[:]
+    alloc out := [0, 0, 0, 0]
+    alloc t := n * 6
+    loop t > 0 {
+        alloc at := ((t - 1) % n + 1) * 8
+        # Fewer than 256 steps: only the last byte of the first half has a part of the number.
+        r[7] := r[7] ^ t
+        aes.block(w, u32(r, 0), u32(r, 4), u32(r, at), u32(r, at + 4), false, out)
+        disk.put32(r, 0, out[0])
+        disk.put32(r, 4, out[1])
+        disk.put32(r, at, out[2])
+        disk.put32(r, at + 4, out[3])
+        t -= 1
+    }
+    return r[:8] == bytes_repeat(0xA6, 8) ? r[8:] : none
+}

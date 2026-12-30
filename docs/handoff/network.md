@@ -47,8 +47,22 @@ Translations were not read by native speakers.
   power, calibration, how strong a signal is.
 - It works against the real hostapd (imitated air) with WPA2, WPA3 and without a password. Intel's
   cards do 802.11n and 802.11ac (up to 433 Mbit/s in the air) since 29 December 2026, so far only with
-  the imitated card, and the card does the cipher since the same day; the MT7601U still has the rates of 802.11g (54 Mbit/s). Next: how fast the real 9461 is (`omg-wifi` says it, and the line
-  `after a minute` in the log), then other chips (RTL8188EU, AR9271, MT7612U), OWE.
+  the imitated card, and the card does the cipher since the same day; the MT7601U still has the rates of 802.11g (54 Mbit/s).
+- Since 29 December there are also the AX101 and AX201 beside processors of the 10th and 11th generation, and the
+  AX200, with two antennas (867 Mbit/s) and seven files instead of one. **No real one has been tried.** Linux's
+  driver takes the imitated ones for real and gives them the same orders. When somebody has one: `wifi.log`
+  names the kind (`kind 354, radio 10a100` is an AX201, `kind 340` an AX200, `radio …105…` a 9560,
+  which has two antennas as well), and `802.11ac, 80 MHz, two antennas` in the story of a try says that it works
+  as it should.
+- The AX210, the AX211 and everything beside processors of the 12th generation and later came the same day
+  (`kind 420` is an AX210, `kind 370` or `430` with `radio …10d…` an AX211). They start in another way, need a
+  newer file and most a second one with values for their radio: "The newer cards" in
+  [`tools/wifi/README.md`](../../tools/wifi/README.md). **No real one has been tried**, but Linux 7.3.11 works
+  with the imitated ones without any change, and what it tells them was compared with ours. In a log look for
+  `values for its radio: 2 parts for …`. `the file has none for …` means a card that is not in Intel's file.
+  `why` in `needs()` of `lib/intel.omg` is what somebody with a later card reads (BE200, `radio … 10e…`).
+- Next: how fast the real 9461 is (`omg-wifi` says it, and the line
+  `after a minute` in the log), then 802.11ax, which all cards from the AX200 on can do, other chips (RTL8188EU, AR9271, MT7612U), OWE.
 - What reads frames of strangers is a program without rights since the same day (`omg-wifi
   --station`, [decision 50](../adr/0050-what-strangers-send-has-no-rights.md)). A new thing that the
   station wants from a radio, or the keeper from the station, needs a message in `lib/apart.omg` and
