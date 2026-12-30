@@ -32,10 +32,13 @@ types_marks right.omg right.omg
 types_marks operators.omg operators.omg
 types_marks generators.omg generators.omg
 types_marks names.omg names.omg
+types_marks fresh.omg fresh.omg
 types_marks copies.omg copies.omg
 types_marks lists.omg lists.omg
 types_marks shapes.omg shapes.omg
 types_marks late.omg late.omg
+types_marks params.omg params.omg
+types_marks generic.omg generic.omg
 "$OMG_NATIVE" --check tests/types/wrong.omg >/dev/null 2>&1
 assert_eq "a wrong type makes --check fail" 1 $?
 types_marks outdated.omg outdated.omg
