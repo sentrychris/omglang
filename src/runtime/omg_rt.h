@@ -6193,13 +6193,29 @@ static inline Value omg_add_onto(Value a, Value b, const Value *slot) {
 
 /* === Numeric / math builtins ============================================= */
 
+/* A text is no number. When only blanks around it are in the way, such as the end of a line, the
+ * error says what takes them away. */
+static void omg_unread_number(const char *what, int whole, const char *text, size_t len) {
+    size_t from = 0, to = len;
+    double d;
+    int64_t n;
+    while (from < to && (unsigned char)text[from] <= 32) from++;
+    while (from < to && (unsigned char)text[to - 1] <= 32) to--;
+    if (from < to && to - from < len
+        && (whole ? omg_parse_int(text + from, to - from, &n) : omg_parse_float(text + from, to - from, &d))) {
+        omg_panicf("ValueError", "cannot make %s of '%.*s' with blanks around it: str.trim(text), from std/str, takes them away",
+                   what, (int)(to - from), text + from);
+    }
+    omg_panicf("ValueError", "cannot make %s of '%.*s'", what, (int)len, text);
+}
+
 /* int(x) — truncate float toward zero, parse string, pass-through int. */
 static Value omg_builtin_int(Value v) {
     /* A text is the right kind for int(), and not for an operator: what it says is wrong. */
     if (v.tag == OMG_STR) {
         int64_t n;
         if (!omg_parse_int(v.v.s->data, v.v.s->len, &n)) {
-            omg_panicf("ValueError", "cannot make an Int of '%.*s'", (int)v.v.s->len, v.v.s->data);
+            omg_unread_number("an Int", 1, v.v.s->data, v.v.s->len);
         }
         return omg_int(n);
     }
@@ -6211,7 +6227,7 @@ static Value omg_builtin_float(Value v) {
     if (v.tag == OMG_STR) {
         double d;
         if (!omg_parse_float(v.v.s->data, v.v.s->len, &d)) {
-            omg_panicf("ValueError", "cannot make a Float of '%.*s'", (int)v.v.s->len, v.v.s->data);
+            omg_unread_number("a Float", 0, v.v.s->data, v.v.s->len);
         }
         return omg_float(d);
     }

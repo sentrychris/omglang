@@ -2444,18 +2444,27 @@ function omg_ascii(s) {
     }
     return cp;
 }
+// A text is no number. When only blanks around it are in the way, such as the end of a line, the
+// error says what takes them away.
+function omg_unread_number(what, text, parse) {
+    const rest = text.replace(/^[\0-\x20]+|[\0-\x20]+$/g, '');
+    if (rest !== text && parse(rest) !== null) {
+        omg_panic('ValueError', `cannot make ${what} of '${rest}' with blanks around it: str.trim(text), from std/str, takes them away`);
+    }
+    omg_panic('ValueError', `cannot make ${what} of '${text}'`);
+}
 // A text is the right kind for int() and float(), and not for an operator: what it says is wrong.
 function omg_int(v) {
     if (typeof v !== 'string') return omg_as_int(v);
     const n = omg_parse_int(v);
-    if (n === null) omg_panic('ValueError', "cannot make an Int of '" + v + "'");
+    if (n === null) omg_unread_number('an Int', v, omg_parse_int);
     return n;
 }
 function omg_float(v) {
     if (v instanceof OmgFloat) return v;
     if (typeof v !== 'string') return new OmgFloat(omg_as_float(v));
     const f = omg_parse_float(v);
-    if (f === null) omg_panic('ValueError', "cannot make a Float of '" + v + "'");
+    if (f === null) omg_unread_number('a Float', v, omg_parse_float);
     return new OmgFloat(f);
 }
 function omg_floor(v) {

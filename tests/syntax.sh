@@ -598,6 +598,9 @@ assert_eq "omg --check: of fields" "3: List has no field 'length' (it is written
 for hints_way in -e "--vm -e"; do
     assert_contains "a list of another length says both numbers (omg $hints_way)" "expected 3, got 2" \
         "$("$OMG_NATIVE" $hints_way 'alloc [a, b, c] := [1, 2]' 2>&1)"
+    assert_eq "a number with blanks around it says what takes them away (omg $hints_way)" "cannot make an Int of '42' with blanks around it: str.trim(text), from std/str, takes them away
+cannot make a Float of '4,2 '" \
+        "$("$OMG_NATIVE" $hints_way 'for f, s in {a: [int, "42\n"], b: [float, "4,2 "]} { try { s[0](s[1]) } except e { emit e[12:] } }' 2>&1 | tr -d '\r')"
 done
 
 # What all of these say of the library is there.
