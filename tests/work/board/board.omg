@@ -1,0 +1,202 @@
+;;;omg
+
+# board: files that people of a company put up for each other. Who wants to see them logs in.
+#
+#     board user ada --data /srv/board < password       a new user, or a new password
+#     board serve --data /srv/board --port 8080
+
+import "std/bytes" as bytes
+import "std/cli" as cli
+import "std/crypto" as crypto
+import "std/files" as files
+import "std/http" as http
+import "std/path" as path
+import "std/random" as random
+import "std/sqlite" as sqlite
+import "std/str" as str
+import "std/template" as template
+import "std/time" as time
+import "std/tls" as tls
+import "std/url" as url
+
+alloc DAY := 86_400_000
+alloc HERE := path.dirname(module_file)
+
+# --- what is kept ----------------------------------------------------------------------
+
+class Store {
+    proc init(folder: String) {
+        make_dir(path.join(folder, "files"))
+        self.folder := folder
+        self.db := sqlite.open(path.join(folder, "board.db"), {wal: true})
+        self.db.script("
+            CREATE TABLE IF NOT EXISTS users (name TEXT PRIMARY KEY, password TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, user TEXT NOT NULL, token TEXT NOT NULL, until INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS files (id INTEGER PRIMARY KEY, name TEXT NOT NULL, note TEXT NOT NULL, kind TEXT NOT NULL,
+                size INTEGER NOT NULL, sum TEXT NOT NULL, user TEXT NOT NULL, at INTEGER NOT NULL);
+        ")
+    }
+
+    proc set_user(name: String, password: String) {
+        self.db.run("INSERT INTO users VALUES (?, ?) ON CONFLICT (name) DO UPDATE SET password = excluded.password", [name, crypto.password_hash(password)])
+        self.db.run("DELETE FROM sessions WHERE user = ?", [name])
+    }
+
+    proc log_in(name: String, password: String): String? {
+        alloc user := self.db.one("SELECT password FROM users WHERE name = ?", [name])
+        # Somebody who is not there takes as long as somebody who is, or else names could be tried out.
+        alloc right := crypto.password_check(password, user == none ? NOBODY : user.password)
+        if user == none or not right { return none }
+        alloc id := random.token(40)
+        # Only the sum of the number is kept: who reads the database cannot use it.
+        self.db.run("INSERT INTO sessions VALUES (?, ?, ?, ?)", [crypto.sha256_hex(id), name, random.token(40), time_ms() + 7 * DAY])
+        return id
+    }
+
+    proc session(id: String): Dict? {
+        return self.db.one("SELECT * FROM sessions WHERE id = ? AND until > ?", [crypto.sha256_hex(id), time_ms()])
+    }
+
+    proc log_out(id: String) { self.db.run("DELETE FROM sessions WHERE id = ?", [crypto.sha256_hex(id)]) }
+
+    # Files are kept by their sums, so nothing that a stranger has written is ever the name of one.
+    proc add(user: String, name: String, note: String, kind: String, data: Bytes) {
+        alloc sum := crypto.sha256_hex(data)
+        files.save(self.file(sum), data)
+        self.db.run("INSERT INTO files (name, note, kind, size, sum, user, at) VALUES (?, ?, ?, ?, ?, ?, ?)", [name, note, kind, length(data), sum, user, time_ms()])
+    }
+
+    proc file(sum: String): String { return path.join_all([self.folder, "files", sum]) }
+
+    proc remove(id: Int, user: String): Bool {
+        alloc it := self.db.one("SELECT * FROM files WHERE id = ? AND user = ?", [id, user])
+        if it == none { return false }
+        self.db.run("DELETE FROM files WHERE id = ?", [id])
+        if self.db.value("SELECT count(*) FROM files WHERE sum = ?", [it.sum]) == 0 { file_remove(self.file(it.sum)) }
+        return true
+    }
+}
+
+# --- pages -----------------------------------------------------------------------------
+
+alloc pages := template.Loader(path.join(HERE, "pages"))
+alloc given := none
+alloc store := none
+alloc NOBODY := ""
+
+alloc SAFE := {
+    "content-security-policy": "default-src 'self'; frame-ancestors 'none'",
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "same-origin",
+    "cache-control": "no-store",
+}
+
+proc page(status: Int, name: String, data: Dict, more: Dict := {}): Dict {
+    return http.response(status, {**SAFE, "content-type": "text/html; charset=utf-8", **more}, pages.load(name).render(data))
+}
+
+proc go_to(where: String, more: Dict := {}): Dict { return http.response(303, {location: where, **more}, "") }
+
+proc with_cookie(answer: Dict, value: String, seconds: Int): Dict {
+    return http.set_cookie(answer, "board", value, {max_age: seconds, secure: given.secure or given.cert != none})
+}
+
+# For people who are logged in. What changes something also needs the token of the page it came from.
+proc known(work: Proc): Proc {
+    return proc(req) {
+        alloc id := http.cookies(req)["board"] ?? ""
+        alloc who := id == "" ? none : store.session(id)
+        if who == none { return go_to("/login") }
+        if req.method != "GET" {
+            try { req.form := http.form(req) } except _: BadRequest { return page(400, "sorry.html", {text: "This form cannot be read."}) }
+            if not crypto.constant_time_eq(req.form["token"] ?? "", who.token) {
+                return page(403, "sorry.html", {text: "This form is from another page. Please load it again."})
+            }
+        }
+        return work(req, who)
+    }
+}
+
+proc show(req: Dict, who: Dict): Dict {
+    alloc wanted := req.query["q"] ?? ""
+    alloc like := "%" + str.replace(str.replace(str.replace(wanted, "\\", "\\\\"), "%", "\\%"), "_", "\\_") + "%"
+    alloc rows := store.db.query("SELECT * FROM files WHERE name LIKE ? ESCAPE '\\' OR note LIKE ? ESCAPE '\\' ORDER BY id DESC LIMIT 200", [like, like])
+    for r in rows { r.when := time.format(r.at, "%-d %B %Y, %H:%M", given.zone) }
+    return page(200, "list.html", {files: rows, who: who.user, token: who.token, q: wanted})
+}
+
+proc add(req: Dict, who: Dict): Dict {
+    alloc sent := [f for f in http.files(req) if f.field == "file" and f.name != ""]
+    if length(sent) == 0 { return page(400, "sorry.html", {text: "No file was chosen."}) }
+    store.add(who.user, sent[0].name, req.form["note"] ?? "", sent[0].type, sent[0].body)
+    return go_to("/")
+}
+
+proc fetch(req: Dict, who: Dict): Dict {
+    alloc it := none
+    try { it := store.db.one("SELECT * FROM files WHERE id = ?", [int(req.params.id)]) } except _: ValueError { }
+    if it == none { return page(404, "sorry.html", {text: "There is no such file."}) }
+    alloc answer := http.send_file(req, store.file(it.sum))
+    # Never shown as a page of this site, whatever it says that it is.
+    answer.headers["Content-Type"] := "application/octet-stream"
+    answer.headers["Content-Disposition"] := f"attachment; filename*=UTF-8''{url.encode_component(it.name)}"
+    answer.headers["X-Content-Type-Options"] := "nosniff"
+    return answer
+}
+
+proc remove(req: Dict, who: Dict): Dict {
+    if not store.remove(int(req.params.id), who.user) { return page(403, "sorry.html", {text: "This is not your file."}) }
+    return go_to("/")
+}
+
+proc log_in(req: Dict): Dict {
+    alloc said := http.form(req)
+    alloc id := store.log_in(said["name"] ?? "", said["password"] ?? "")
+    if id == none { return page(401, "login.html", {wrong: true, name: said["name"] ?? ""}) }
+    return with_cookie(go_to("/"), id, 7 * 86_400)
+}
+
+proc log_out(req: Dict, who: Dict): Dict {
+    store.log_out(http.cookies(req)["board"])
+    return with_cookie(go_to("/login"), "", 0)
+}
+
+proc serve() {
+    NOBODY := crypto.password_hash("nobody")
+    alloc safe := given.cert == none ? none : tls.server({cert: given.cert, key: given.key})
+    alloc app := http.server({host: given.host, port: given.port, max_body_bytes: given.most << 20, tls: safe})
+    app.get("/login", proc(req) { return page(200, "login.html", {wrong: false, name: ""}) })
+    app.post("/login", log_in)
+    app.post("/logout", known(log_out))
+    app.get("/", known(show))
+    app.post("/files", known(add))
+    app.get("/files/:id", known(fetch))
+    app.post("/files/:id/remove", known(remove))
+    app.files("/look", path.join(HERE, "look"), {})
+    app.listen()
+}
+
+alloc program := cli.Program("board", "Files that people of a company put up for each other", "1.0")
+alloc c_user := program.command("user", "add a user, or give one a new password, which is read from the input")
+c_user.argument("name", "the user")
+alloc c_serve := program.command("serve", "answer browsers")
+c_serve.option("host", "where to listen", {default: "127.0.0.1"})
+c_serve.option("port", "where to listen", {default: 8080})
+c_serve.option("most", "how large a file may be, in MB", {default: 50})
+c_serve.option("zone", "the time zone of the people", {default: "Europe/Berlin"})
+c_serve.option("cert", "the certificate, for HTTPS", {kind: "file"})
+c_serve.option("key", "its key", {kind: "file"})
+c_serve.flag("secure", "browsers reach this over HTTPS that something before it does")
+for c in [c_user, c_serve] {
+    c.option("data", "the folder for everything", {default: "."})
+}
+given := program.read()
+store := Store(given.data)
+match given.command {
+    case "user" {
+        alloc password := stdin_readline()
+        if password == false or length(password) < 8 { exit_with_error("board: a password needs 8 letters or more") }
+        store.set_user(given.name, password)
+    }
+    case "serve" { serve() }
+}

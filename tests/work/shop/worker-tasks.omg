@@ -1,0 +1,91 @@
+;;;omg
+
+# Works on the jobs that the service has written down: tells another server about new orders. Most of the time goes
+# into waiting for that server, so this one program does many jobs at once, each in a task of its own.
+
+import "std/cli" as cli
+import "std/crypto" as crypto
+import "std/fetch" as fetch
+import "std/json" as json
+import "std/random" as random
+import "std/str" as str
+import "std/tasks" as tasks
+import "lib/config.omg" as config
+import "std/log" as log
+import "lib/store.omg" as store
+
+alloc MOST_TRIES := 8
+
+class Worker {
+    proc init(settings, number: Int) {
+        self.settings := settings
+        self.number := number
+        self.store := store.Store(settings.database)
+        self.client := fetch.Client({headers: {"user-agent": "shop-worker/1.0"}, timeout_ms: 5000, within_ms: 10_000,
+            tls: settings.webhook_ca == none ? {} : {ca: settings.webhook_ca}})
+        self.done := 0
+        self.stopping := false
+    }
+
+    # An error that is raised here means: again later.
+    proc deliver(job: Dict) {
+        alloc body := json.stringify({id: job.id, kind: job.kind, data: json.parse(job.payload)})
+        alloc r := self.client.post(self.settings.webhook, {
+            body: body,
+            headers: {"content-type": "application/json", "x-signature": crypto.hmac_hex("sha256", "hook", body)},
+        })
+        if r.status == 410 { raise("JobError.Never", "the receiver wants no more") }
+        if not r.ok { raise("JobError", f"the receiver says {r.status}") }
+    }
+
+    proc work(job: Dict) {
+        try {
+            self.deliver(job)
+            self.store.job_done(job.id)
+            self.done += 1
+        } except err: JobError.Never {
+            self.store.job_failed(job.id, err, none)
+        } except err: NetError | JobError {
+            if job.tries >= MOST_TRIES {
+                log.error("a job is given up", {job: job.id, error: err})
+                self.store.job_failed(job.id, err, none)
+            } else {
+                alloc wait := (100 << job.tries) + random.between(0, 100)
+                log.debug("a job failed", {job: job.id, tries: job.tries, again_ms: wait, error: err})
+                self.store.job_failed(job.id, err, wait)
+            }
+        }
+    }
+
+    # One after the other, until somebody says stop. What was begun is finished.
+    proc run() {
+        loop not self.stopping {
+            alloc job := none
+            try { job := self.store.take_job(self.number) } except _: DatabaseError.Busy { }
+            if job == none { sleep_ms(50) } else { self.work(job) }
+        }
+    }
+
+    proc run_many(count: Int) {
+        tasks.group(proc(g) {
+            for _ in 0..count { g.start(self.run) }
+            tasks.until_interrupted()
+            self.stopping := true
+        })
+        self.store.close()
+        log.info("worker stopped", {worker: self.number, done: self.done})
+    }
+}
+
+alloc program := cli.Program("shop-worker", "Works on the shop's jobs", "1.0")
+program.option("config", "the file with the settings", {short: "c", kind: "file", required: true})
+program.option("at-once", "how many jobs at once", {short: "n", default: 50})
+alloc given := program.read()
+try {
+    alloc settings := config.read(given.config)
+    if settings.webhook == none { raise("ConfigError", "no webhook") }
+    log.setup({level: settings.log_level, format: "json", fields: {service: "worker", pid: getpid()}})
+    Worker(settings, 1).run_many(given.at_once)
+} except err: ConfigError {
+    exit_with_error("shop-worker: " + err)
+}

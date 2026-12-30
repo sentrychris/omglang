@@ -1,0 +1,414 @@
+;;;omg
+
+# Runs the programs of this folder together, as somebody would who has them at work, and looks
+# whether all is right in the end:  omg tests/work/all.omg OMG FOLDER [quick]
+#
+# OMG is the toolchain, FOLDER an empty folder. Also on Windows, where there is no shell to do it.
+
+import "std/charset" as charset
+import "std/crypto" as crypto
+import "std/csv" as csv
+import "std/fetch" as fetch
+import "std/files" as files
+import "std/gzip" as gzip
+import "std/json" as json
+import "std/list" as list
+import "std/path" as path
+import "std/process" as process
+import "std/str" as str
+import "std/test" as test
+import "std/url" as url
+
+alloc WINDOWS := env_get("OS") == "Windows_NT"
+alloc OMG := args[1]
+alloc PLACE := args[2]
+alloc QUICK := (args[3] ?? "") == "quick"
+alloc HERE := path.dirname(module_file)
+alloc t := test.suite("programs for work")
+
+proc in_place(name: String): String { return path.join(PLACE, name) }
+
+proc free_port(): Int {
+    alloc l := tcp_listen("127.0.0.1", 0)
+    alloc at := tcp_local(l)
+    tcp_close(l)
+    return int(str.split(at, ":")[-1])
+}
+
+proc build(name: String, source: String): String {
+    alloc out := in_place(name) + (WINDOWS ? ".exe" : "")
+    alloc r := process.run([OMG, "--build", path.join(HERE, source), out], {stderr: "stdout"})
+    t.eq(r.code, 0, f"{name} is built")
+    if r.code != 0 { emit r.stdout }
+    return out
+}
+
+alloc PORT := free_port()
+alloc HOOK_PORT := free_port()
+alloc RECEIVER := f"https://localhost:{HOOK_PORT}"
+alloc API := f"http://127.0.0.1:{PORT}"
+alloc PKI := path.join(HERE, "pki")
+alloc OURS := {ca: path.join(PKI, "ca.pem")}      # the authority that has signed the certificate for localhost
+alloc CERT := path.join(PKI, "site.pem")
+alloc KEY := path.join(PKI, "site.key")
+alloc client := fetch.Client({timeout_ms: 20_000})
+alloc ours := fetch.Client({timeout_ms: 20_000, tls: OURS})
+
+proc start(argv: [String], name: String) {
+    return process_start(argv, {stdin: "null", stdout: f">{in_place(name + ".out")}", stderr: f">{in_place(name + ".err")}"})
+}
+
+proc wait_for(address: String, by := none) {
+    alloc until := clock_ms() + 15_000
+    alloc asks := by ?? client
+    loop true {
+        try { asks.get(address) return none } except err: NetError { if clock_ms() > until { raise() } }
+        sleep_ms(50)
+    }
+}
+
+proc send(where: String, value): Dict {
+    alloc body := json.stringify(value)
+    alloc r := client.post(API + where, {body: body, headers: {"x-key": "tests:" + crypto.hmac_hex("sha256", "a secret for tests", body)}})
+    return {status: r.status, value: r.json()}
+}
+
+proc stop(p, name: String) {
+    process_stop(p.process, false)
+    alloc code := process_wait(p.process, 20_000)
+    if code == none { process_stop(p.process, true) process_wait(p.process, -1) }
+    # Windows cannot ask a program to end, only end it.
+    t.eq(code, WINDOWS ? 143 : 0, f"{name} ends well when it is told to")
+}
+
+proc said(name: String): String { return file_exists(in_place(name)) ? read_file(in_place(name)) : "" }
+
+files.save(in_place("shop.toml"), f"port = {PORT}
+database = {json.stringify(in_place("shop.db"))}
+webhook = \"{RECEIVER}/hook\"
+webhook_ca = {json.stringify(OURS.ca)}
+
+[keys]
+tests = \"a secret for tests\"
+")
+alloc SETTINGS := in_place("shop.toml")
+
+alloc server := build("server", "shop/server.omg")
+alloc worker := build("worker", "shop/worker.omg")
+alloc worker_tasks := build("worker-tasks", "shop/worker-tasks.omg")
+alloc hook := build("hook", "shop/hook.omg")
+alloc importer := build("import", "shop/import.omg")
+alloc weblog := build("weblog", "weblog.omg")
+alloc shipper := build("ship", "ship.omg")
+alloc keep := build("keep", "keep.omg")
+alloc board := build("board", "board/board.omg")
+alloc links := build("links", "links.omg")
+alloc site := build("site", "site.omg")
+alloc bills := build("bills", "bills.omg")
+if t.failed() > 0 { t.finish() }
+
+# --- a list comes in ---------------------------------------------------------
+
+alloc COUNT := QUICK ? 2_000 : 20_000
+alloc rows := [["SKU", "Name", "Price", "Stock"]]
+for i in 0..COUNT {
+    append(rows, [f"sku-{i}", i % 7 == 0 ? f"Two\nlines \"{i}\", ä" : f"Thing {i}", i % 1000 == 999 ? "free" : f"{i % 90}.{i % 100:02}", "1000000"])
+}
+files.save(in_place("list.csv"), "\u{FEFF}" + csv.stringify(rows) + "\r\n")
+alloc r := process.run([importer, "-c", SETTINGS, in_place("list.csv")], {stderr: "stdout"})
+t.eq(r.code, 1, "the import says that lines were wrong")
+t.check(str.contains(r.stdout, f"{COUNT:,} lines, {COUNT // 1000} wrong"), "and how many: " + r.stdout[-200:])
+
+# A list as Excel saves it in Western Europe: with the right character set it comes in, without it is refused.
+files.save(in_place("excel.csv"), charset.encode("sku;name;price;stock\r\nexcel-1;Crème brûlée, 50 €;4,50;7\r\n", "windows-1252"))
+alloc excel := [importer, "-c", SETTINGS, "-d", ";", in_place("excel.csv")]
+alloc refused := process.run(excel, {stderr: "stdout"})
+t.check(refused.code != 0 and str.contains(refused.stdout, "cannot be read as UTF-8"), "a list in another character set is refused: " + refused.stdout[-200:])
+alloc taken := process.run(excel + ["--charset", "windows-1252"], {stderr: "stdout"})
+t.eq([taken.code, str.contains(taken.stdout, "1 lines, 0 wrong")], [0, true], "and comes in when the set is named: " + taken.stdout[-200:])
+
+# --- the service -------------------------------------------------------------
+
+alloc service := start([server, "-c", SETTINGS], "server")
+wait_for(API + "/health")
+t.eq(client.get(API + "/api/counts").json().products, COUNT - COUNT // 1000 + 1, "every product has arrived")
+t.eq(client.get(API + "/api/products/8").json().name, "Two\nlines \"7\", ä", "names come whole")
+t.eq(client.get(API + "/api/products", {query: {q: "Thing 1", count: 3}}).json().next, 12, "a search")
+t.eq(length(csv.parse_dicts(client.get(API + "/api/products.csv").text())), COUNT - COUNT // 1000 + 1, "the table has them all")
+t.eq([p.name for p in client.get(API + "/api/products", {query: {q: "Crème", count: 3}}).json().products], ["Crème brûlée, 50 €"], "also the one from Excel, with its letters")
+t.eq(client.get(API + "/api/products?count=x").status, 400, "what is no number is refused")
+t.eq(client.post(API + "/api/orders", {json: {customer: "x"}}).status, 401, "nobody orders without a key")
+t.eq(send("/api/orders", {customer: "x", lines: []}).status, 400, "an order without lines")
+t.eq(send("/api/orders", {customer: "x", lines: [{sku: "sku-1", amount: 2_000_000}]}).status, 409, "more than there is")
+t.eq(send("/api/orders", {customer: "x", lines: [{sku: "none", amount: 1}]}).status, 404, "what there is not")
+t.eq(send("/api/products", {sku: "sku-1", name: "x", cents: 1, stock: 1}).status, 409, "a sku twice")
+alloc first := send("/api/orders", {customer: "Ada", request: "r", lines: [{sku: "sku-1", amount: 2}, {sku: "sku-7", amount: 1}]})
+t.eq([first.status, first.value.cents], [201, 2 * 101 + 707], "an order")
+t.eq(send("/api/orders", {customer: "Ada", request: "r", lines: [{sku: "sku-1", amount: 2}]}).value, first.value, "the same request makes no second order")
+
+# --- orders come, and the worker tells another server --------------------------
+
+alloc receiver := start([hook, "" + HOOK_PORT, "20", CERT, KEY], "hook")
+wait_for(RECEIVER, ours)
+alloc working := start([worker, "-c", SETTINGS, "-n", "2"], "worker")
+alloc ORDERS := QUICK ? 100 : 300
+alloc bad := 0
+for i in 1..ORDERS {
+    if send("/api/orders", {customer: f"c{i}", lines: [{sku: f"sku-{i}", amount: 1}]}).status != (i % 1000 == 999 ? 404 : 201) { bad += 1 }
+}
+t.eq(bad, 0, "orders, one after the other")
+alloc counts := {}
+proc jobs_done() {
+    alloc until := clock_ms() + 60_000
+    loop true {
+        counts := client.get(API + "/api/counts").json()
+        if length(counts.jobs) == 0 or clock_ms() > until { return none }
+        sleep_ms(100)
+    }
+}
+jobs_done()
+t.eq(counts.jobs, {}, "the worker has done all jobs")
+alloc got := ours.get(RECEIVER + "/").json()
+t.eq(got.orders, counts.orders, "the receiver knows every order")
+t.check(got.refused > 0, "although it refused some")
+
+# --- lines of a log go to the receiver, while the log is renamed and the program killed ---
+
+alloc LOGS := in_place("logs")
+make_dir(LOGS)
+alloc ship := [shipper, "--to", RECEIVER + "/lines", "--ca", OURS.ca, "--state", in_place("ship.state"), LOGS]
+alloc number := 0
+proc write_lines(count: Int) {
+    alloc some := []
+    for _ in 0..count { append(some, f"line {number} of the log, ä\n") number += 1 }
+    files.add_to(path.join(LOGS, "app.log"), list_join(some, ""))
+}
+proc arrived(count: Int): Bool {
+    alloc until := clock_ms() + 30_000
+    loop clock_ms() < until {
+        if ours.get(RECEIVER + "/lines").json().lines >= count { return true }
+        sleep_ms(50)
+    }
+    return false
+}
+write_lines(500)
+alloc shipping := start(ship, "ship")
+t.check(arrived(500), "the lines of a log arrive")
+file_rename(path.join(LOGS, "app.log"), path.join(LOGS, "app.1"))
+write_lines(700)
+t.check(arrived(1200), "also those of the next log, after the first was renamed")
+# It sends lines again that it was killed with before it had written down that they are sent, which is
+# right: better twice than never. So wait until it has.
+proc is_written_down(): Bool {
+    alloc until := clock_ms() + 30_000
+    alloc name := path.join(LOGS, "app.log")
+    loop clock_ms() < until {
+        if (json.parse(read_file(in_place("ship.state")))[name] ?? {at: -1}).at == file_size(name) { return true }
+        sleep_ms(20)
+    }
+    return false
+}
+t.check(is_written_down(), "it writes down how far it is")
+process_stop(shipping.process, true)
+process_wait(shipping.process, -1)
+write_lines(300)
+shipping := start(ship, "ship-2")
+t.check(arrived(1500), "and those that came while nobody was there")
+t.eq(ours.get(RECEIVER + "/lines").json(), {lines: 1500, twice: 0}, "each once")
+stop(shipping, "ship")
+
+# --- a server that is killed loses nothing that it had promised -----------------
+
+process_stop(service.process, true)
+process_wait(service.process, -1)
+service := start([server, "-c", SETTINGS], "server-2")
+wait_for(API + "/health")
+t.eq(client.get(API + "/api/counts").json().orders, counts.orders, "no order is lost when the server is killed")
+
+proc copies_ended(name: String): Bool {
+    alloc until := clock_ms() + 15_000
+    loop clock_ms() < until {
+        if str.count(said(name + ".err"), "\"worker stopped\"") == 2 { return true }
+        sleep_ms(50)
+    }
+    return false
+}
+stop(working, "worker")
+t.check(copies_ended("worker"), "its two copies end, too")
+
+# The same work by one program that does forty jobs at once, each in a task.
+working := start([worker_tasks, "-c", SETTINGS, "-n", "40"], "worker-tasks")
+bad := 0
+for i in 1..ORDERS {
+    if send("/api/orders", {customer: f"t{i}", lines: [{sku: f"sku-{i}", amount: 1}]}).status != (i % 1000 == 999 ? 404 : 201) { bad += 1 }
+}
+jobs_done()
+t.eq([bad, counts.jobs], [0, {}], "a worker with tasks has done all jobs, too")
+got := ours.get(RECEIVER + "/").json()
+t.eq([got.orders, got.twice], [counts.orders, 0], "and the receiver knows every order, none twice")
+stop(working, "worker-tasks")
+
+working := start([worker, "-c", SETTINGS, "-n", "2"], "worker-2")
+sleep_ms(500)
+process_stop(working.process, true)
+process_wait(working.process, -1)
+t.check(copies_ended("worker-2"), "also when it is killed and can tell them nothing")
+stop(service, "server")
+stop(receiver, "hook")
+for name in ["server.err", "server-2.err", "worker.err", "worker-tasks.err", "hook.err", "ship.err", "ship-2.err"] {
+    alloc wrong := [line for line in str.split_lines(said(name)) if str.contains(line, "Traceback") or str.contains(line, "\"error\",\"message\"")]
+    t.eq(wrong, [], f"{name} has no errors")
+}
+
+# --- the tool for logs -----------------------------------------------------------
+
+alloc lines := []
+for i in 0..(QUICK ? 1000 : 20_000) {
+    append(lines, f"10.0.0.{i % 200} - - [{1 + i % 28:02}/Dec/2026:{i % 24:02}:00:00 +0100] \"GET /p/{i % 50}?x={i} HTTP/1.1\" {i % 10 == 0 ? 500 : 200} {i} \"-\" \"curl/8\"")
+}
+append(lines, "nonsense")
+alloc text := list_join(lines, "\n") + "\n"
+files.save(in_place("a.log"), text)
+files.save(in_place("a.log.gz"), gzip.pack(string_bytes(text)))
+alloc plain := process.run([weblog, "-f", "json", "-s", "5", in_place("a.log")], {})
+alloc packed := process.run([weblog, "-f", "json", "-s", "5", in_place("a.log.gz")], {})
+alloc piped := process.run([weblog, "-f", "json", "-s", "5"], {input: text})
+t.eq(length(json.parse(plain.stdout)), 5, "five pages had errors")
+t.eq(packed.stdout, plain.stdout, "a packed log is the same")
+t.eq(piped.stdout, plain.stdout, "and one from a pipe")
+t.eq(process.run([weblog, "--by", "nothing", in_place("a.log")], {}).code, 2, "a mistake on the command line")
+
+# --- a web application: people log in and put up files for each other --------------
+
+alloc BOARD_PORT := free_port()
+alloc BOARD := f"https://localhost:{BOARD_PORT}"
+for name in ["pages", "look"] { files.copy(path.join_all([HERE, "board", name]), in_place(name)) }     # they lie beside the program
+for name in ["ada", "bob"] {
+    t.eq(process.run([board, "user", name, "--data", in_place("board-data")], {input: f"password of {name}\n"}).code, 0, f"{name} may log in")
+}
+alloc wall := start([board, "serve", "--data", in_place("board-data"), "--port", f"{BOARD_PORT}",
+    "--cert", CERT, "--key", KEY], "board")
+wait_for(BOARD + "/login", ours)
+
+# A browser of one person: it keeps the cookie and the token of the page.
+class Browser {
+    proc init(name: String) {
+        self.cookie := ""
+        self.token := ""
+        self.client := fetch.Client({timeout_ms: 20_000, redirects: 0, tls: OURS})
+        alloc r := self.post("/login", {name: name, password: f"password of {name}"})
+        self.cookie := str.split(r.headers["set-cookie"], ";")[0]
+        self.token := str.split(str.split(self.page("/"), "name=\"token\" value=\"")[1], "\"")[0]
+    }
+    proc get(where: String) { return self.client.get(BOARD + where, {headers: {cookie: self.cookie}}) }
+    proc page(where: String): String { return self.get(where).text() }
+    proc post(where: String, fields: Dict) {
+        return self.client.post(BOARD + where, {body: url.build_query(fields), headers: {cookie: self.cookie, "content-type": "application/x-www-form-urlencoded"}})
+    }
+    proc put_up(name: String, note: String, data: List) {
+        alloc edge := "----edge" + crypto.sha256_hex(data)[:20]
+        alloc head := f"--{edge}\r\nContent-Disposition: form-data; name=\"token\"\r\n\r\n{self.token}\r\n" +
+            f"--{edge}\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\n{note}\r\n" +
+            f"--{edge}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\nContent-Type: text/html\r\n\r\n"
+        return self.client.post(BOARD + "/files", {body: string_bytes(head) + data + string_bytes(f"\r\n--{edge}--\r\n"), headers: {cookie: self.cookie, "content-type": f"multipart/form-data; boundary={edge}"}})
+    }
+}
+alloc ada := Browser("ada")
+alloc bob := Browser("bob")
+alloc picture := [i * 7 % 256 for i in 0..(QUICK ? 50_000 : 1_000_000)] + [13, 10, 45, 45]
+t.eq(ada.put_up("<b>ä ☕<i>.png", "<script>alert(1)</script>", picture).status, 303, "ada puts up a file")
+t.check(bob.get("/files/1").bytes() == picture, "bob gets the same bytes")
+t.check(str.contains(bob.page("/"), "&lt;b&gt;ä ☕&lt;i&gt;.png"), "with its name as text")
+t.check(not str.contains(bob.page("/"), "<script>"), "and no script in it")
+t.eq(bob.post("/files/1/remove", {token: bob.token}).status, 403, "bob cannot remove what is ada's")
+t.eq(ada.post("/files/1/remove", {}).status, 403, "nor can another page do it for ada")
+t.eq(ours.get(BOARD + "/files/1", {redirects: 0}).status, 303, "nobody else sees it")
+t.raises(proc() { client.get(BOARD + "/login") }, "NetError.Tls", "who does not know the authority does not go on")
+t.eq(client.get(f"http://localhost:{BOARD_PORT}/login").status, 400, "nothing is said without HTTPS")
+t.eq(ada.post("/files/1/remove", {token: ada.token}).status, 303, "ada can remove it")
+t.eq(read_dir(path.join_all([PLACE, "board-data", "files"])), [], "and it is gone from the disk")
+t.eq(ada.post("/logout", {token: ada.token}).status, 303, "ada logs out")
+t.eq(ada.get("/").status, 303, "and the cookie is worth nothing")
+stop(wall, "board")
+t.check(not str.contains(said("board.err") + said("board.out"), "failed"), "no request ended with an error")
+
+# --- copies of a folder ------------------------------------------------------------
+
+alloc DATA := in_place("data")
+alloc COPIES := in_place("copies")
+for i in 0..(QUICK ? 100 : 2000) {
+    make_dir(path.join(DATA, f"part {i % 20}/{i % 7}"))
+    files.save(path.join(DATA, f"part {i % 20}/{i % 7}/{i}.txt"), str.repeat(f"{i} ä☕ ", i % 1000))
+}
+files.save(path.join(DATA, "Grüße 日本 ☕.txt"), "names in every alphabet")
+if not WINDOWS { files.save(path.join(DATA, "back\\slash.txt"), "a letter like any other") }
+make_dir(path.join(DATA, "empty/inside"))
+process.run([keep, "make", DATA, COPIES], {})
+files.save(path.join(DATA, "part 1/new.txt"), "new")
+files.add_to(path.join(DATA, "part 3/3/3.txt"), "more")
+alloc second := process.run([keep, "make", DATA, COPIES], {})
+t.check(str.contains(second.stdout, ", 2 copied"), "only what is new is copied: " + second.stdout + second.stderr)
+alloc both := str.split_lines(process.run([keep, "list", COPIES], {}).stdout)
+t.eq(length(both), 2, "two copies")
+proc files_in(dir: String): Dict { return {f[length(dir) + 1:]: is_dir(f) ? "folder" : read_file(f) for f in files.walk(dir)} }
+alloc FIRST := path.join_all([COPIES, both[0], "files"])
+alloc LAST := path.join_all([COPIES, both[1], "files"])
+t.check(files_in(LAST) == files_in(DATA), "the second is the same as the folder")
+t.check(not file_exists(path.join(FIRST, "part 1/new.txt")), "and the first as it was before")
+t.check(not str.ends_with(read_file(path.join(FIRST, "part 3/3/3.txt")), "more"), "with the old text of what has changed")
+t.eq(file_info(path.join(LAST, "part 5/5/5.txt")).links, 2, "what has not changed is there once")
+t.eq(process.run([keep, "check", COPIES], {}).code, 0, "the copy is whole")
+alloc spoilt := path.join(LAST, "part 1/new.txt")
+chmod(spoilt, 0o644)
+files.save(spoilt, "nEw")
+file_remove(path.join(LAST, "part 6/6/6.txt"))
+alloc found := process.run([keep, "check", COPIES], {})
+t.eq(found.code, 1, "a copy that was changed is found")
+t.eq(sorted_words(found.stderr), ["changed", "missing"], "one file has changed and one is missing")
+proc sorted_words(text: String): [String] { return list.sort([str.split(line, " ")[-1] for line in str.split_lines(text)]) }
+process.run([keep, "drop", COPIES, "--last", "1"], {})
+t.eq(read_dir(COPIES), [both[1]], "the older copy is removed")
+t.check(files_in(LAST)["part 5/5/5.txt"] == files_in(DATA)["part 5/5/5.txt"], "and the younger keeps what they shared")
+# --- links that lead nowhere --------------------------------------------------------
+
+# Written well, badly, and so that only somebody who reads HTML sees that it is no link. What Chromium makes
+# of the same was compared once, with 7,472 pages.
+alloc WAYS := [
+    proc(to) { return f"<a href=\"{to}\">x</a>" },
+    proc(to) { return f"<A HREF='{to}#top'>x</A>" },
+    proc(to) { return f"<a class=q href={to}>x" },
+    proc(to) { return f"<a href=\"./sub/../{to}?a=1&amp;b=2\">x</a>" },
+    proc(to) { return f"<a title=\"<a href=no.html>\" href=\"/{to}\">x</a>" },
+    proc(to) { return f"<!-- <a href=never.html> --><a href=\" {to} \">x</a>" },
+    proc(to) { return f"<script>var s='<a href=never.html>'</script><a\nhref\n=\n\"{to}\">x</a>" },
+    proc(to) { return f"<a href=\"mailto:a@example.org\">m</a><a href=\"{to}\">x</a>" }
+]
+alloc PAGES := 40
+alloc SITE := in_place("site-files")
+make_dir(SITE)
+for i in 0..PAGES {
+    alloc html := f"<!doctype html><title>Page {i}</title>"
+    for k, way in WAYS { html += "<p>" + way(f"p{(i * 7 + k * 3 + 1) % PAGES}.html") + "\n" }
+    if i % 10 == 3 { html += WAYS[i // 10](f"gone{i}.html") }
+    files.save(path.join(SITE, f"p{i}.html"), html)
+}
+files.save(path.join(SITE, "index.html"), "<a href=p0.html>begin</a>")
+alloc SITE_PORT := free_port()
+alloc shown := start([site, SITE, "" + SITE_PORT], "site")
+wait_for(f"http://127.0.0.1:{SITE_PORT}/")
+alloc walk := process.run([links, f"http://127.0.0.1:{SITE_PORT}/"], {})
+alloc nowhere := [str.split(l, " ")[2] for l in str.split_lines(walk.stdout) if str.starts_with(l, "404")]
+t.eq(list.sort([url.parse(u).path for u in nowhere]), ["/gone13.html", "/gone23.html", "/gone3.html", "/gone33.html"], "the links that lead nowhere")
+t.eq(walk.code, 1, "and its exit code says so")
+stop(shown, "site")
+
+# --- bills ---------------------------------------------------------------------------
+
+files.save(in_place("sold.csv"), "order,price,amount,rate\na,19.99,3,full\na,0.10,1,less\nb,33.33,3,full\nb,0.02,1,less\nc,99.99,1,less\nc,0.01,1,full\n")
+# What the same program in Python with its decimal says.
+alloc BILLS := "a,60.07,11.40,71.47\nb,97.01,18.43,115.44\nc,97.00,6.79,103.79\n"
+alloc billed := process.run([bills, in_place("sold.csv"), in_place("bills.csv")], {})
+t.eq(read_file(in_place("bills.csv")), BILLS, "bills, to the cent")
+t.eq(str.trim(billed.stdout), "3 bills, net 254.08, tax 36.62", "and their sum")
+
+t.finish()

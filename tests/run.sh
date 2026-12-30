@@ -119,6 +119,7 @@ BESIDE=(
     pack
     keep
     library
+    work
     kept
     parts
     keys
