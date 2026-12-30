@@ -452,6 +452,11 @@ alloc app := http.server({
 })
 ```
 
+A certificate with an ECDSA key costs the server the least: one with RSA takes five to thirty times
+as long for each visitor that comes. In every turn of the server those who are connected already go first, and
+then the addresses that have cost it least of late, so nobody can keep the others out by
+connecting again and again.
+
 When the files change, new visitors get the new certificate after at most five seconds. Files that do
 not fit together are told on standard error, and the old certificate stays. To try HTTPS out there is `tls.self_signed(["localhost"])`, which makes a certificate and its key at once:
 

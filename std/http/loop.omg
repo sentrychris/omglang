@@ -33,6 +33,7 @@ alloc QUICK_TURN := 1_048_576  # and after so many bytes it is somebody else's t
 alloc SLOW_TURN := 65_536      # or after so many that had to be packed or sealed. Either takes about a millisecond
 alloc LINGER_MS := 500
 alloc LINGER_BYTES := 1_048_576
+alloc SHAKE_TURN := 10_000     # so many microseconds of a turn are for connections that begin with TLS
 alloc AT_ONCE := 16       # so many requests are read before their handlers run
 alloc MOST_WAITING := 262_144  # who writes an answer in pieces waits when so many bytes are still to go
 alloc MOST_LINES := 10_000     # so many lines wait for a slow log, and what comes then is left out
@@ -219,6 +220,8 @@ class Loop {
         self.accepted := 0
         self.refused := 0
         self.tell_after := 0
+        self.shaken := {}               # address -> microseconds that it took lately to begin with TLS
+        self.shaken_until := 0
         self.log_fails := false         # could the last line of the log not be written?
         # With tasks, that is while serve() runs:
         self.group := none              # what the tasks of the handlers belong to
@@ -1171,6 +1174,38 @@ class Loop {
         if c.eof and c.state <= CHUNKED { self.close(c) }
     }
 
+    # To begin with TLS costs the server a signature and the client next to nothing. So whoever is
+    # connected already comes first, and what a turn has left for it goes to the address that has
+    # used least of it in these ten seconds. The others are here again in the next turn.
+    proc _shake(cs: List) {
+        if self.now >= self.shaken_until {
+            self.shaken := {}
+            self.shaken_until := self.now + 10_000
+        }
+        alloc began := clock_us()
+        alloc at := began
+        for _ in cs {
+            alloc least := -1
+            alloc next := -1
+            for i, c in cs {
+                if c == none { continue }
+                alloc used := has_key(self.shaken, c.whose) ? self.shaken[c.whose] : 0
+                if next < 0 or used < least {
+                    next := i
+                    least := used
+                }
+            }
+            alloc c := cs[next]
+            cs[next] := none
+            if c.state != CLOSED { self._readable(c) }
+            alloc now := clock_us()
+            self.shaken[c.whose] := least + now - at
+            at := now
+            if at - began >= SHAKE_TURN { break }
+        }
+        return none
+    }
+
     # Its time is up.
     proc _expire(c: Connection) {
         if c.state == HEAD {
@@ -1469,6 +1504,7 @@ class Loop {
         now := self.clock()
 
         alloc knocks := false
+        alloc shakes := []
         for h in got[0] {
             if h == self.listener {
                 knocks := true
@@ -1476,7 +1512,12 @@ class Loop {
                 tcp_read(h, 64)
             } else {
                 alloc c := self._at(h)
-                if c != none { self._readable(c) }
+                if c == none { continue }
+                if c.tls != none and not c.tls_ready and c.state != LINGER {
+                    append(shakes, c)
+                    continue
+                }
+                self._readable(c)
                 # (not all that have come first: what was just read is still near the processor)
                 if length(self.jobs) >= AT_ONCE and not self._work_off() { return false }
             }
@@ -1498,6 +1539,7 @@ class Loop {
                 }
             }
         }
+        if length(shakes) > 0 { self._shake(shakes) }
         if self.last_look { self._close_idle() }
         # Last, so that nobody gets the handle of a connection that was just looked at.
         if knocks and self.listener != none { self._accept() }
