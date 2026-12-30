@@ -4,6 +4,9 @@ One page for each part of the project, written by whoever worked on it
 last: what is there, traps, what nobody has tried, what comes next.
 [HANDOFF.md](../HANDOFF.md) is the page before these.
 
+They describe what is on `main`. **What waits on branches has [pages of its own](waiting/README.md)**,
+with the order in which it goes to `main`.
+
 | Page | Parts |
 | ---- | ----- |
 | [Language](language.md) | `src/`, `bin/`, `std/`: compiler, back ends, runtimes |

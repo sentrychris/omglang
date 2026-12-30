@@ -6,8 +6,8 @@ like). Read it before you change anything. The human manual is
 [`docs/agents/`](docs/agents/), listed at the bottom.
 
 **Taking over the project?** Start with [`docs/HANDOFF.md`](docs/HANDOFF.md):
-where everything stood on 2026-12-26, which branches wait, and what only a
-person can do.
+where everything stood on 2026-12-30, [which branches
+wait](docs/handoff/waiting/README.md), and what only a person can do.
 
 ## Starting work
 

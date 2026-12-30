@@ -3,17 +3,32 @@
 For whoever works on OMG and OMG OS, from today or in a year: a person, or a
 coding agent of any make. You need this repository and nothing else.
 
-The work goes on. About a dozen agents do it at once, each with a part of its
-own, and each may be replaced on any day by one that knows nothing. So this page
-and the [pages for each part](handoff/README.md) belong to the work: whoever
-changes a part changes its page in the same pull request. What is finished is on
-`main`, and the few things that are not have a
-[list of their own](#what-is-not-on-main).
+**On 30 December 2026 the project was handed over, and nobody works on it any more but you.** Until
+then about thirty agents did, each with a part of its own. Everything that they made is on GitHub:
 
-**State of 2026-12-29.** [0.2.0](https://github.com/sentrychris/omglang/releases/tag/v0.2.0)
-of 2026-12-26 is the first version that was published, and
-[0.3.0](https://github.com/sentrychris/omglang/releases/tag/v0.3.0) of 2026-12-29 the second.
-Since 0.2.0:
+| | |
+| --- | --- |
+| What is on `main` | this page, and [a page for each part](handoff/README.md) |
+| **What is not on `main` yet, and in which order to bring it there** | **[what waits on branches](handoff/waiting/README.md)**: a table of every branch, with what was tested and what not |
+| What to do after that | [backlog](../BACKLOG.md), and [what OMG lacks for production](handoff/waiting/production-gaps.md) |
+| What only the owner can do | [below](#what-only-a-person-can-do) |
+
+**One pull request is open: [218](https://github.com/sentrychris/omglang/pull/218)**, the last of OMG OS, the browser and the programs.
+Its second run on GitHub was still going when work stopped, with none of its jobs red. It lacks a rebase on `main` and a green run on that version. Merge it first: the language's next steps stand on it.
+
+These pages belong to the work: whoever changes a part changes its page in the same pull request.
+
+**The language comes first**, by the owner's wish of 29 December: it should become fit for production
+([milestone 8](../ROADMAP.md#8-a-language-for-production)). OMG OS, the browser and the other programs rest. They are
+the best tests that the language has.
+
+**State of `main`, 30 December 2026.** Its tests are green on Linux, Windows, ARM and macOS. Published are
+[0.2.0](https://github.com/sentrychris/omglang/releases/tag/v0.2.0) of 26 December,
+[0.3.0](https://github.com/sentrychris/omglang/releases/tag/v0.3.0) of 29 December and
+[0.3.1](https://github.com/sentrychris/omglang/releases/tag/v0.3.1) of 30 December, which everybody should take who has
+one of the others. On `main` since 0.3.1 are the pull requests 214 and 215: types with names, kinds of errors with parts,
+columns in errors, the debugger, the language server, packages from Git, a guide and a page for each module of `std/`.
+Before that, since 0.2.0:
 
 - [One laptop](handoff/disks-and-devices.md#the-first-laptop) has OMG OS on its
   disk, with its [touchpad](../tools/touchpad/README.md) and its
@@ -26,9 +41,7 @@ Since 0.2.0:
 - [Starting could damage the disk](handoff/disks-and-devices.md#a-damaged-tree-at-startup),
   rarely and mostly without a warning, and no longer does (K54).
 
-The rest is in [CHANGELOG.md](../CHANGELOG.md). 0.3.1 repairs a fault that is in both, and is
-published when the maintainer says so. What to do next
-is at the top of the [backlog](../BACKLOG.md), with who does what now.
+The rest is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## Start here
 
@@ -38,7 +51,9 @@ is at the top of the [backlog](../BACKLOG.md), with who does what now.
    [BACKLOG.md](../BACKLOG.md): what to do next. [ROADMAP.md](../ROADMAP.md):
    where it leads. [ARCHITECTURE.md](../ARCHITECTURE.md) and the
    [decision records](adr/README.md): why it is as it is.
-3. The page for the part you want to work on, in [handoff/](handoff/):
+3. [What waits on branches](handoff/waiting/README.md), before you begin anything in the language: much of what you may
+   want to write is there.
+4. The page for the part you want to work on, in [handoff/](handoff/README.md):
    its state, its traps, what nobody has tried. Every large program has a
    README of its own beside its source as well.
 
@@ -105,7 +120,9 @@ that comes out in QEMU.
 - **0.2.0** was published in this way on 2026-12-26, from commit `73c28535347f`:
   [nine files](https://github.com/sentrychris/omglang/releases/tag/v0.2.0), which
   were downloaded again afterwards and fit `SHA256SUMS`. **0.3.0** followed on 2026-12-29, from
-  commit `c981283b4`, with [as many](https://github.com/sentrychris/omglang/releases/tag/v0.3.0).
+  commit `c981283b4`, with [as many](https://github.com/sentrychris/omglang/releases/tag/v0.3.0), and **0.3.1** on
+  2026-12-30, from commit `96a466c9a`. The tag has to be on a commit of `main` whose own run of CI is green, or
+  the workflow refuses it.
 - Updates of OMG OS are signed, and nobody has a key for that yet: decide who
   makes and keeps it (I9 in the backlog) before the first update is given
   out. From 0.2.0 on, every change to the format of the disks or of packages
@@ -134,8 +151,19 @@ that comes out in QEMU.
   and Intel's for its cards come with OMG OS, because
   [their licences allow that](../tools/wifi/firmware/README.md).
 - **The key for updates**, as above, and any later version.
+- **Set up the public list of packages** (15 minutes, two keys that no agent may see). The owner said yes to it;
+  [the steps](handoff/waiting/packages.md) are written down.
+- **Switch on private vulnerability reporting** in the settings of the repository. Then a `SECURITY.md` that is
+  written can go in ([where it is](handoff/waiting/language-rules.md)).
+- **Give the list of findings of the HTTPS review to whoever checks its repairs.** It is not in the repository, since it
+  says how to use what may still be open ([https-review.md](handoff/waiting/https-review.md)).
+- **Put the last OMG OS on the laptop's stick and the handheld's card**, once pull request 218 is merged. The kernel has
+  changed since the card was written ([handheld](handoff/handheld.md)).
+- **Say when 1.0 comes**, and for how long older versions get repairs ([language-rules.md](handoff/waiting/language-rules.md)).
 
 ## What is not on `main`
+
+All of it, with every branch, is in [what waits on branches](handoff/waiting/README.md). The older things, from before 29 December:
 
 | What | Branch | What to do with it |
 | ---- | ------ | ------------------ |
@@ -143,11 +171,7 @@ that comes out in QEMU.
 | The workbench: scripts that the browser, films, commands, emulators and the kernel were compared with others by | `claude/project-thread-mxjy9a`, in [`tests/workbench/`](https://github.com/sentrychris/omglang/tree/claude/project-thread-mxjy9a/tests/workbench) | Not for `main`: made for one use on one machine. Its README says what each folder is for |
 | The same for the network, beside Linux | `claude/net-workbench-17982891247877`, in `tests/workbench/network/` | As above |
 
-The other branches named `claude/...` are what pull requests were made from,
-or older copies of it. On 2026-12-26 their commits were compared by subject with
-`main`: nothing was missing. Branches that nobody touched since November 2026
-are from before this work and were not looked at. Nothing was deleted; that is
-for the maintainer.
+Nothing was deleted; that is for the owner.
 
 ## Ways of working that paid off
 
