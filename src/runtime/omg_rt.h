@@ -161,8 +161,8 @@ __asm__(
 #include <netdb.h>
 #include <signal.h>
 #include <sys/resource.h> /* getrlimit / setrlimit for the stack guard */
+#include <pthread.h>      /* a thread for names (OmgErrand); macOS: pthread_get_stacksize_np, for the stack guard */
 #ifdef __APPLE__
-#include <pthread.h>      /* pthread_get_stacksize_np, for the same */
 #include <sys/random.h>   /* getentropy */
 #include <sys/param.h>
 #include <sys/mount.h>    /* statfs */
@@ -10057,6 +10057,7 @@ static int omg_poll_many(const omg_sock_t *socks, const char *other, const char 
 #ifdef OMG_COROUTINES
 static int omg_in_task(void);
 static void omg_co_look(void);
+static int omg_co_held_here(void);
 static void omg_co_owns(void *memory);
 static int omg_co_awaits(omg_sock_t *socks, const char *other, const char *want, char *ready, int n, int64_t ms);
 static void omg_co_closed(omg_sock_t fd, int other);
@@ -10240,6 +10241,128 @@ static void omg_ask_name(void *with) {
     ask->err = errno;
 }
 
+/* In a task a thread does that and others go on meanwhile. 1 when the answer is there, 0 when it
+ * has to be done here, or OMG_STOPPED.
+ *
+ * Whoever of the two is the last to be done with an OmgErrand gives it back: the task may be told
+ * to end, and the thread cannot. When the thread closes its end of the pipe, the task goes on. A C library
+ * that keeps threads apart (glibc before 2.34) may not be there; then omg_begin_thread fails. */
+#if defined(OMG_COROUTINES) && (defined(_WIN32) || defined(__GNUC__))
+#define OMG_ERRANDS 64          /* more threads than these are never out */
+typedef struct { OmgAsk ask; omg_sock_t in, out; int over; } OmgErrand;
+#ifdef _WIN32
+static LONG omg_errands = 0;
+#define OMG_ADD(P, N) InterlockedExchangeAdd((P), (N))
+#define OMG_SWAP(P, N) InterlockedExchange((LONG *)(P), (N))
+#else
+static int omg_errands = 0;
+#define OMG_ADD(P, N) __atomic_fetch_add((P), (N), __ATOMIC_SEQ_CST)
+#define OMG_SWAP(P, N) __atomic_exchange_n((P), (N), __ATOMIC_SEQ_CST)
+#endif
+
+static void omg_errand_over(OmgErrand *e) {
+    if (!OMG_SWAP(&e->over, 1)) return;
+    if (e->ask.rc == 0) freeaddrinfo(e->ask.res);
+    free(e);
+}
+
+static void omg_errand(OmgErrand *e) {
+    omg_ask_name(&e->ask);
+    OMG_ADD(&omg_errands, -1);
+#ifdef _WIN32
+    DWORD written;
+    WriteFile((HANDLE)e->out, "x", 1, &written, NULL);
+    CloseHandle((HANDLE)e->out);
+#else
+    close(e->out);
+#endif
+    omg_errand_over(e);
+}
+
+#ifdef _WIN32
+static DWORD WINAPI omg_errand_thread(LPVOID e) { omg_errand((OmgErrand *)e); return 0; }
+static int omg_begin_thread(OmgErrand *e) {
+    HANDLE in, out;
+    if (!CreatePipe(&in, &out, NULL, 0)) return 0;
+    e->in = (omg_sock_t)in;
+    e->out = (omg_sock_t)out;
+    HANDLE t = CreateThread(NULL, 0, omg_errand_thread, e, 0, NULL);
+    if (t) CloseHandle(t);
+    else { CloseHandle(in); CloseHandle(out); }
+    return t != NULL;
+}
+#else
+#ifndef __APPLE__
+#pragma weak pthread_create
+#pragma weak pthread_detach
+#endif
+static void *omg_errand_thread(void *e) { omg_errand((OmgErrand *)e); return NULL; }
+static int omg_begin_thread(OmgErrand *e) {
+    int ends[2];
+    pthread_t t;
+#ifndef __APPLE__
+    if (!pthread_create || !pthread_detach) return 0;
+#endif
+    if (pipe(ends) != 0) return 0;
+    omg_no_inherit(ends[0]);
+    omg_no_inherit(ends[1]);
+    e->in = ends[0];
+    e->out = ends[1];
+    /* No signal is for that thread. */
+    sigset_t all, old;
+    sigfillset(&all);
+    sigprocmask(SIG_SETMASK, &all, &old);
+    int failed = pthread_create(&t, NULL, omg_errand_thread, e);
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    if (failed) { close(ends[0]); close(ends[1]); }
+    else pthread_detach(t);
+    return !failed;
+}
+#endif
+
+static int omg_send_out(OmgAsk *ask) {
+    if (!omg_in_task() || omg_co_held_here()) return 0;
+    /* What is an address already needs nobody. */
+    OmgAsk plain = *ask;
+    plain.hints.ai_flags |= AI_NUMERICHOST;
+    omg_on_first(omg_ask_name, &plain);
+    if (plain.rc == 0) { *ask = plain; return 1; }
+    while (OMG_ADD(&omg_errands, 0) >= OMG_ERRANDS) if (omg_nap(5) == OMG_STOPPED) return OMG_STOPPED;
+    size_t n = strlen(ask->host) + 1, m = strlen(ask->port) + 1;
+    OmgErrand *e = (OmgErrand *)calloc(1, sizeof(OmgErrand) + n + m);
+    if (!e) return 0;
+    e->ask = *ask;
+    e->ask.host = (char *)memcpy(e + 1, ask->host, n);
+    e->ask.port = (char *)memcpy((char *)(e + 1) + n, ask->port, m);
+    OMG_ADD(&omg_errands, 1);
+    if (!omg_begin_thread(e)) {
+        OMG_ADD(&omg_errands, -1);
+        free(e);
+        return 0;
+    }
+    char other = 1, want = 1, ready = 0;
+    omg_sock_t in = e->in;
+    int r = omg_wait_many(&in, &other, &want, &ready, 1, -1);
+    omg_co_closed(e->in, 1);
+#ifdef _WIN32
+    CloseHandle((HANDLE)e->in);
+#else
+    close(e->in);
+#endif
+    if (r != OMG_STOPPED) {
+        ask->rc = e->ask.rc;
+        ask->err = e->ask.err;
+        ask->res = e->ask.res;
+        e->ask.rc = EAI_NONAME;         /* these addresses are ours now */
+        r = 1;
+    }
+    omg_errand_over(e);
+    return r;
+}
+#else
+static int omg_send_out(OmgAsk *ask) { (void)ask; return 0; }
+#endif
+
 static struct addrinfo *omg_resolve_addr(const char *host, int port, int passive) {
     omg_sock_init();
     OmgAsk ask;
@@ -10255,7 +10378,7 @@ static struct addrinfo *omg_resolve_addr(const char *host, int port, int passive
     ask.host = host;
     ask.port = port_str;
     ask.rc = EAI_NONAME;
-    if (host) omg_on_first(omg_ask_name, &ask);
+    if (host && omg_send_out(&ask) == 0) omg_on_first(omg_ask_name, &ask);
     omg_no_answer = ask.rc == EAI_AGAIN;
     /* glibc says "no such name" when it cannot open its files. */
     int err = ask.err;
@@ -10266,6 +10389,7 @@ static struct addrinfo *omg_resolve_addr(const char *host, int port, int passive
 }
 
 OMG_NORETURN static void omg_no_host(const char *what, const char *host) {
+    omg_co_look();
     if (omg_no_lookup) omg_fail("NetError", omg_no_lookup, "%s: cannot resolve '%s'", what, host);
     omg_panicf(omg_no_answer ? "NetError.Timeout" : "NetError.NotFound", "%s: cannot resolve '%s'%s", what, host,
                omg_no_answer ? ", no name server has an answer" : "");
@@ -12363,6 +12487,11 @@ static Value omg_builtin_udp_send(Value h, Value data, Value host, Value port) {
     if (port.v.i < 0 || port.v.i > 65535) {
         omg_panicf("ValueError", "udp_send: port %lld out of range 0..65535", (long long)port.v.i);
     }
+    /* The name first: in a task others go on meanwhile. */
+    omg_udp_get(h, "udp_send");
+    struct addrinfo *res = omg_has_nul(host.v.s) ? NULL : omg_resolve_addr(host.v.s->data, (int)port.v.i, 0);
+    if (!res) omg_no_host("udp_send", host.v.s->data);
+    if (!omg_tcp_get(h.v.i)) freeaddrinfo(res);
     OmgTcpEntry *e = omg_udp_get(h, "udp_send");
     const char *buf = NULL;
     size_t len = 0;
@@ -12381,15 +12510,11 @@ static Value omg_builtin_udp_send(Value h, Value data, Value host, Value port) {
             Value b = data.v.l->items[i];
             if (b.tag != OMG_INT || b.v.i < 0 || b.v.i > 255) {
                 free(owned);
+                freeaddrinfo(res);
                 omg_panic("TypeError", "udp_send() expects a list of bytes (0-255)");
             }
             owned[i] = (char)b.v.i;
         }
-    }
-    struct addrinfo *res = omg_has_nul(host.v.s) ? NULL : omg_resolve_addr(host.v.s->data, (int)port.v.i, 0);
-    if (!res) {
-        free(owned);
-        omg_no_host("udp_send", host.v.s->data);
     }
     struct sockaddr_storage own;
     socklen_t own_len = sizeof(own);
