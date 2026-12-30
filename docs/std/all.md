@@ -736,7 +736,7 @@ Connections that nobody on the way can read or change (TLS 1.3 and 1.2). [More](
 - [`tls.start(c, host: String, options: Dict := {}): Connection`](tls.md#start): TLS on top of a connection that is there already, with the options of `connect`.
 - [`tls.connect(host: String, port: Int, options: Dict := {}): Connection`](tls.md#connect): A connection to a port of a host, once it is secure.
 - [`tls.Server(options: Dict)`](tls.md#server): What a server needs for all its connections, with the files read.
-- [`engine(): servers.Server`](tls.md#serverengine): The engine for one client, for programs that move the bytes themselves.
+- [`engine(protocols: [String] := []): servers.Server`](tls.md#serverengine): The engine for one client, for programs that move the bytes themselves.
 - [`over(c, engine): Connection`](tls.md#serverover): The connection for an engine whose handshake is done, on top of the one that its bytes came from.
 - [`start(c): Connection`](tls.md#serverstart): The secure connection to a client that came.
 - [`tls.server(options: Dict): Server`](tls.md#server-1): The settings of a server.

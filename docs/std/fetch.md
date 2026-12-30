@@ -46,8 +46,10 @@ All calls take these options:
 | `proxy` | `"http://user:password@host:port"`, or `none` for no proxy. Left out: what the environment says (`http_proxy`, `https_proxy`, `all_proxy` and `no_proxy`, as curl reads them) |
 | `tls` | `{ca: ..., trust: ...}` for std/tls |
 | `compressed` | `false`: do not ask for packed answers, and leave alone what is packed |
+| `http2` | `true`: talk HTTP/2 to servers with https:// that can; `false`: always HTTP/1.1, which is what happens if this is left out, but a later version will change that. `"plain"`: the same as `true`, and also to http:// addresses, whose servers have to be known to talk it |
 
-Connections are kept for some seconds and used again. A [Client](#client) has settings, cookies
+Connections are kept for some seconds and used again. With HTTP/2 requests of several tasks
+(std/tasks) to one server go over one connection at the same time. A [Client](#client) has settings, cookies
 and connections of its own.
 
 The server's side is a module of its own, std/http. Together they would be easier to find, but
@@ -91,7 +93,8 @@ What a server has answered.
 
 | Field | What it is |
 | --- | --- |
-| `status`, `reason` | `200` and `"OK"` |
+| `status`, `reason` | `200` and `"OK"`. HTTP/2 does not send the words, there they are the usual ones |
+| `version` | of HTTP: `"1.1"`, `"1.0"` or `"2"`, and later maybe others |
 | `ok` | whether the status is one of 200 to 299 |
 | `headers` | `{name: value}` with names in small letters. What came several times is one value with ", " between |
 | `header_list` | `[[name, value], ...]` as they came, for `set-cookie`, which cannot be joined |

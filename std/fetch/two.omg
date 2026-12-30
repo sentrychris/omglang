@@ -1,0 +1,337 @@
+;;;omg
+
+# std/fetch/two.omg: a part of std/fetch, nothing is promised about it.
+#
+# HTTP/2 (RFC 9113) from the side of the client. A Shared is one connection. Each request on it has an
+# Exchange, with the calls that a Wire of wire.omg has: `send` and `answer`. The rules of the protocol are in
+# std/http/two/engine.omg, for both sides.
+#
+# Several tasks can ask on one connection at the same time. Whoever waits first reads for all, and tells the
+# others when something came for them; when it has what it wanted, one of those goes on. The same with writing:
+# what somebody has to say while another one writes goes out with that. So the pieces of two never get mixed up.
+
+import "../http/answers.omg" as answers
+import "../http/two/engine.omg" as engine
+import "../tasks.omg" as tasks
+import "wire.omg" as wires
+
+alloc _WINDOW := 4_194_304          # so much of an answer may come before the program has read it
+alloc _ALL := 16_777_216            # and so much of all together in one round trip
+alloc _WRITE_MS := 30_000           # when the server takes nothing for so long, it is gone
+
+# Lets this one wait for the bell, up to `ms` or for ever (below 0).
+proc _listen(bell, ms: Int) {
+    if ms < 0 {
+        bell.receive()
+        return none
+    }
+    try { tasks.within(ms, proc() { return bell.receive() }) } except _: TimeoutError { }
+    return none
+}
+
+class Shared {
+    # `c` is the connection, from std/net or std/tls.
+    proc init(c) {
+        self.e := engine.Engine(true, {max_header_bytes: wires.MOST_HEAD, window: _WINDOW, window_all: _ALL})
+        self.dead := none               # the error that has ended it: [kind, text]
+        self.stale := false             # did it leave somebody without an answer?
+        self.until := 0                 # so long it is kept when nobody needs it
+        self.heard := clock_ms()        # when something came last
+        self._c := c
+        self._tls := has_key(c, "engine") ? c.engine : none
+        self._bottom := self._tls == none ? c : c.bottom
+        self._reading := false
+        self._writing := false
+        self._row := []                 # who waits while somebody else reads
+    }
+
+    # Can one more request go this way?
+    proc is_free(): Bool {
+        if self.dead == none and not self._reading { try { if self._bottom.waiting(0) { self._take_in() } } except _: NetError { } }
+        return self.dead == none and not self.stale and self.e.can_open()
+    }
+    proc is_idle(): Bool { return length(self.e.streams) == 0 }
+
+    # All is over, because of this error.
+    proc _die(kind: String, text: String) {
+        if self.dead != none { return none }
+        self.dead := [kind, text]
+        for x in self._row { x.wake() }
+        self._row := []
+        self._bottom.close()
+        return none
+    }
+
+    # Ends it in good order.
+    proc close() {
+        if self.dead != none { return none }
+        self.e.leave(true)
+        self.flush(1000)
+        if self.dead == none { try { self._c.timeout_ms := 1000 self._c.close() } except _: NetError { } }
+        return self._die("NetError.Closed", "the connection is closed")
+    }
+
+    # Without a good-bye, for the copy of a program that fork() has made.
+    proc forget() { return self._die("NetError.Closed", "the connection is closed") }
+
+    # Sends all that there is to send. Somebody who is told to end does this first, or the others would have half
+    # of something.
+    proc flush(ms: Int := _WRITE_MS) {
+        if self._writing or self.dead != none { return none }
+        self._writing := true
+        try {
+            if tasks.current() == none { self._write(ms) } else { tasks.shielded(ms + 1000, proc() { self._write(ms) }) }
+        } except e: NetError {
+            alloc at := str_find(e, ": ")
+            # It may have said why before that.
+            self._last_look()
+            self._die(e[:at], e[at + 2:])
+        } except _: TimeoutError { self._die("NetError.Timeout", "the server takes nothing any more") } finally { self._writing := false }
+        return none
+    }
+
+    proc _write(ms: Int) {
+        alloc bottom := self._bottom
+        loop true {
+            alloc b := self.e.take()
+            if self._tls != none {
+                if length(b) > 0 { self._tls.write(b) }
+                b := self._tls.take()
+            }
+            if length(b) == 0 { return none }
+            bottom.timeout_ms := ms
+            bottom.deadline := none
+            bottom.write(b)
+        }
+    }
+
+    proc _last_look() { try { if not self._reading { loop self.dead == none and self._bottom.waiting(0) { self._read() } } } except _: NetError { } }
+
+    # Reads what is there, and tells whom it is for.
+    proc _take_in() {
+        try { self._read() } except e: NetError {
+            alloc at := str_find(e, ": ")
+            if self._tls != none { self.flush(1000) }
+            self._die(e[:at], e[at + 2:])
+        }
+        return none
+    }
+
+    proc _read() {
+        alloc e := self.e
+        alloc b: Bytes := self._bottom.read()
+        self.heard := clock_ms()
+        alloc over := length(b) == 0
+        if self._tls == none {
+            e.feed(b)
+        } else {
+            if over { self._tls.end() } else { self._tls.feed(b) }
+            loop true {
+                alloc plain: Bytes := self._tls.read(65536)
+                if length(plain) == 0 { break }
+                e.feed(plain)
+            }
+            over := over or self._tls.ended
+        }
+        for [_, s] in e.news() { if s.owner != none { s.owner.stir() } }
+        # There may be room now for those who send.
+        for x in self._row { if x.sends { x.stir() } }
+        self.flush()
+        if e.over { return self._die("NetError.Http", f"the server does not keep to HTTP/2: {e.wrong}") }
+        if over { return self._die("NetError.Closed", e.leaving and e.code != engine.NO_ERROR ? f"the server has ended the connection: {engine.name_of(e.code)}" : "the server has ended the connection") }
+        return none
+    }
+
+    # Waits until something has happened that `x` may want to know, or the connection is dead.
+    proc wait(x) {
+        x.stirred := false
+        alloc begun := clock_ms()
+        alloc until := x.timeout_ms == none ? x.deadline : begun + x.timeout_ms
+        if x.deadline != none and x.deadline < until { until := x.deadline }
+        try {
+            loop not x.stirred and self.dead == none {
+                alloc left := until == none ? -1 : until - clock_ms()
+                if until != none and left <= 0 {
+                    # When nothing at all has come, others need not wait for this one as well.
+                    if self.heard < begun { self.stale := true }
+                    raise("NetError.Timeout", until == x.deadline ? "the time is up" : f"the server said nothing for {x.timeout_ms} ms")
+                }
+                if self._reading { self._stand_by(x, left) } else {
+                    self._reading := true
+                    try { if self._bottom.waiting(left) { self._take_in() } } finally { self._reading := false }
+                    if x.sends { x.stirred := true }
+                }
+            }
+        } finally {
+            # Somebody else has to read now, one who does not know of anything else yet.
+            if not self._reading {
+                for other in self._row {
+                    if other.bell != none {
+                        other.wake()
+                        break
+                    }
+                }
+            }
+        }
+        return none
+    }
+
+    proc _stand_by(x, ms: Int) {
+        x.bell := tasks.Channel(1)
+        append(self._row, x)
+        try { _listen(x.bell, ms) } finally {
+            x.bell := none
+            for i, other in self._row {
+                if same(other, x) {
+                    list_pop(self._row, i)
+                    break
+                }
+            }
+        }
+        return none
+    }
+}
+
+# One request and its answer. It is the wire, and what follows the first lines of the answer, too.
+class Exchange {
+    proc init(line: Shared) {
+        self.line := line
+        self.came := false              # has anything of the answer come?
+        self.unseen := false            # does the server say that it has not looked at the request?
+        self.only_one := false          # or that it wants HTTP/1.1 for it?
+        self.timeout_ms := none
+        self.deadline := none
+        self.stirred := false           # has something happened?
+        self.bell := none
+        self.sends := false             # does it wait until it may send more?
+        self._s := none
+        # Of the body:
+        self.over := false
+        self.keep := true
+        self.size := 0
+        self.left := -1
+    }
+
+    proc stir() {
+        self.stirred := true
+        return self.wake()
+    }
+    proc wake() {
+        alloc bell := self.bell
+        self.bell := none
+        if bell != none { bell.send(true) }
+        return none
+    }
+
+    # What has ended this request before its time, as an error.
+    proc _broken() {
+        alloc s := self._s
+        if s.by_us or s.open {
+            alloc dead := self.line.dead
+            if dead != none { raise(dead[0], dead[1]) }
+            raise("NetError.Http", s.too_large ? "the first lines of the answer are too long" : f"the answer is not what HTTP/2 allows ({engine.name_of(s.code)})")
+        }
+        self.unseen := s.code == engine.REFUSED
+        self.only_one := s.code == engine.HTTP_1_1
+        raise("NetError.Closed", f"the server has ended the answer: {engine.name_of(s.code)}")
+    }
+
+    # Sends the headers, a list of [name, value], and what goes with them, as Wire.send does.
+    proc send(pairs: List, body, size: Int?): String {
+        alloc line := self.line
+        alloc e := line.e
+        if line.dead != none { raise(line.dead[0], line.dead[1]) }
+        alloc whole := type_of(body) == 5
+        alloc s := e.open(pairs, body == none or whole and length(body) == 0)
+        self._s := s
+        s.owner := self
+        s.bodyless := pairs[0][1] == "HEAD"
+        line.flush()
+        alloc sent := 0
+        loop not s.done {
+            alloc piece := none
+            if whole { piece := body } else {
+                piece := to_bytes(body())
+                if size != none and (sent + length(piece) > size or length(piece) == 0 and sent < size) {
+                    raise("ValueError", f"fetch: the header content-length says {size} bytes, and the body has {length(piece) == 0 ? "" + sent : "more"}")
+                }
+            }
+            alloc n := length(piece)
+            alloc from := 0
+            loop from < n or n == 0 and not s.done {
+                # Has the server heard enough already?
+                if not line._reading { try { if line._bottom.waiting(0) { line._take_in() } } except _: NetError { } }
+                if s.ended or s.headed and s.status >= 400 { return "NetError.Closed: the server did not want all of it" }
+                if not s.open or line.dead != none { return "NetError.Closed: the server has ended the request" }
+                alloc room: Int := n == 0 ? 1 : e.room_for(s)
+                if room == 0 {
+                    self.sends := true
+                    try { line.wait(self) } finally { self.sends := false }
+                    continue
+                }
+                if room > wires.PIECE { room := wires.PIECE }
+                alloc to := from + room < n ? from + room : n
+                e.data(s, from == 0 and to == n ? piece : piece[from:to], to == n and (whole or n == 0))
+                from := to
+                line.flush()
+            }
+            sent += n
+        }
+        return ""
+    }
+
+    # The answer to a request with this method, as Wire.answer gives it.
+    proc answer(method: String): Dict {
+        alloc s := self._s
+        loop not s.headed {
+            if not s.open or self.line.dead != none { self._broken() }
+            self.line.wait(self)
+        }
+        self.came := true
+        self.left := method == "HEAD" ? 0 : s.expected
+        self._look()
+        alloc h := {version: 2, status: s.status, reason: answers.reason(s.status), list: s.fields, headers: {}, body: self}
+        for [name, value] in s.fields { h.headers[name] := has_key(h.headers, name) ? h.headers[name] + ", " + value : value }
+        return h
+    }
+
+    proc announced(): Int { return self.left }
+
+    proc _look() {
+        alloc s := self._s
+        if s.ended and s.held == 0 { self.over := true }
+        return none
+    }
+
+    # The next bytes of the body, at most so many; none at the end.
+    proc next(most: Int): Bytes {
+        alloc s := self._s
+        loop true {
+            if s.held > 0 {
+                alloc b: Bytes := self.line.e.read(s, most)
+                self.size += length(b)
+                if self.left > 0 { self.left -= length(b) }
+                self._look()
+                # The server may send as much again.
+                self.line.flush()
+                return b
+            }
+            self._look()
+            if self.over { return to_bytes([]) }
+            if not s.open or self.line.dead != none { self._broken() }
+            self.line.wait(self)
+        }
+    }
+
+    # Nobody needs the rest.
+    proc close() {
+        alloc s := self._s
+        if s == none { return none }
+        s.owner := none
+        if s.open and self.line.dead == none {
+            self.line.e.reset(s, engine.CANCEL)
+            self.line.flush(1000)
+        }
+        return none
+    }
+}

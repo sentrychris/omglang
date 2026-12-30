@@ -43,8 +43,10 @@
 # | `proxy` | `"http://user:password@host:port"`, or `none` for no proxy. Left out: what the environment says (`http_proxy`, `https_proxy`, `all_proxy` and `no_proxy`, as curl reads them) |
 # | `tls` | `{ca: ..., trust: ...}` for std/tls |
 # | `compressed` | `false`: do not ask for packed answers, and leave alone what is packed |
+# | `http2` | `true`: talk HTTP/2 to servers with https:// that can; `false`: always HTTP/1.1, which is what happens if this is left out, but a later version will change that. `"plain"`: the same as `true`, and also to http:// addresses, whose servers have to be known to talk it |
 #
-# Connections are kept for some seconds and used again. A [Client](#client) has settings, cookies
+# Connections are kept for some seconds and used again. With HTTP/2 requests of several tasks
+# (std/tasks) to one server go over one connection at the same time. A [Client](#client) has settings, cookies
 # and connections of its own.
 #
 # The server's side is a module of its own, std/http. Together they would be easier to find, but
@@ -59,10 +61,12 @@ import "files.omg" as files
 import "json.omg" as json
 import "net.omg" as net
 import "str.omg" as str
+import "tasks.omg" as tasks
 import "tls.omg" as tls
 import "url.omg" as urls
 import "fetch/addresses.omg" as places
 import "fetch/cookies.omg" as cookies
+import "fetch/two.omg" as two
 import "fetch/unpack.omg" as unpack
 import "fetch/wire.omg" as wires
 import "http/utf8.omg" as utf8
@@ -78,7 +82,7 @@ alloc _KEPT_MS := 15_000            # so long a connection waits for the next re
 alloc _KEPT_EACH := 6               # so many for one server,
 alloc _KEPT_ALL := 64               # and for all
 
-alloc _OPTIONS := ["headers", "query", "body", "json", "form", "user", "password", "timeout_ms", "within_ms", "most", "redirects", "downgrade", "proxy", "tls", "compressed"]
+alloc _OPTIONS := ["headers", "query", "body", "json", "form", "user", "password", "timeout_ms", "within_ms", "most", "redirects", "downgrade", "proxy", "tls", "compressed", "http2"]
 alloc _CLIENT_OPTIONS := ["base", "cookies", "connect"]
 
 # --- errors ---------------------------------------------------------------------------------
@@ -146,7 +150,8 @@ proc _joined(parts: List, size: Int): Bytes {
 #
 # | Field | What it is |
 # | --- | --- |
-# | `status`, `reason` | `200` and `"OK"` |
+# | `status`, `reason` | `200` and `"OK"`. HTTP/2 does not send the words, there they are the usual ones |
+# | `version` | of HTTP: `"1.1"`, `"1.0"` or `"2"`, and later maybe others |
 # | `ok` | whether the status is one of 200 to 299 |
 # | `headers` | `{name: value}` with names in small letters. What came several times is one value with ", " between |
 # | `header_list` | `[[name, value], ...]` as they came, for `set-cookie`, which cannot be joined |
@@ -157,6 +162,7 @@ class Answer {
         # `end` lets the connection go.
         self.status := head.status
         self.reason := head.reason
+        self.version := head.version == 2 ? "2" : f"1.{head.version}"
         self.ok := head.status // 100 == 2
         self.headers := head.headers
         self.header_list := head.list
@@ -254,6 +260,7 @@ proc _check(options: Dict, known: [String]) {
     for name in ["headers", "tls"] {
         if has_key(options, name) and type_of(options[name]) != 6 { raise("ValueError", f"fetch: the option '{name}' is a dict") }
     }
+    if has_key(options, "http2") and not (options.http2 in [true, false, "plain"]) { raise("ValueError", "fetch: the option 'http2' is true, false or \"plain\"") }
     if has_key(options, "proxy") and options.proxy != none and type_of(options.proxy) != 4 { raise("ValueError", "fetch: the option 'proxy' is an address, or none") }
 }
 
@@ -292,6 +299,10 @@ class Client {
         self.jar := has_key(options, "cookies") and options.cookies ? cookies.Jar() : none
         self._base := has_key(options, "base") ? places.address(options.base) : none
         self._idle := []                # connections that wait, the oldest first: {wire, bottom, secure, key, tls, until}
+        # With HTTP/2:
+        self._shared := []              # connections for many requests at a time: {two, key, tls}
+        self._coming := {}              # servers that somebody connects to just now, and who waits for that
+        self._only_one := {}            # those that talk HTTP/1.1, as far as we know
         self._pid := getpid()
     }
 
@@ -324,7 +335,7 @@ class Client {
     # Gives the answer before its body, as the proc `open` does.
     proc open(method: String, address: String, options: Dict := {}): Answer {
         _check(options, _OPTIONS)
-        alloc o := {timeout_ms: 30_000, within_ms: none, most: _MOST, redirects: 10, downgrade: false, tls: {}, compressed: true, **self.options, **options}
+        alloc o := {timeout_ms: 30_000, within_ms: none, most: _MOST, redirects: 10, downgrade: false, tls: {}, compressed: true, http2: false, **self.options, **options}
         if not wires.is_token(method) { raise("ValueError", f"fetch: {places.hidden(method)} is no method") }
         if str.to_upper(method) in ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"] { method := str.to_upper(method) }
         if method == "CONNECT" { raise("ValueError", "fetch: CONNECT is not for programs, see the option 'proxy'") }
@@ -435,15 +446,19 @@ class Client {
         }
         alloc first := f"{q.method} {plain ? a.shown : a.target} HTTP/1.1\r\n" + list_join(places.lines(headers), "\r\n") + "\r\n\r\n"
 
-        alloc line := self._take(key, o.tls)
+        alloc prior := o.http2 == "plain" and a.scheme == "http" and via == none
+        alloc pairs := none
+        alloc tries := 0
+        alloc line := self._take(key, o, prior)
         loop true {
             alloc used := line != none
             alloc refused := ""
             alloc done := false
             try {
-                if line == none { line := self._connect(a, via, plain, o, q.deadline, key) }
+                if line == none { line := self._new_line(a, via, plain, o, q.deadline, key, prior) }
                 self._limit(line, o.timeout_ms, q.deadline)
-                refused := line.wire.send(first, body, size)
+                if line.two != none and pairs == none { pairs := places.pairs(q.method, a, headers) }
+                refused := line.wire.send(line.two == none ? first : pairs, body, size)
                 alloc head := line.wire.answer(q.method)
                 if refused != "" or wires.says(has_key(headers, "connection") ? "" + headers["connection"][1] : "", "close") { head.body.keep := false }
                 if self.jar != none { for [name, value] in head.list { if name == "set-cookie" { self.jar.set(a.host, a.path, a.scheme == "https", value) } } }
@@ -451,6 +466,12 @@ class Client {
                 return {head: head, line: line}
             } except e: NetError {
                 if _is(e, "NetError.Timeout") or _is(e, "NetError.Http") { places.named(e, what, via == none ? a : none) }
+                if line != none and line.two != none and type_of(body) != 7 {
+                    # Nobody has looked at this request, or the server wants it another way.
+                    tries += 1
+                    if line.wire.only_one { self._only_one[key] := "always" }
+                    if (line.wire.unseen or line.wire.only_one) and tries < 5 { continue }
+                }
                 # The server may have ended a connection that waited, just when we asked. If
                 # nothing came, and asking twice does no harm, another one is worth a try.
                 if not used or line.wire.came or not (q.method in _AGAIN) or type_of(body) == 7 {
@@ -458,13 +479,44 @@ class Client {
                 }
             } finally {
                 if not done and line != none { self._end(line) }
+                if not done { line := none }
             }
-            line := none
         }
     }
 
+    # A connection for a request, when there is none that waits. Of several tasks that ask one server at the
+    # same time one connects, and the others look whether that is enough for all.
+    proc _new_line(a, via, plain, o, deadline, key, prior) {
+        alloc shares := (prior or o.http2 != false and a.scheme == "https") and tasks.current() != none and not has_key(self._only_one, key)
+        loop shares and has_key(self._coming, key) {
+            alloc bell := tasks.Channel(1)
+            append(self._coming[key], bell)
+            alloc until := o.timeout_ms == none ? deadline : clock_ms() + o.timeout_ms
+            if deadline != none and deadline < until { until := deadline }
+            alloc helps := false
+            try { helps := until == none ? bell.receive() : tasks.within(until - clock_ms(), proc() { return bell.receive() }) } except _: TimeoutError { raise("NetError.Timeout", "there is no connection yet") }
+            if not helps { break }
+            alloc line := self._take(key, o, prior)
+            if line != none { return line }
+        }
+        if not shares or has_key(self._coming, key) { return self._connect(a, via, plain, o, deadline, key, prior) }
+        self._coming[key] := []
+        alloc line := none
+        try {
+            line := self._connect(a, via, plain, o, deadline, key, prior)
+            return line
+        } finally {
+            alloc others := self._coming[key]
+            dict_delete(self._coming, key)
+            for bell in others { bell.send(line != none and line.two != none) }
+        }
+    }
+
+    # One more request on a connection with HTTP/2.
+    proc _line_on(all) { return {wire: two.Exchange(all.two), bottom: none, secure: true, key: all.key, tls: all.tls, until: 0, two: all.two} }
+
     # A new connection to the server of an address, or to a proxy on the way there.
-    proc _connect(a, via, plain, o, deadline, key) {
+    proc _connect(a, via, plain, o, deadline, key, prior) {
         alloc goal := via ?? a
         alloc bottom := none
         alloc done := false
@@ -477,7 +529,7 @@ class Client {
             }
             alloc c := bottom
             alloc secure := false
-            alloc line := {wire: none, bottom: bottom, secure: false, key: key, tls: {**o.tls}, until: 0}
+            alloc line := {wire: none, bottom: bottom, secure: false, key: key, tls: {**o.tls}, until: 0, two: none}
             self._limit(line, o.timeout_ms, deadline)
             if via != none {
                 if via.scheme == "https" {
@@ -486,9 +538,20 @@ class Client {
                 }
                 if not plain { places.pass(wires.Wire(c, false), a, via) }
             }
+            alloc speaks_two := prior
             if a.scheme == "https" {
-                c := tls.start(c, places.bare(a.host), {protocols: ["http/1.1"], **o.tls})
+                # (somebody else's connection may not be able to say whether something has come)
+                alloc both := o.http2 != false and has_key(c, "waiting") and not (has_key(self._only_one, key) and self._only_one[key] == "always")
+                c := tls.start(c, places.bare(a.host), {protocols: both ? ["h2", "http/1.1"] : ["http/1.1"], **o.tls})
                 secure := true
+                speaks_two := c.info.protocol == "h2"
+                if both and not speaks_two { self._only_one[key] := "so far" } elif speaks_two { dict_delete(self._only_one, key) }
+            }
+            if speaks_two {
+                alloc all := {two: two.Shared(c), key: key, tls: line.tls}
+                append(self._shared, all)
+                done := true
+                return self._line_on(all)
             }
             # Below TLS something can come that is no answer.
             line.wire := wires.Wire(c, not secure and not has_key(o, "connect"))
@@ -576,6 +639,11 @@ class Client {
     # --- connections that are kept -----------------------------------------------------------
 
     proc _limit(line, timeout_ms, deadline) {
+        if line.two != none {
+            line.wire.timeout_ms := timeout_ms
+            line.wire.deadline := deadline
+            return none
+        }
         for c in line.wire == none ? [line.bottom] : [line.bottom, line.wire.c] {
             c.timeout_ms := timeout_ms
             c.deadline := deadline
@@ -584,13 +652,22 @@ class Client {
 
     # A connection that waits for just this, or none. One that was made with other rules for
     # whom to trust does not count.
-    proc _take(key, rules) {
+    proc _take(key, o, prior) {
+        alloc rules := o.tls
         if self._pid != getpid() {
             # We are a copy that fork() made. The connections belong to the other one: saying
             # good-bye on them would end them there. Only what is ours is given back.
             for line in self._idle { if line.bottom is net.Connection { line.bottom.close() } }
             self._idle := []
+            for all in self._shared { all.two.forget() }
+            self._shared := []
             self._pid := getpid()
+        }
+        if o.http2 != false {
+            for all in [*self._shared] { if all.key == key and all.tls == rules and all.two.is_free() { return self._line_on(all) } }
+            self._look_after()
+            # Whoever knows that the server talks HTTP/2 does not want another connection.
+            if prior { return none }
         }
         alloc i := length(self._idle) - 1
         loop i >= 0 {
@@ -608,6 +685,7 @@ class Client {
 
     # After an answer: keep the connection for the next request if it can be used again.
     proc _put(line, h) {
+        if line.two != none { return self._end(line) }
         if not h.body.keep or not h.body.over or not line.wire.is_empty() or self._pid != getpid() { return self._end(line) }
         alloc now := clock_ms()
         alloc ms := _KEPT_MS
@@ -638,12 +716,30 @@ class Client {
     }
 
     proc _end(line) {
+        if line.two != none {
+            # Only the one request is over.
+            line.wire.close()
+            line.two.until := clock_ms() + _KEPT_MS
+            return self._look_after()
+        }
         if line.secure {
             # TLS says good-bye, for which there is a second.
             self._limit(line, 1000, none)
             try { line.wire.c.close() } except _: NetError { }
         }
         line.bottom.close()
+        return none
+    }
+
+    # Connections with HTTP/2 that are dead, or that nobody has needed for some time.
+    proc _look_after() {
+        alloc now := clock_ms()
+        for all in [*self._shared] {
+            alloc t := all.two
+            if t.dead == none and (not t.is_idle() or now < t.until and not t.stale and not t.e.leaving) { continue }
+            self._shared := [other for other in self._shared if not same(other, all)]
+            t.close()
+        }
         return none
     }
 
@@ -664,6 +760,9 @@ class Client {
         alloc idle := self._idle
         self._idle := []
         for line in idle { self._end(line) }
+        alloc shared := self._shared
+        self._shared := []
+        for all in shared { all.two.close() }
         return none
     }
 }
