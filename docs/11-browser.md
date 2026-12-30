@@ -1404,6 +1404,7 @@ made, and what is different from Chromium.
 | `lib_coll.omg`, `lib_typed.omg` | 1,970 | `Map`, `Set` and the weak ones, `Date`; `ArrayBuffer`, typed arrays, `DataView`, `TextEncoder`. |
 | `lib_iter.omg` | 320 | What every iterator can do: `map`, `filter`, `take` and so on. |
 | `lib_new.omg` | 560 | What came since 2023, such as `toSorted()`, `Object.groupBy()` and sets that are compared, and what is there for old pages. |
+| `lib_more.omg` | 330 | Bytes as base64 and hexadecimal text and back, and maps that make an entry when there is none. |
 | `lib_promise.omg` | 870 | Promises, `async`, timers and the queue of small tasks. |
 | `lib_module.omg` | 550 | Modules: which name of one is which variable of another, and the order in which they run. |
 | `engine.omg`, `run.omg` | 300 | The engine as one module to import; the command-line program. |
