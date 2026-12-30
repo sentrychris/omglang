@@ -678,6 +678,10 @@ if [ -z "$OMG_WINDOWS" ]; then
     "$OMG_NATIVE" --build "$TMPDIR_TEST/anew.omg" "$TMPDIR_TEST/anew.fifo" > /dev/null
     wait $!
     assert_eq "what is no file keeps its rights" "prw------- all" "$(ls -l "$TMPDIR_TEST/anew.fifo" | cut -c1-10) $([ "$(cat "$TMPDIR_TEST/anew.out")" -gt 10000 ] && echo all)"
+    if [ -e /dev/stdout ]; then
+        dev_out=$(set -o pipefail; "$OMG_NATIVE" --build "$TMPDIR_TEST/anew.omg" /dev/stdout 2>"$TMPDIR_TEST/dev.err" | wc -c) && dev_rc=0 || dev_rc=$?
+        assert_eq "omg --build writes to /dev/stdout when piped" "0 all" "$dev_rc $([ "${dev_out:-0}" -gt 10000 ] && echo all)"
+    fi
 fi
 
 # Nothing goes over the program that it is made of.
@@ -1192,6 +1196,20 @@ assert_contains "--fmt shows the syntax error" "SyntaxError: Expected ']'" "$fmt
 assert_eq "--fmt leaves the file alone and does the next" "emit [1 2]
 emit   3
 emit 4" "$(cat "$TMPDIR_TEST/fmt-folder/in/a.omg" "$TMPDIR_TEST/fmt-folder/in/d.omg")"
+
+if [ -z "$OMG_WINDOWS" ]; then
+    mkdir -p "$TMPDIR_TEST/fmt-loop/sub"
+    printf 'emit   1\n' > "$TMPDIR_TEST/fmt-loop/sub/a.omg"
+    chmod 600 "$TMPDIR_TEST/fmt-loop/sub/a.omg"
+    ln -s .. "$TMPDIR_TEST/fmt-loop/sub/back"
+    fmt_loop_out=$(within 20 "$OMG_NATIVE" --fmt "$TMPDIR_TEST/fmt-loop" 2>&1 | tr -d '\r') && fmt_loop_rc=0 || fmt_loop_rc=$?
+    assert_eq "--fmt does not follow a link to a folder" "0 formatted: $TMPDIR_TEST/fmt-loop/sub/a.omg" "$fmt_loop_rc $fmt_loop_out"
+    assert_eq "--fmt keeps a file's permissions" "-rw------- emit 1" "$(ls -l "$TMPDIR_TEST/fmt-loop/sub/a.omg" | cut -c1-10) $(cat "$TMPDIR_TEST/fmt-loop/sub/a.omg")"
+    printf 'emit   2\n' > "$TMPDIR_TEST/fmt-loop/real.omg"
+    ln -s real.omg "$TMPDIR_TEST/fmt-loop/link.omg"
+    "$OMG_NATIVE" --fmt "$TMPDIR_TEST/fmt-loop/link.omg" >/dev/null
+    assert_eq "--fmt through a link updates what it leads to and keeps the link" "link emit 2" "$([ -L "$TMPDIR_TEST/fmt-loop/link.omg" ] && echo link) $(cat "$TMPDIR_TEST/fmt-loop/real.omg")"
+fi
 
 # === omg --test ==========================================================
 section "Driver: omg --test"
