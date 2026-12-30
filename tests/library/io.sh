@@ -84,5 +84,5 @@ library_out=$("$OMG_NATIVE" "$TMPDIR_TEST/pipes.omg" "$OMG_NATIVE" "$TMPDIR_TEST
 assert_eq "std/io: the pipes of a program" "name?
 hello Bo
 123|456|9
-
+none
 0" "$library_out"
