@@ -136,13 +136,13 @@ if [ -n "$(omg_c_compiler)" ]; then
         local file="$1"
         shift
         "$OMG_NATIVE" --emit-c "$file" "$CYC_W/one.c" >/dev/null 2>&1 &&
-            "$(omg_c_compiler)" -O0 -w -DOMG_SEARCH_EVERY=7 "$CYC_W/one.c" -o "$CYC_W/one_c" $CYC_LIBS && "$CYC_W/one_c" "$@"
+            "$(omg_c_compiler)" $QUICK_C_FLAGS -w -DOMG_SEARCH_EVERY=7 "$CYC_W/one.c" -o "$CYC_W/one_c" $CYC_LIBS && "$CYC_W/one_c" "$@"
     }
     CYC_LIBS="-lm -ldl"
     [ -n "$OMG_WINDOWS" ] && CYC_LIBS="-static -lm -lws2_32"
     cyc_work() {
         local cc
-        cc="$(omg_c_compiler)$CYC_T-O0$CYC_T-w$CYC_T-DOMG_SEARCH_EVERY=7$CYC_T$1/one.c$CYC_T-o$CYC_T$1/one$CYC_EXE$CYC_T${CYC_LIBS// /$CYC_T}"
+        cc="$(omg_c_compiler)$CYC_T${QUICK_C_FLAGS// /$CYC_T}$CYC_T-w$CYC_T-DOMG_SEARCH_EVERY=7$CYC_T$1/one.c$CYC_T-o$CYC_T$1/one$CYC_EXE$CYC_T${CYC_LIBS// /$CYC_T}"
         echo "$1$CYC_T$OMG_NATIVE$CYC_T--emit-c$CYC_T$2$CYC_T$1/one.c$CYC_T;$CYC_T$cc$CYC_T;$CYC_T$1/one$CYC_EXE"
     }
     cyc_agrees "through C" "$(echo tests/conformance/{closures,class,oop}*.omg)" cyc_through_c

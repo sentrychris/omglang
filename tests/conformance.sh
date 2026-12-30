@@ -193,7 +193,7 @@ for way in $INSIDE_WAYS; do
         names="$names $name"
         work_for "$way" "$INSIDE/$way/$name" "$INSIDE/$name.standing.omg"
     done > "$INSIDE/$way.list"
-    CFLAGS=-O0 run_many "$INSIDE/$way.list"
+    CFLAGS="$QUICK_C_FLAGS" run_many "$INSIDE/$way.list"
     for name in $names; do
         run_of "$INSIDE/direct/$name"
         conf_text expected "$CONF_DIR/out" exactly

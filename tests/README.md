@@ -77,7 +77,7 @@ How many machines there are for each system stands in `scripts/ci-systems.sh`, w
 is tested with ([ADR 94](../docs/adr/0094-the-language-is-tested-first.md)).
 
 The suites that put hundreds of programs through the C compiler (conformance, builtins, ffi, regression) do so with
-`-O0`, which takes less than half the time. `OMG_TEST_C=full` gives them the `-O3` that people get. CI does that on Linux
+`-O0` and without the procs of the runtime that nobody calls (`quick.h`), which takes a fraction of the time. `OMG_TEST_C=full` gives them the `-O3` that people get. CI does that on Linux
 with x86-64 and on macOS; all other suites use `-O3` everywhere.
 
 ### Tests of OMG OS on a crowded computer
@@ -190,6 +190,7 @@ take its place:
 | `tests/spec.sh`        | The rules of the language (`docs/spec`): each has a name and an example, the examples do what the pages say in every way to run a program, and the grammar fits the parser, for the programs of this repository, for some made from it by chance, and for some with mistakes. `tests/spec/README.md` |
 | `tests/long.sh`        | A server with clients that behave badly is as large in the second half of its time as in the first, and answers as fast; a program that has no files, no disk or no memory left gets an error for it and goes on. 20 seconds each; `OMG_LONG_SECONDS=86400` for a day. Linux, and the limits on macOS too |
 | `tests/run_many.omg`   | Runs a list of programs, several at a time, and keeps what each said. A shell that starts hundreds of small ones takes ten times as long on Windows |
+| `tests/quick.h`        | Lets gcc leave out what nobody calls also with `-O0`: `$QUICK_C_FLAGS` of `lib.sh` has it |
 | `tests/kept.sh`        | The conformance programs of released versions, as they were, with the toolchain of today; `tests/kept/X.Y.Z.txt` lists those that do something else on purpose |
 | `tests/fmt.sh`         | The formatter, `src/format.omg`: what it makes of what (`tests/fmt/cases.txt`, a case for each thing that is written in one way), and programs with other spaces and empty lines in them, which have to come out the same. `OMG_TEST_EVERY=1`: all programs of the repository |
 | `tests/fuzz.sh`        | Damaged copies of real programs through the compiler, the back ends and the formatter; random programs every way against an interpreter written for the purpose. Fixed seeds, so the same every time. `tests/fuzz/README.md` says how to search further |

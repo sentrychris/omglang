@@ -59,7 +59,7 @@ if "$OMG_NATIVE" --build tests/fuzz/fuzz.omg "$FUZZ_DIR/fuzz" >"$FUZZ_DIR/build.
     # --build goes through C too there is nothing else to be had from it.
     FUZZ_WAYS=vm,check,fmt
     FUZZ_C=""
-    FUZZ_CC="$(omg_c_compiler) -O0 -w"
+    FUZZ_CC="$(omg_c_compiler) $QUICK_C_FLAGS -w"
     FUZZ_LIBS="-lm -ldl"
     # The same as build_c in src/omg.omg uses there.
     [ -z "$OMG_WINDOWS" ] || FUZZ_LIBS="-static -lm -lws2_32"
