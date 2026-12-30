@@ -7,7 +7,7 @@
 # others have written, and those who mean harm (attacks.omg). h2spec, nghttp2, curl, Go, Node and Chromium are
 # asked where they are there. How to run one of these by hand stands at the top of its file.
 #
-# Ports 24030 to 24035, and some that are free.
+# Ports 24030 to 24037, and some that are free.
 
 set -u
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -108,7 +108,7 @@ if [ -n "$OMG_WINDOWS" ]; then
     return 0 2>/dev/null || exit 0
 fi
 
-for H2_P in app ask attacks; do
+for H2_P in app ask attacks noise; do
     build_for_test "tests/http2/$H2_P.omg" "$H2_W/$H2_P" >"$H2_W/build.log" 2>&1 || fail "tests/http2/$H2_P.omg builds" "$(tail -n 5 "$H2_W/build.log")"
 done
 H2_GO=""
@@ -177,6 +177,17 @@ if [ -n "$H2_GO" ] && h2_start "$H2_W/stop.log" "$H2_W/app" 24034 "$H2_PKI"; the
     h2_all "while 60 ask again and again, nobody is left without an answer" go "$H2_W/go-client" 24034 "$H2_PKI" "$H2_PID"
     wait "$H2_PID"
     assert_eq "and it ends well" 0 $?
+fi
+
+section "HTTP/2: those who leave in the middle, or say what makes no sense"
+# (macOS has 16,000 ports, and one that was used rests for a while)
+H2_MANY=10000
+[ "$(uname -s)" != Darwin ] || H2_MANY=2000
+if h2_start "$H2_W/noise.log" "$H2_W/app" 24036 plain; then
+    h2_all "$H2_MANY of them hold up nobody, and leave nothing behind" noise "$H2_W/noise" 24036 $H2_MANY "${HTTP2_SEED:-1}"
+fi
+if h2_start "$H2_W/noise-tls.log" "$H2_W/app" 24037 "$H2_PKI"; then
+    h2_all "$((H2_MANY / 10)) with TLS" noise "$H2_W/noise" 24037 $((H2_MANY / 10)) "${HTTP2_SEED:-1}" "$H2_PKI/ca.pem"
 fi
 
 section "HTTP/2: those who mean harm"

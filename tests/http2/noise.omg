@@ -1,0 +1,126 @@
+;;;omg
+
+# Visitors who say something reasonable, something damaged or half of it, listen or do not, and leave when
+# they like. After every fifty of them the server has to answer others as quickly as before, and in the end nothing
+# may be left of them.
+#
+#     noise.omg PORT COUNT SEED [CA]        # of tests/http2/app.omg; the last line is "noise: N of N right"
+
+import "std/fetch" as fetch
+import "std/net" as net
+import "std/random" as random
+import "std/tasks" as tasks
+import "std/tls" as tls
+
+alloc port := int(args[1])
+alloc count := int(args[2])
+alloc ca := length(args) > 4 ? args[4] : ""
+alloc other := fetch.Client(ca == "" ? {http2: false} : {http2: false, tls: {ca: ca}})
+alloc base := f"http{ca == "" ? "" : "s"}://127.0.0.1:{port}"
+
+proc number(n, size) { return to_bytes([n >> 8 * (size - 1 - i) & 255 for i in 0..size]) }
+proc frame(type, flags, id, b := []) { return number(length(b), 3) + to_bytes([type, flags]) + number(id, 4) + to_bytes(b) }
+proc asks(path, method := 0x82) { return to_bytes([method, 0x86, 4, length(path)]) + string_bytes(path) + to_bytes([1, 1, 97]) }
+
+alloc PATHS := ["/", "/", "/bytes/0", "/bytes/3000", "/bytes/200000", "/bytes/3000000", "/bytes/3000000", "/lines/2", "/pieces/3", "/wait/5", "/wait/60", "/broken", "/headers", "/echo", "/nowhere", "/never"]
+alloc WINDOWS := [0, 1, 100, 65_535, 1 << 20, (1 << 31) - 1]
+
+# What somebody says, as a list of frames.
+proc talk(rnd) {
+    alloc all := [string_bytes("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")]
+    alloc settings := to_bytes([])
+    if rnd.between(0, 1) == 0 { settings := number(4, 2) + number(rnd.pick(WINDOWS), 4) }
+    if rnd.between(0, 3) == 0 { settings := settings + number(1, 2) + number(rnd.pick([0, 100, 4096, 65536]), 4) }
+    append(all, frame(4, 0, 0, settings))
+    if rnd.between(0, 9) > 0 { append(all, frame(4, 1, 0)) }
+    if rnd.between(0, 1) == 0 { append(all, frame(8, 0, 0, number(1 << 30, 4))) }
+    alloc id := 1
+    for _ in 0..rnd.between(0, 12) {
+        alloc what := rnd.between(0, 9)
+        if what < 5 {
+            append(all, frame(1, 5, id, asks(rnd.pick(PATHS))))
+        } elif what < 7 {
+            alloc size := rnd.pick([0, 1, 5000, 16_384])
+            append(all, frame(1, 4, id, asks(rnd.pick(["/back", "/echo"]), 0x83)))
+            append(all, frame(0, rnd.between(0, 4) > 0 ? 1 : 0, id, bytes_repeat(7, size)))
+        } elif id > 1 {
+            # about one that was there before
+            alloc old := 2 * rnd.between(0, id // 2 - 1) + 1
+            if what == 7 { append(all, frame(3, 0, old, number(8, 4))) }
+            if what == 8 { append(all, frame(8, 0, old, number(rnd.pick([1, 1000, 1 << 20]), 4))) }
+            if what == 9 { append(all, frame(6, 0, 0, bytes_repeat(1, 8))) }
+            id -= 2
+        }
+        id += 2
+    }
+    if rnd.between(0, 9) == 0 { append(all, frame(7, 0, 0, number(0, 4) + number(0, 4))) }
+    return all
+}
+proc damaged(b, rnd) {
+    for _ in 0..rnd.between(1, 3) {
+        alloc n := length(b)
+        if n < 25 { return b }
+        alloc at := rnd.between(rnd.between(0, 5) == 0 ? 0 : 24, n - 1)
+        alloc to := rnd.between(at, at + 20 < n ? at + 20 : n)
+        alloc how := rnd.between(0, 4)
+        if how == 0 { b[at] := rnd.between(0, 255) } elif how == 1 { b := b[:at] + b[to:] } elif how == 2 { b := b[:to] + b[at:] } elif how == 3 { b := b[:at] } else { b[at] := b[at] ^ (1 << rnd.between(0, 7)) }
+    }
+    return b
+}
+proc knock() {
+    alloc c := net.connect("127.0.0.1", port, {timeout_ms: 3000})
+    return ca == "" ? c : tls.start(c, "127.0.0.1", {ca: ca, protocols: ["h2"], timeout_ms: 3000})
+}
+
+alloc [right, all, slowest] := [0, 0, 0]
+proc some(rnd) {
+    alloc here := []
+    for _ in 0..50 {
+        alloc c := knock()
+        alloc frames := talk(rnd)
+        alloc bytes := to_bytes([])
+        for f in frames { bytes := bytes + f }
+        if rnd.between(0, 1) == 0 { bytes := damaged(bytes, rnd) }
+        # in one piece or two
+        alloc at := rnd.between(0, 1) == 0 ? length(bytes) : rnd.between(0, length(bytes))
+        try {
+            c.write(bytes[:at])
+            if rnd.between(0, 3) == 0 and c.waiting(10) { c.read(rnd.pick([1, 100, 65_536])) }
+            if at < length(bytes) { c.write(bytes[at:]) }
+            if rnd.between(0, 3) == 0 and c.waiting(10) { c.read(65_536) }
+            if rnd.between(0, 3) == 0 and ca == "" { c.finish() }
+        } except _: NetError { }
+        # Half of them leave now, some of them with a last word that comes together with the good-bye. The
+        # others go when all have come.
+        if rnd.between(0, 1) == 0 {
+            if rnd.between(0, 1) == 0 {
+                try {
+                    for _ in 0..rnd.between(0, 60) { if not c.waiting(3) or length(c.read(65_536)) == 0 { break } }
+                    c.write(frame(6, 0, 0, bytes_repeat(1, 8)))
+                } except _: NetError { }
+            }
+            c.close()
+        } else { append(here, c) }
+    }
+    alloc t := clock_ms()
+    all += 1
+    try { if other.get(base + "/").text() == "hello, world\n" { right += 1 } } except e { emit f"wrong: the server does not answer: {e}" }
+    t := clock_ms() - t
+    if t > slowest { slowest := t }
+    for c in here {
+        try {
+            for _ in 0..rnd.between(0, 3) { if c.waiting(20) and length(c.read(65_536)) == 0 { break } }
+        } except _: NetError { }
+        c.close()
+    }
+}
+# Eight times fifty at once.
+tasks.map([i for i in 0..(count + 49) // 50], proc(i) { some(random.Source(int(args[3]) * 1_000_003 + i)) }, 8)
+all += 2
+if slowest < 1000 { right += 1 } else { emit f"wrong: somebody else waited {slowest} ms" }
+# (it has kept some connections of its own)
+other.close()
+sleep_ms(300)
+alloc left := other.get(base + "/work").json()
+if left.at_work == 0 and left.connections == 1 { right += 1 } else { emit f"wrong: something is left: {left}" }
+emit f"noise: {right} of {all} right"
