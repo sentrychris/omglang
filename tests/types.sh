@@ -57,6 +57,11 @@ for types_file in "$types_work"/*; do
     run_of "$types_file"
     conf_text types_one "$types_file/out"
     conf_text types_more "$types_file/err"
+    # The tests of the library also call what will go away, on purpose.
+    case "${types_file##*/}" in tests-library-*)
+        types_one=$(printf '%s' "$types_one" | grep -v ': Outdated since ')
+        types_more=$(printf '%s' "$types_more" | grep -v ': Outdated since ') ;;
+    esac
     [ "$CONF_RC" = 0 ] && [ -z "$types_one$types_more" ] || types_said="$types_said${types_file##*/} ends with $CONF_RC: ${types_one:0:300}${types_more:0:300}"$'\n'
 done
 assert_eq "nothing about the programs in this repository" "" "$types_said"

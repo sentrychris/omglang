@@ -1,0 +1,337 @@
+;;;omg
+
+# std/image/png.omg: a part of std/image, nothing is promised about it.
+#
+# PNG files (RFC 2083 and its successor, the PNG specification of 2025): decode(b, most) gives [width, height, data, harm], or false for one
+# with more than `most` pixels or that has nothing to show. `data` has four bytes for each pixel (red, green, blue, and alpha: 255 solid,
+# 0 clear), rows from the top. `harm` says what is wrong with the file, "" when nothing is: what there is of it is in `data` all the same.
+# write(w, h, data, level, profile) makes a file.
+
+import "../deflate/sums.omg" as sums
+import "../deflate/unpacking.omg" as unpacking
+import "../zlib.omg" as zlib
+
+# --- PNG ----------------------------------------------------------------------------------
+#
+# A PNG is chunks: IHDR says the size and the kind of pixel, IDAT
+# chunks together are one zlib stream of the rows, each row led by a
+# byte naming the "filter" that was used to make it compress better
+# (it is stored as differences from its neighbours).
+
+proc be32(b, i) {
+    return (b[i] << 24) | (b[i + 1] << 16) | (b[i + 2] << 8) | b[i + 3]
+}
+
+# Undo the filters of h rows of `stride` bytes starting at raw[at],
+# in place; bpp is the bytes per whole pixel. The data ends at `n`.
+# Returns how many rows there are, fewer than h when the file ends early
+# or says something that makes no sense.
+proc unfilter(raw, n, at, stride, h, bpp) {
+    for y in 0..h {
+        if at + 1 + stride > n { return y }
+        alloc f := raw[at]
+        if f > 4 { return y }
+        # from the row's first byte to its end; the row above is `up` before
+        alloc i := at + 1
+        alloc end := i + stride
+        alloc first := i + bpp
+        alloc up := stride + 1
+        if y == 0 {
+            # nothing is above, which counts as 0
+            f := f == 2 ? 0 : f == 4 ? 1 : f
+        }
+        if f == 1 {
+            i := first
+            loop i < end {
+                raw[i] := (raw[i] + raw[i - bpp]) & 0xFF
+                i += 1
+            }
+        } elif f == 2 {
+            loop i < end {
+                raw[i] := (raw[i] + raw[i - up]) & 0xFF
+                i += 1
+            }
+        } elif f == 3 {
+            loop i < end {
+                alloc left := i >= first ? raw[i - bpp] : 0
+                alloc above := y > 0 ? raw[i - up] : 0
+                raw[i] := (raw[i] + ((left + above) >> 1)) & 0xFF
+                i += 1
+            }
+        } elif f == 4 {
+            loop i < first {
+                raw[i] := (raw[i] + raw[i - up]) & 0xFF
+                i += 1
+            }
+            loop i < end {
+                # The one of the three that is nearest to left + above - corner.
+                alloc left := raw[i - bpp]
+                alloc above := raw[i - up]
+                alloc corner := raw[i - up - bpp]
+                alloc pa := above - corner
+                alloc pb := left - corner
+                alloc pc := pa + pb
+                if pa < 0 { pa := 0 - pa }
+                if pb < 0 { pb := 0 - pb }
+                if pc < 0 { pc := 0 - pc }
+                if pa <= pb and pa <= pc {
+                    corner := left
+                } elif pb <= pc {
+                    corner := above
+                }
+                raw[i] := (raw[i] + corner) & 0xFF
+                i += 1
+            }
+        }
+        at := end
+    }
+    return h
+}
+
+# Turn unfiltered rows (at raw[at], each after its filter byte) into
+# RGBA pixels of `out`: the pixel (x, y) of the rows goes to
+# (x0 + x * dx, y0 + y * dy) of the picture, which is how the passes
+# of an interlaced PNG are laid in.
+proc png_rows(raw, at, stride, w, h, kind, depth, pal, trns, out, ow, x0, y0, dx, dy) {
+    alloc y := 0
+    loop y < h {
+        alloc row := at + y * (stride + 1) + 1
+        alloc o := ((y0 + y * dy) * ow + x0) * 4
+        alloc step := dx * 4
+        alloc x := 0
+        if kind == 6 and depth == 8 {
+            if dx == 1 {
+                bytes_copy(raw, row, out, o, w * 4)
+            } else {
+                loop x < w {
+                    bytes_copy(raw, row + x * 4, out, o, 4)
+                    o := o + step
+                    x := x + 1
+                }
+            }
+        } elif kind == 2 and depth == 8 {
+            alloc tr := -1
+            alloc tg := -1
+            alloc tb := -1
+            if trns != false {
+                tr := trns[1]
+                tg := trns[3]
+                tb := trns[5]
+            }
+            alloc s := row
+            loop x < w {
+                alloc r := raw[s]
+                alloc g := raw[s + 1]
+                alloc b := raw[s + 2]
+                out[o] := r
+                out[o + 1] := g
+                out[o + 2] := b
+                if r == tr and g == tg and b == tb {
+                    out[o + 3] := 0
+                } else {
+                    out[o + 3] := 255
+                }
+                s := s + 3
+                o := o + step
+                x := x + 1
+            }
+        } elif kind == 3 {
+            alloc np := length(pal) // 3
+            alloc nt := 0
+            if trns != false {
+                nt := length(trns)
+            }
+            alloc mask := (1 << depth) - 1
+            loop x < w {
+                alloc bit := x * depth
+                alloc idx := (raw[row + (bit >> 3)] >> (8 - depth - (bit & 7))) & mask
+                # those that the table does not have are like its last one
+                if idx >= np { idx := np - 1 }
+                out[o] := pal[idx * 3]
+                out[o + 1] := pal[idx * 3 + 1]
+                out[o + 2] := pal[idx * 3 + 2]
+                if idx < nt {
+                    out[o + 3] := trns[idx]
+                } else {
+                    out[o + 3] := 255
+                }
+                o := o + step
+                x := x + 1
+            }
+        } elif kind == 0 {
+            alloc gmask := (1 << depth) - 1
+            alloc tkey := -1
+            if trns != false {
+                tkey := (trns[0] << 8) | trns[1]
+            }
+            loop x < w {
+                alloc v := 0
+                alloc key := 0
+                if depth == 16 {
+                    v := raw[row + x * 2]
+                    key := (v << 8) | raw[row + x * 2 + 1]
+                } elif depth == 8 {
+                    v := raw[row + x]
+                    key := v
+                } else {
+                    alloc gbit := x * depth
+                    key := (raw[row + (gbit >> 3)] >> (8 - depth - (gbit & 7))) & gmask
+                    v := key * 255 // gmask
+                }
+                out[o] := v
+                out[o + 1] := v
+                out[o + 2] := v
+                if key == tkey {
+                    out[o + 3] := 0
+                } else {
+                    out[o + 3] := 255
+                }
+                o := o + step
+                x := x + 1
+            }
+        } elif kind == 4 {
+            alloc size := depth // 8
+            loop x < w {
+                alloc gv := raw[row + x * 2 * size]
+                out[o] := gv
+                out[o + 1] := gv
+                out[o + 2] := gv
+                out[o + 3] := raw[row + x * 2 * size + size]
+                o := o + step
+                x := x + 1
+            }
+        } elif depth == 16 {
+            # 16 bits a sample, with or without alpha: keep the high bytes
+            alloc ch := 3
+            if kind == 6 {
+                ch := 4
+            }
+            loop x < w {
+                alloc s2 := row + x * ch * 2
+                out[o] := raw[s2]
+                out[o + 1] := raw[s2 + 2]
+                out[o + 2] := raw[s2 + 4]
+                if ch == 4 {
+                    out[o + 3] := raw[s2 + 6]
+                } else {
+                    out[o + 3] := trns != false and raw[s2:s2 + 6] == trns ? 0 : 255
+                }
+                o := o + step
+                x := x + 1
+            }
+        }
+        y := y + 1
+    }
+    return true
+}
+
+# For the kinds 0 to 6 of pixels, how many samples one has and how many
+# bits those can have. There are no kinds 1 and 5.
+alloc SAMPLES := [1, 0, 3, 1, 2, 0, 4]
+alloc DEPTHS := [[1, 2, 4, 8, 16], [], [8, 16], [1, 2, 4, 8], [8, 16], [], [8, 16]]
+
+proc png(b) {
+    alloc n := length(b)
+    alloc p := 8
+    alloc w := 0
+    alloc h := 0
+    alloc depth := 0
+    alloc kind := 0
+    alloc lace := 0
+    alloc pal := false
+    alloc trns := false
+    alloc parts := []
+    alloc total := 0
+    loop p + 8 < n {
+        alloc len := be32(b, p)
+        alloc name := bytes_to_string(b[p + 4:p + 8])
+        alloc body := p + 8
+        # What there is of the last one, when the file ends early.
+        if body + len > n {
+            if name != "IDAT" { break }
+            len := n - body
+        }
+        if name == "IHDR" {
+            w := be32(b, body)
+            h := be32(b, body + 4)
+            depth := b[body + 8]
+            kind := b[body + 9]
+            lace := b[body + 12]
+            if b[body + 10] != 0 or b[body + 11] != 0 or lace > 1 { return false }
+        } elif name == "PLTE" {
+            pal := b[body:body + len]
+        } elif name == "tRNS" {
+            trns := b[body:body + len]
+        } elif name == "IDAT" {
+            append(parts, [body, len])
+            total += len
+        } elif name == "IEND" {
+            break
+        }
+        p := body + len + 4
+    }
+    if w == 0 or h == 0 or w * h > MAX_PIXELS or total == 0 { return false }
+    if kind > 6 or depth not in DEPTHS[kind] { return false }
+    if kind == 3 {
+        if pal == false or length(pal) < 3 { return false }
+    } elif trns != false and length(trns) != SAMPLES[kind] * 2 {
+        trns := false
+    }
+    alloc packed := bytes_repeat(0, total)
+    alloc at := 0
+    for part in parts {
+        bytes_copy(b, part[0], packed, at, part[1])
+        at += part[1]
+    }
+    alloc bits := SAMPLES[kind] * depth
+    alloc bpp := (bits + 7) // 8
+    alloc passes := [[0, 0, 1, 1]]
+    if lace == 1 {
+        # seven thin pictures, coarse to fine: where each begins, and its steps
+        passes := [[0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2]]
+    }
+    alloc size := 0
+    for pass in passes {
+        alloc [x, y, dx, dy] := pass
+        # how many pixels are in a row of it, how many rows, how long they are
+        alloc pw := (w - x + dx - 1) // dx
+        alloc ph := pw > 0 ? (h - y + dy - 1) // dy : 0
+        alloc stride := (pw * bits + 7) // 8
+        for v in [pw, ph, stride] { append(pass, v) }
+        size += (stride + 1) * ph
+    }
+    alloc [raw, have] := zip.first(packed, size)
+    alloc out := bytes_repeat(0, w * h * 4)
+    alloc pos := 0
+    for i, pass in passes {
+        alloc [x, y, dx, dy, pw, ph, stride] := pass
+        alloc rows := unfilter(raw, have, pos, stride, ph, bpp)
+        if i == 0 and rows == 0 { return false }
+        png_rows(raw, pos, stride, pw, rows, kind, depth, pal, trns, out, w, x, y, dx, dy)
+        # When the finer ones are not there, a pixel stands for those that
+        # would come between it and the next.
+        if have < size and lace == 1 { blow_up(out, w, h, x, y, dx, dy, pw, rows) }
+        if rows < ph { break }
+        pos += (stride + 1) * ph
+    }
+    return [w, h, out]
+}
+
+# Give the pixels of a pass the size that they have until the next passes.
+proc blow_up(out, w, h, x0, y0, dx, dy, pw, rows) {
+    alloc wide := dx - x0
+    alloc high := dy - y0
+    for y in 0..rows {
+        for x in 0..pw {
+            alloc left := x0 + x * dx
+            alloc top := y0 + y * dy
+            alloc right := left + wide > w ? w : left + wide
+            alloc under := top + high > h ? h : top + high
+            for yy in top..under {
+                for xx in left..right { bytes_copy(out, (top * w + left) * 4, out, (yy * w + xx) * 4, 4) }
+            }
+        }
+    }
+    return none
+}
+
