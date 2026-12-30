@@ -25,6 +25,7 @@ types_marks() {
 }
 types_marks wrong.omg wrong.omg
 types_marks flow.omg "flow.omg garage.omg"
+types_marks ties.omg "ties.omg"
 types_marks right.omg right.omg
 types_marks operators.omg operators.omg
 types_marks generators.omg generators.omg
