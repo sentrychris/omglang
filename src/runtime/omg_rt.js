@@ -921,6 +921,217 @@ function omg__omg_cipher(what, state, data, from, count) {
     return 1;
 }
 
+// _omg_numbers: arithmetic modulo a large odd number for public keys. src/runtime/x64/numbers.omg says
+// what the steps mean. Here a number is a row of digits of 21 to 24 bits, kept as Floats: so wide that
+// the 2 * digits products that meet in one column of a multiplication add up to less than 2 ** 53, and nothing
+// has to be carried before the end. All products are Montgomery's: a * b / R, where R is 2 to the power
+// of all bits of the digits. Neither the places nor the number of steps depend on the numbers.
+// The registers are not in the bytes of the context, but beside them.
+function _omg_num_begin(state, b, p, size) {
+    const k = size / 8;
+    if (!Number.isInteger(k) || k > 128 || k === 0 || (k % 4 !== 0 && k !== 6 && k !== 9) || (b[p] & 1) === 0) return false;
+    let any = b[p] ^ 1;
+    for (let i = 1; i < size; i++) any |= b[p + i];
+    const count = (state.n - 96 - 24 * k) / size;
+    if (any === 0 || !Number.isInteger(count) || count < 2 || count > 256) return false;
+    let bits = 24, digits = Math.ceil((64 * k + 1) / 24);
+    while ((2 * digits + 1) * 4 ** bits > 2 ** 53) {
+        bits--;
+        digits = Math.ceil((64 * k + 1) / bits);
+    }
+    const flat = new Float64Array(count * digits), r = [];
+    for (let i = 0; i < count; i++) r.push(flat.subarray(i * digits, (i + 1) * digits));
+    const c = {
+        size, count, bits, digits, r, v: 0, mask: 2 ** bits - 1, whole: 2 ** bits, part: 2 ** -bits,
+        n: new Float64Array(digits), t: new Float64Array(digits), d: new Float64Array(digits), square: new Float64Array(digits),
+    };
+    _omg_num_load(c, c.n, b, p, size);
+    // n * v = -1: each turn has twice as many bits right.
+    const n0 = c.n[0] | 0;
+    let v = n0;
+    for (let i = 0; i < 4; i++) v = Math.imul(v, 2 - Math.imul(n0, v));
+    c.v = -v & c.mask;
+    // R modulo n stands for 1. If n has all its bits, that begins with 2 ** (64 * k) - n; otherwise with 1. Doubled
+    // `bits` times more it stands for 2 ** bits, and that to the power `digits` for R: so it is R * R.
+    const one = r[1], square = c.square;
+    let first = 0;
+    if (b[p + size - 1] >> 7) first = 64 * k;
+    c.t.fill(0);
+    c.t[Math.floor(first / bits)] = 2 ** (first % bits);
+    _omg_num_below(c, one);
+    for (let i = first; i < bits * digits; i++) _omg_num_plus(c, one, one, one);
+    square.set(one);
+    for (let i = 0; i < bits; i++) _omg_num_plus(c, square, square, square);
+    const base = square.slice();
+    let bit = 1;
+    while (bit * 2 <= digits) bit *= 2;
+    for (bit >>= 1; bit > 0; bit >>= 1) {
+        _omg_num_times(c, square, square, square);
+        if (digits & bit) _omg_num_times(c, square, square, base);
+    }
+    // 2 ** (64 * k), which is another number than R here
+    base.fill(0);
+    base[Math.floor(64 * k / bits)] = 2 ** (64 * k % bits);
+    _omg_num_times(c, r[0], base, square);
+    state.numbers = c;
+    return true;
+}
+
+// Bytes, the lowest first, as digits, and back
+function _omg_num_load(c, to, b, p, size) {
+    const bits = c.bits;
+    let have = 0, held = 0, j = 0;
+    to.fill(0);
+    for (let i = 0; i < size; i++) {
+        held |= b[p + i] << have;
+        have += 8;
+        if (have >= bits) {
+            to[j++] = held & c.mask;
+            held = held >>> bits;
+            have -= bits;
+        }
+    }
+    if (have > 0) to[j] = held;
+}
+
+function _omg_num_store(c, b, p, size, from) {
+    let have = 0, held = 0, j = 0;
+    for (let i = 0; i < size; i++) {
+        if (have < 8) {
+            held |= (j < c.digits ? from[j] : 0) << have;
+            j++;
+            have += c.bits;
+        }
+        b[p + i] = held;
+        held >>>= 8;
+        have -= 8;
+    }
+}
+
+// to := c.t, whose digits may be too large, if it is less than n, otherwise c.t - n. It is less than 2 * n.
+function _omg_num_below(c, to) {
+    const t = c.t, d = c.d, n = c.n, digits = c.digits, whole = c.whole, part = c.part, mask = c.mask;
+    let over = 0, under = 0;
+    for (let i = 0; i < digits; i++) {
+        const x = t[i] + over;
+        over = Math.floor(x * part);
+        const low = x - over * whole;
+        const y = (low - n[i] - under) | 0;
+        under = y >>> 31;
+        t[i] = low;
+        d[i] = y & mask;
+    }
+    const keep = -under | 0;
+    for (let i = 0; i < digits; i++) {
+        const y = d[i] | 0;
+        to[i] = y ^ (y ^ (t[i] | 0)) & keep;
+    }
+}
+
+function _omg_num_times(c, to, a, b) {
+    const t = c.t, n = c.n, digits = c.digits, v = c.v, mask = c.mask, part = c.part, n0 = n[0], last = digits - 1;
+    t.fill(0);
+    for (let i = 0; i < digits; i++) {
+        const by = b[i];
+        const low = t[0] + a[0] * by;
+        // as much of n as makes the lowest digit 0, which is dropped
+        const m = Math.imul(low, v) & mask;
+        const over = (low + m * n0) * part;
+        t[0] = t[1] + a[1] * by + m * n[1] + over;
+        for (let j = 2; j < digits; j++) t[j - 1] = t[j] + a[j] * by + m * n[j];
+        t[last] = 0;
+    }
+    _omg_num_below(c, to);
+}
+
+function _omg_num_plus(c, to, a, b) {
+    const t = c.t, digits = c.digits;
+    for (let i = 0; i < digits; i++) t[i] = a[i] + b[i];
+    _omg_num_below(c, to);
+}
+
+function _omg_num_minus(c, to, a, b) {
+    const t = c.t, n = c.n, digits = c.digits, mask = c.mask, bits = c.bits;
+    let under = 0, over = 0;
+    for (let i = 0; i < digits; i++) {
+        const x = (a[i] - b[i] - under) | 0;
+        under = x >>> 31;
+        t[i] = x & mask;
+    }
+    const again = -under | 0;
+    for (let i = 0; i < digits; i++) {
+        const x = ((t[i] | 0) + (n[i] & again) + over) | 0;
+        over = x >>> bits;
+        to[i] = x & mask;
+    }
+}
+
+function _omg_num_run(c, p, at, size) {
+    const r = c.r, count = c.count, digits = c.digits;
+    for (const end = at + size; at < end; at += 4) {
+        const step = p[at], b = p[at + 3];
+        if (p[at + 1] >= count || p[at + 2] >= count) return false;
+        const d = r[p[at + 1]], a = r[p[at + 2]];
+        if (step === 0 || step === 2 || step === 3) {
+            if (b >= count) return false;
+            if (step === 0) _omg_num_times(c, d, a, r[b]);
+            else if (step === 2) _omg_num_plus(c, d, a, r[b]);
+            else _omg_num_minus(c, d, a, r[b]);
+        } else if (step === 1) {
+            if (b === 0) return false;
+            _omg_num_times(c, d, a, a);
+            for (let i = 1; i < b; i++) _omg_num_times(c, d, d, d);
+        } else if (step === 4 || step === 6) {
+            if (b > 1) return false;
+            const on = -b | 0, back = step === 4 ? on : 0;
+            for (let i = 0; i < digits; i++) {
+                const x = d[i] | 0, y = a[i] | 0;
+                d[i] = x ^ (x ^ y) & on;
+                a[i] = y ^ (x ^ y) & back;
+            }
+        } else if (step === 5) {
+            const first = p[at + 2], t = c.t;
+            if (first + 16 > count || b > 15) return false;
+            t.fill(0);
+            for (let i = 0; i < 16; i++) {
+                const on = ((i ^ b) - 1) >> 31, from = r[first + i];
+                for (let j = 0; j < digits; j++) t[j] = t[j] | from[j] & on;
+            }
+            d.set(t);
+        } else return false;
+    }
+    return true;
+}
+
+function omg__omg_numbers(what, state, data, from, count) {
+    if (!omg_is_int(what) || !(state instanceof OmgBytes) || !(data instanceof OmgBytes) || !omg_is_int(from) || !omg_is_int(count)) {
+        omg_panic('TypeError', '_omg_numbers() expects (int, byte list, byte list, int, int)');
+    }
+    const op = Number(what) & 255, r = Number(what) >> 8, p = Number(from), size = Number(count), b = data.a;
+    let done = false;
+    if (p >= 0 && size >= 0 && p <= data.n && size <= data.n - p) {
+        const c = state.numbers;
+        if (op === 1) done = _omg_num_begin(state, b, p, size);
+        else if (c) {
+            if (op === 4) done = size % 4 === 0 && _omg_num_run(c, b, p, size);
+            else if ((op === 2 || op === 3) && size <= c.size && r >= 0 && r < c.count) {
+                const plain = new Float64Array(c.digits);
+                if (op === 2) {
+                    _omg_num_load(c, plain, b, p, size);
+                    _omg_num_times(c, c.r[r], plain, c.square);
+                } else {
+                    plain[0] = 1;
+                    _omg_num_times(c, plain, c.r[r], plain);
+                    _omg_num_store(c, b, p, size, plain);
+                }
+                done = true;
+            }
+        }
+    }
+    if (!done) omg_panic('ValueError', '_omg_numbers(): this does not fit together');
+    return null;
+}
+
 // bytes_find(b, what), bytes_find(b, what, from): where a byte, some bytes or a text
 // stand first, or -1. As in the other runtimes: the first byte is looked for, and
 // when that has been in vain too often, one byte after the other.
@@ -3660,6 +3871,7 @@ const _omg_builtins = {
     bytes_copy: omg_bytes_copy,
     _omg_digest: omg__omg_digest,
     _omg_cipher: omg__omg_cipher,
+    _omg_numbers: omg__omg_numbers,
     append: omg_append,
     list_pop: omg_list_pop,
     list_truncate: omg_list_truncate,

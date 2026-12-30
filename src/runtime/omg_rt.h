@@ -3854,6 +3854,266 @@ static Value omg_builtin_cipher(Value what, Value state, Value data, Value from,
     return omg_int(1);
 }
 
+/* _omg_numbers: arithmetic modulo a large odd number for public keys. src/runtime/x64/numbers.omg says
+ * what the steps mean. All products are Montgomery's: a * b / R, where R is 2 to the power of all bits of a
+ * number. Neither what is stored nor how often anything is done depends on the numbers. */
+#if defined(__SIZEOF_INT128__)
+typedef uint64_t OmgLimb;
+typedef unsigned __int128 OmgLimb2;
+#else
+typedef uint32_t OmgLimb;
+typedef uint64_t OmgLimb2;
+#endif
+#define OMG_LIMB_BITS (8 * (int)sizeof(OmgLimb))
+#define OMG_MOST_LIMBS (1024 / (int)sizeof(OmgLimb))
+#define OMG_NUM_N 64
+
+/* to := t if it is less than n, otherwise t - n. `over` is the bit above t. */
+static inline void omg_num_below(OmgLimb *to, const OmgLimb *t, OmgLimb over, const OmgLimb *n, int k) {
+    OmgLimb d[OMG_MOST_LIMBS], under = 0;
+    for (int i = 0; i < k; i++) {
+        OmgLimb2 x = (OmgLimb2)t[i] - n[i] - under;
+        d[i] = (OmgLimb)x;
+        under = (OmgLimb)(x >> OMG_LIMB_BITS) & 1;
+    }
+    OmgLimb keep = (OmgLimb)0 - (under & (over ^ 1));
+    for (int i = 0; i < k; i++) to[i] = d[i] ^ ((d[i] ^ t[i]) & keep);
+}
+
+static inline void omg_num_mul(OmgLimb *to, const OmgLimb *a, const OmgLimb *b, const OmgLimb *n, OmgLimb v, int k) {
+    OmgLimb t[OMG_MOST_LIMBS + 2];
+    memset(t, 0, (size_t)(k + 2) * sizeof(OmgLimb));
+    for (int i = 0; i < k; i++) {
+        OmgLimb2 x, over = 0;
+        OmgLimb by = b[i], m;
+        for (int j = 0; j < k; j++) {
+            x = (OmgLimb2)a[j] * by + t[j] + (OmgLimb)over;
+            t[j] = (OmgLimb)x;
+            over = x >> OMG_LIMB_BITS;
+        }
+        x = (OmgLimb2)t[k] + (OmgLimb)over;
+        t[k] = (OmgLimb)x;
+        t[k + 1] = (OmgLimb)(x >> OMG_LIMB_BITS);
+        /* and as much of n as makes the lowest limb 0, which is dropped */
+        m = t[0] * v;
+        over = ((OmgLimb2)m * n[0] + t[0]) >> OMG_LIMB_BITS;
+        for (int j = 1; j < k; j++) {
+            x = (OmgLimb2)m * n[j] + t[j] + (OmgLimb)over;
+            t[j - 1] = (OmgLimb)x;
+            over = x >> OMG_LIMB_BITS;
+        }
+        x = (OmgLimb2)t[k] + (OmgLimb)over;
+        t[k - 1] = (OmgLimb)x;
+        t[k] = t[k + 1] + (OmgLimb)(x >> OMG_LIMB_BITS);
+    }
+    omg_num_below(to, t, t[k], n, k);
+}
+
+static inline void omg_num_add(OmgLimb *to, const OmgLimb *a, const OmgLimb *b, const OmgLimb *n, int k) {
+    OmgLimb t[OMG_MOST_LIMBS], over = 0;
+    for (int i = 0; i < k; i++) {
+        OmgLimb2 x = (OmgLimb2)a[i] + b[i] + over;
+        t[i] = (OmgLimb)x;
+        over = (OmgLimb)(x >> OMG_LIMB_BITS);
+    }
+    omg_num_below(to, t, over, n, k);
+}
+
+static inline void omg_num_sub(OmgLimb *to, const OmgLimb *a, const OmgLimb *b, const OmgLimb *n, int k) {
+    OmgLimb t[OMG_MOST_LIMBS], under = 0, over = 0, again;
+    for (int i = 0; i < k; i++) {
+        OmgLimb2 x = (OmgLimb2)a[i] - b[i] - under;
+        t[i] = (OmgLimb)x;
+        under = (OmgLimb)(x >> OMG_LIMB_BITS) & 1;
+    }
+    again = (OmgLimb)0 - under;
+    for (int i = 0; i < k; i++) {
+        OmgLimb2 x = (OmgLimb2)t[i] + (n[i] & again) + over;
+        to[i] = (OmgLimb)x;
+        over = (OmgLimb)(x >> OMG_LIMB_BITS);
+    }
+}
+
+/* The sizes of the curves apart, so that the compiler can write their loops out. */
+#define OMG_NUM_SIZES(what, k) \
+    switch ((k) * (int)sizeof(OmgLimb)) { \
+        case 32: what(32 / (int)sizeof(OmgLimb)); break; \
+        case 48: what(48 / (int)sizeof(OmgLimb)); break; \
+        case 72: what(72 / (int)sizeof(OmgLimb)); break; \
+        default: what(k); \
+    }
+
+typedef struct { int k, count; int64_t size; OmgLimb v; OmgLimb *n, *r; } OmgNum;
+
+static void omg_num_times(const OmgNum *c, OmgLimb *to, const OmgLimb *a, const OmgLimb *b, int64_t squares) {
+#define OMG_NUM_ONE(K) \
+    omg_num_mul(to, a, b, c->n, c->v, K); \
+    for (; squares > 0; squares--) omg_num_mul(to, to, to, c->n, c->v, K)
+    OMG_NUM_SIZES(OMG_NUM_ONE, c->k)
+#undef OMG_NUM_ONE
+}
+
+static void omg_num_plus(const OmgNum *c, OmgLimb *to, const OmgLimb *a, const OmgLimb *b) {
+#define OMG_NUM_ONE(K) omg_num_add(to, a, b, c->n, K)
+    OMG_NUM_SIZES(OMG_NUM_ONE, c->k)
+#undef OMG_NUM_ONE
+}
+
+static void omg_num_minus(const OmgNum *c, OmgLimb *to, const OmgLimb *a, const OmgLimb *b) {
+#define OMG_NUM_ONE(K) omg_num_sub(to, a, b, c->n, K)
+    OMG_NUM_SIZES(OMG_NUM_ONE, c->k)
+#undef OMG_NUM_ONE
+}
+
+/* Bytes, the lowest first, as limbs, and back */
+static void omg_num_load(OmgLimb *to, const uint8_t *p, int64_t size, int k) {
+    memset(to, 0, (size_t)k * sizeof(OmgLimb));
+    for (int64_t i = 0; i < size; i++) to[i / (int)sizeof(OmgLimb)] |= (OmgLimb)p[i] << (8 * (i % (int)sizeof(OmgLimb)));
+}
+
+static void omg_num_store(uint8_t *p, const OmgLimb *from, int64_t size) {
+    for (int64_t i = 0; i < size; i++) p[i] = (uint8_t)(from[i / (int)sizeof(OmgLimb)] >> (8 * (i % (int)sizeof(OmgLimb))));
+}
+
+/* What the context holds: the count of 64-bit words, v, the count of registers, the modulus at 64 and the
+ * registers behind it and some room. */
+static int omg_num_open(OmgNum *c, uint8_t *state, int64_t room) {
+    int64_t head[4], k;
+    if (room <= 192) return 0;
+    memcpy(head, state, 32);
+    k = head[0];
+    if (k < 4 || k > 128 || head[2] < 2 || head[2] > 256 || head[3] != 8 * k || room != 96 + (24 + 8 * head[2]) * k) return 0;
+    c->k = (int)(8 * k / (int64_t)sizeof(OmgLimb));
+    c->count = (int)head[2];
+    c->size = 8 * k;
+    c->v = (OmgLimb)(uint64_t)head[1];
+    c->n = (OmgLimb *)(void *)(state + OMG_NUM_N);
+    c->r = (OmgLimb *)(void *)(state + 96 + 24 * k);
+    return 1;
+}
+
+static int omg_num_begin(OmgNum *c, uint8_t *state, int64_t room, const uint8_t *p, int64_t size) {
+    int64_t k = size >> 3, count, head[4];
+    uint8_t any = 0;
+    uint64_t n0 = 0, v;
+    if ((size & 7) || k > 128 || ((k & 3) && k != 6 && k != 9) || k == 0 || !(p[0] & 1)) return 0;
+    for (int64_t i = 0; i < size; i++) any |= i ? p[i] : p[i] ^ 1;
+    count = (room - 96 - 24 * k) / (8 * k);
+    if (!any || count < 2 || count > 256 || room != 96 + (24 + 8 * count) * k) return 0;
+    for (int i = 0; i < 8; i++) n0 |= (uint64_t)p[i] << (8 * i);
+    /* n * v = -1: each turn has twice as many bits right. */
+    v = n0;
+    for (int i = 0; i < 5; i++) v *= 2 - n0 * v;
+    head[0] = k; head[1] = (int64_t)(0 - v); head[2] = count; head[3] = size;
+    OmgLimb first[OMG_MOST_LIMBS];
+    omg_num_load(first, p, size, (int)(size / (int64_t)sizeof(OmgLimb)));
+    memset(state, 0, (size_t)room);
+    memcpy(state, head, 32);
+    omg_num_open(c, state, room);
+    memcpy(c->n, first, (size_t)size);
+    /* 1 doubled as often as R has bits is R modulo n, which stands for 1: R - n, if n has all its bits. 64
+     * times more, and it stands for 2 ** 64, and that to the power k for R: so it is R * R. */
+    OmgLimb *square = c->r, *one = c->r + c->k;
+    if (p[size - 1] >> 7) {
+        OmgLimb over = 1;
+        for (int i = 0; i < c->k; i++) {
+            one[i] = (OmgLimb)~c->n[i] + over;
+            over = over & (one[i] == 0);
+        }
+    } else {
+        one[0] = 1;
+        for (int64_t i = 0; i < 64 * k; i++) omg_num_plus(c, one, one, one);
+    }
+    memcpy(square, one, (size_t)size);
+    for (int i = 0; i < 64; i++) omg_num_plus(c, square, square, square);
+    memcpy(first, square, (size_t)size);
+    int64_t bit = 128;
+    while (bit > k) bit >>= 1;
+    for (bit >>= 1; bit; bit >>= 1) {
+        omg_num_times(c, square, square, square, 0);
+        if (k & bit) omg_num_times(c, square, square, first, 0);
+    }
+    return 1;
+}
+
+static int omg_num_run(const OmgNum *c, const uint8_t *p, int64_t steps) {
+    int k = c->k;
+    for (; steps > 0; steps--, p += 4) {
+        int b = p[3];
+        if (p[1] >= c->count || p[2] >= c->count) return 0;
+        OmgLimb *d = c->r + (int64_t)p[1] * k, *a = c->r + (int64_t)p[2] * k;
+        switch (p[0]) {
+            case 0: case 2: case 3: {
+                const OmgLimb *by = c->r + (int64_t)b * k;
+                if (b >= c->count) return 0;
+                if (p[0] == 0) omg_num_times(c, d, a, by, 0);
+                else if (p[0] == 2) omg_num_plus(c, d, a, by);
+                else omg_num_minus(c, d, a, by);
+                break;
+            }
+            case 1:
+                if (b == 0) return 0;
+                omg_num_times(c, d, a, a, b - 1);
+                break;
+            case 4: case 6: {
+                if (b > 1) return 0;
+                OmgLimb on = (OmgLimb)0 - (OmgLimb)b, back = p[0] == 4 ? on : 0;
+                for (int i = 0; i < k; i++) {
+                    OmgLimb x = d[i], y = a[i];
+                    d[i] = x ^ ((x ^ y) & on);
+                    a[i] = y ^ ((x ^ y) & back);
+                }
+                break;
+            }
+            case 5: {
+                if (p[2] + 16 > c->count || b > 15) return 0;
+                OmgLimb sum[OMG_MOST_LIMBS];
+                memset(sum, 0, (size_t)c->size);
+                for (int r = 0; r < 16; r++, a += k) {
+                    OmgLimb on = (OmgLimb)0 - (OmgLimb)(((unsigned)(r ^ b) - 1) >> 31);
+                    for (int i = 0; i < k; i++) sum[i] |= a[i] & on;
+                }
+                memcpy(d, sum, (size_t)c->size);
+                break;
+            }
+            default: return 0;
+        }
+    }
+    return 1;
+}
+
+static Value omg_builtin_numbers(Value what, Value state, Value data, Value from, Value count) {
+    if (what.tag != OMG_INT || state.tag != OMG_BYTES || data.tag != OMG_BYTES || from.tag != OMG_INT || count.tag != OMG_INT) {
+        omg_panic("TypeError", "_omg_numbers() expects (int, byte list, byte list, int, int)");
+    }
+    int64_t n = data.v.y->len, f = from.v.i, size = count.v.i, op = what.v.i & 255, r = what.v.i >> 8, room = state.v.y->len;
+    int done = 0;
+    if (f >= 0 && size >= 0 && f <= n && size <= n - f) {
+        uint8_t *p = data.v.y->data + f;
+        OmgNum c;
+        if (op == 1) done = omg_num_begin(&c, state.v.y->data, room, p, size);
+        else if (omg_num_open(&c, state.v.y->data, room)) {
+            if (op == 4) done = (size & 3) == 0 && omg_num_run(&c, p, size >> 2);
+            else if ((op == 2 || op == 3) && size <= c.size && r >= 0 && r < c.count) {
+                OmgLimb plain[OMG_MOST_LIMBS], *at = c.r + r * c.k;
+                if (op == 2) {
+                    omg_num_load(plain, p, size, c.k);
+                    omg_num_times(&c, at, plain, c.r, 0);
+                } else {
+                    memset(plain, 0, (size_t)c.size);
+                    plain[0] = 1;
+                    omg_num_times(&c, plain, at, plain, 0);
+                    omg_num_store(p, plain, size);
+                }
+                omg_wipe(plain, sizeof plain);
+                done = 1;
+            }
+        }
+    }
+    if (!done) omg_panic("ValueError", "_omg_numbers(): this does not fit together");
+    return omg_none();
+}
+
 /* Where the `m` bytes at `sub` stand first in the `n` bytes at `data`, from `pos` on, or -1.
  * The first byte is looked for and then the others compared. When that has been in vain
  * too often ("aaaaaaab" in a long row of "a"), the second way takes no more than a few
@@ -14942,6 +15202,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "bytes_copy") == 0) return omg_builtin_bytes_copy(a[0], a[1], a[2], a[3], a[4]);
         if (strcmp(n, "_omg_digest") == 0) return omg_builtin_digest(a[0], a[1], a[2], a[3], a[4]);
         if (strcmp(n, "_omg_cipher") == 0) return omg_builtin_cipher(a[0], a[1], a[2], a[3], a[4]);
+        if (strcmp(n, "_omg_numbers") == 0) return omg_builtin_numbers(a[0], a[1], a[2], a[3], a[4]);
     }
     omg_panicf("TypeError", "there is no builtin %s that takes %d argument(s)", n, argc);
     return omg_none(); /* unreachable */

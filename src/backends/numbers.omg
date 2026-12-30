@@ -1,0 +1,364 @@
+;;;omg
+# numbers.omg: arithmetic modulo a large odd number as machine code (see kernels.omg), for
+# public keys: elliptic curves and RSA.
+#
+# A number is a row of words of 64 bits, the lowest first, and always less than the modulus
+# n. It stands for itself times R = 2 ** (64 * k), where k is how many words n has: with
+# that a product needs no division (Montgomery). RDI is where the result goes, RSI and RCX are the two
+# numbers, RDX is the context: k at 0, v with n * v = -1 modulo 2 ** 64 at 8, and n at
+# NUMBERS. The result may lie where one of the numbers does.
+#
+# What is above the modulus at the end is always taken off, and a mask says which of the
+# two is stored: no step depends on the numbers.
+
+import "arm64.omg" as arm
+import "kernels.omg" as asm
+
+alloc [RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R11] := [0, 1, 2, 3, 4, 5, 6, 7, 11]
+alloc [ADD, ADC, SBB, AND, SUB, XOR] := [0, 2, 3, 4, 5, 6]          # as ALU_ADD and the others in native-x64.omg
+alloc NE := 5                                                  # and CC_NE
+alloc NUMBERS := 64            # where n is in the context
+alloc ZERO := 31               # on ARM: the register that is always 0
+
+alloc x := {}                  # the x_* procs of native-x64.omg, without the x_
+alloc on_arm := false
+
+proc begin(is_arm: Bool, procs: Dict) {
+    on_arm := is_arm
+    x := procs
+}
+
+# ---- Sums with a carry ----------------------------------------------------
+#
+# On ARM the carry is turned round after a subtraction, but sum_on and less_on go with it, so nobody sees that here.
+
+proc three(op: Int, d: Int, n: Int, m: Int) { arm.word(op | m << 16 | n << 5 | d) }
+
+proc sum(d: Int, s: Int) { if on_arm { three(0xAB000000, arm.REGS[d], arm.REGS[d], arm.REGS[s]) } else { x.alu_rr(ADD, d, s) } }
+proc sum_on(d: Int, s: Int) { if on_arm { three(0xBA000000, arm.REGS[d], arm.REGS[d], arm.REGS[s]) } else { x.alu_rr(ADC, d, s) } }
+proc less(d: Int, s: Int) { if on_arm { three(0xEB000000, arm.REGS[d], arm.REGS[d], arm.REGS[s]) } else { x.alu_rr(SUB, d, s) } }
+proc less_on(d: Int, s: Int) { if on_arm { three(0xFA000000, arm.REGS[d], arm.REGS[d], arm.REGS[s]) } else { x.alu_rr(SBB, d, s) } }
+# d := d and the carry
+proc carry_to(d: Int) { if on_arm { three(0xBA000000, arm.REGS[d], arm.REGS[d], ZERO) } else { x.alu_ri(ADC, d, 0) } }
+proc borrow_from(d: Int) { if on_arm { three(0xFA000000, arm.REGS[d], arm.REGS[d], ZERO) } else { x.alu_ri(SBB, d, 0) } }
+# d := all ones if the last subtraction went below 0, else 0
+proc below(d: Int) { if on_arm { three(0xDA000000, arm.REGS[d], ZERO, ZERO) } else { x.alu_rr(SBB, d, d) } }
+
+# RDX:RAX := RAX * by
+proc times(by: Int) {
+    if on_arm {
+        three(0x9BC07C00, arm.REGS[RDX], arm.REGS[RAX], arm.REGS[by])          # umulh
+        three(0x9B007C00, arm.REGS[RAX], arm.REGS[RAX], arm.REGS[by])
+    } else { x.mul(by) }
+}
+
+# The same with what is at [base + disp].
+proc sum_m(d: Int, base: Int, disp: Int) { from_memory(0xAB000000, ADD, d, base, disp) }
+proc sum_on_m(d: Int, base: Int, disp: Int) { from_memory(0xBA000000, ADC, d, base, disp) }
+proc less_m(d: Int, base: Int, disp: Int) { from_memory(0xEB000000, SUB, d, base, disp) }
+proc less_on_m(d: Int, base: Int, disp: Int) { from_memory(0xFA000000, SBB, d, base, disp) }
+proc from_memory(of_arm: Int, op: Int, d: Int, base: Int, disp: Int) {
+    if on_arm {
+        arm.memory(arm.LOAD, 3, arm.VALUE, base, disp, [])
+        three(of_arm, arm.REGS[d], arm.REGS[d], arm.VALUE)
+    } else { x.alu_rm(op, d, base, disp) }
+}
+
+# ---- What all of them do ---------------------------------------------------
+
+alloc N := RBP                 # where n is; the words behind it are free to work in
+alloc [OVER, TOP, HIGH, BY, Q] := [R11, 14, 9, 15, RBX]
+
+# The number that is worked on has k words and one more, TOP or behind the others. With four
+# they are in registers.
+alloc T := [8, 10, 12, 13]
+
+proc word(k: Int, j: Int): Int { return 8 * (k + 1 + j) }           # from N: where word j is, for more than four
+proc other(k: Int, j: Int): Int { return 8 * (2 * k + 3 + j) }      # and a second number
+
+# RDI := the number with TOP above it, less n if it is not smaller than n.
+proc reduced(k: Int) {
+    if k == 4 {
+        alloc s := [RSI, RCX, BY, OVER]
+        for j in 0..4 {
+            x.mov_rr(s[j], T[j])
+            if j == 0 { less_m(s[j], N, 8 * j) } else { less_on_m(s[j], N, 8 * j) }
+        }
+        borrow_from(TOP)
+        below(RAX)
+        for j in 0..4 {
+            x.alu_rr(XOR, T[j], s[j])
+            x.alu_rr(AND, T[j], RAX)
+            x.alu_rr(XOR, T[j], s[j])
+            x.store(RDI, 8 * j, T[j])
+        }
+        return none
+    }
+    for j in 0..k {
+        x.load(RAX, N, word(k, j))
+        if j == 0 { less_m(RAX, N, 8 * j) } else { less_on_m(RAX, N, 8 * j) }
+        x.store(N, other(k, j), RAX)
+    }
+    borrow_from(TOP)
+    below(RCX)
+    for j in 0..k {
+        x.load(RAX, N, word(k, j))
+        x.load(RDX, N, other(k, j))
+        x.alu_rr(XOR, RAX, RDX)
+        x.alu_rr(AND, RAX, RCX)
+        x.alu_rr(XOR, RAX, RDX)
+        x.store(RDI, 8 * j, RAX)
+    }
+}
+
+proc begin_kernel() {
+    asm.enter(0, true)
+    x.lea(N, RDX, NUMBERS)
+}
+
+# ---- Products ------------------------------------------------------------
+
+# r := a * b / R modulo n for a certain k, without a loop.
+proc product(k: Int) {
+    begin_kernel()
+    proc add_word(j) { if k == 4 { sum(RAX, T[j]) } else { sum_m(RAX, N, word(k, j)) } }
+    proc set_word(j) { if k == 4 { x.mov_rr(T[j], RAX) } else { x.store(N, word(k, j), RAX) } }
+    for i in 0..k {
+        # The number so far and a times the next word of b
+        x.load(BY, RCX, 8 * i)
+        for j in 0..k {
+            x.load(RAX, RSI, 8 * j)
+            times(BY)
+            if i > 0 {
+                add_word(j)
+                carry_to(RDX)
+            }
+            if j > 0 {
+                sum(RAX, OVER)
+                carry_to(RDX)
+            }
+            set_word(j)
+            x.mov_rr(OVER, RDX)
+        }
+        if i == 0 {
+            x.mov_rr(TOP, OVER)
+            x.mov_ri(HIGH, 0)
+        } else {
+            x.mov_ri(HIGH, 0)
+            sum(TOP, OVER)
+            carry_to(HIGH)
+        }
+        # And as many times n that the lowest word becomes 0, which is dropped.
+        if k == 4 { x.mov_rr(Q, T[0]) } else { x.load(Q, N, word(k, 0)) }
+        x.load(RAX, N, 8 - NUMBERS)
+        x.imul_rr(Q, RAX)
+        for j in 0..k {
+            x.load(RAX, N, 8 * j)
+            times(Q)
+            add_word(j)
+            carry_to(RDX)
+            if j > 0 {
+                sum(RAX, OVER)
+                carry_to(RDX)
+                set_word(j - 1)
+            }
+            x.mov_rr(OVER, RDX)
+        }
+        x.mov_rr(RAX, TOP)
+        x.mov_rr(TOP, HIGH)
+        sum(RAX, OVER)
+        carry_to(TOP)
+        set_word(k - 1)
+    }
+    reduced(k)
+    asm.leave(0, true)
+}
+
+# The same for every k that is a multiple of four: with loops, four words at a time.
+proc product_of_any() {
+    alloc [t, turns, at, size] := [8, 10, 12, 13]
+    begin_kernel()
+    x.push(RDI)
+    x.load(size, N, -NUMBERS)
+    x.shift_i(4, size, 3)
+    # The words of the number so far, and one below them that nobody reads
+    x.lea(t, N, 8)
+    x.alu_rr(ADD, t, size)
+    x.push(t)
+    x.mov_ri(RAX, 0)
+    x.mov_rr(at, size)
+    counted(at, 8, proc() {
+        x.store(t, 0, RAX)
+        x.lea(t, t, 8)
+    })
+    x.store(t, 0, RAX)
+    x.mov_ri(TOP, 0)
+    # [RSP]: where the number so far begins, [RSP + 8]: where the result goes
+    x.mov_rr(turns, size)
+    counted(turns, 8, proc() {
+        x.load(t, RSP, 0)
+        x.load(BY, RCX, 0)
+        x.lea(RCX, RCX, 8)
+        x.mov_ri(OVER, 0)
+        x.mov_rr(at, size)
+        counted(at, 32, proc() {
+            for j in 0..4 {
+                x.load(RAX, RSI, 8 * j)
+                times(BY)
+                sum_m(RAX, t, 8 * j)
+                carry_to(RDX)
+                sum(RAX, OVER)
+                carry_to(RDX)
+                x.store(t, 8 * j, RAX)
+                x.mov_rr(OVER, RDX)
+            }
+            x.lea(RSI, RSI, 32)
+            x.lea(t, t, 32)
+        })
+        x.alu_rr(SUB, RSI, size)
+        x.mov_ri(HIGH, 0)
+        sum(TOP, OVER)
+        carry_to(HIGH)
+
+        x.load(t, RSP, 0)
+        x.load(Q, t, 0)
+        x.load(RAX, N, 8 - NUMBERS)
+        x.imul_rr(Q, RAX)
+        x.mov_ri(OVER, 0)
+        x.mov_rr(at, size)
+        counted(at, 32, proc() {
+            for j in 0..4 {
+                x.load(RAX, N, 8 * j)
+                times(Q)
+                sum_m(RAX, t, 8 * j)
+                carry_to(RDX)
+                sum(RAX, OVER)
+                carry_to(RDX)
+                x.store(t, 8 * j - 8, RAX)
+                x.mov_rr(OVER, RDX)
+            }
+            x.lea(N, N, 32)
+            x.lea(t, t, 32)
+        })
+        x.alu_rr(SUB, N, size)
+        x.mov_rr(RAX, TOP)
+        x.mov_rr(TOP, HIGH)
+        sum(RAX, OVER)
+        carry_to(TOP)
+        x.store(t, -8, RAX)
+    })
+    # Less n, behind it; the borrow waits in OVER as 0 or 1 from one turn to the next.
+    alloc second := RCX
+    x.load(t, RSP, 0)
+    x.lea(second, t, 8)
+    x.alu_rr(ADD, second, size)
+    x.mov_ri(OVER, 0)
+    x.mov_rr(at, size)
+    counted(at, 32, proc() {
+        x.mov_ri(RAX, 0)
+        less(RAX, OVER)
+        for j in 0..4 {
+            x.load(RAX, t, 8 * j)
+            less_on_m(RAX, N, 8 * j)
+            x.store(second, 8 * j, RAX)
+        }
+        below(OVER)
+        x.alu_ri(AND, OVER, 1)
+        for r in [t, second, N] { x.lea(r, r, 32) }
+    })
+    x.mov_ri(RAX, 0)
+    less(RAX, OVER)
+    borrow_from(TOP)
+    below(OVER)
+    x.pop(t)
+    x.pop(RDI)
+    x.alu_rr(SUB, second, size)
+    x.mov_rr(at, size)
+    counted(at, 8, proc() {
+        x.load(RAX, t, 0)
+        x.load(RDX, second, 0)
+        x.alu_rr(XOR, RAX, RDX)
+        x.alu_rr(AND, RAX, OVER)
+        x.alu_rr(XOR, RAX, RDX)
+        x.store(RDI, 0, RAX)
+        for r in [t, second, RDI] { x.lea(r, r, 8) }
+    })
+    asm.leave(0, true)
+}
+
+# `body`, until `r` has gone down to 0 by `step`.
+proc counted(r: Int, step: Int, body: Proc) {
+    alloc top := x.new_label()
+    x.bind(top)
+    body()
+    x.alu_ri(SUB, r, step)
+    x.jcc(NE, top)
+}
+
+# ---- Sums and differences --------------------------------------------------
+
+# r := a + b modulo n
+proc plus(k: Int) {
+    begin_kernel()
+    for j in 0..k {
+        alloc r := k == 4 ? T[j] : RAX
+        x.load(r, RSI, 8 * j)
+        if j == 0 { sum_m(r, RCX, 8 * j) } else { sum_on_m(r, RCX, 8 * j) }
+        if k > 4 { x.store(N, word(k, j), r) }
+    }
+    carry_in_top()
+    reduced(k)
+    asm.leave(0, true)
+}
+
+# TOP := the carry
+proc carry_in_top() {
+    if on_arm { three(0x9A000000, arm.REGS[TOP], ZERO, ZERO) } else {
+        x.alu_rr(SBB, TOP, TOP)
+        x.alu_ri(AND, TOP, 1)
+    }
+}
+
+# r := a - b modulo n
+proc minus(k: Int) {
+    begin_kernel()
+    for j in 0..k {
+        alloc r := k == 4 ? T[j] : RAX
+        x.load(r, RSI, 8 * j)
+        if j == 0 { less_m(r, RCX, 8 * j) } else { less_on_m(r, RCX, 8 * j) }
+        if k > 4 { x.store(N, word(k, j), r) }
+    }
+    below(RDX)
+    # n again if it went below 0, else nothing
+    alloc s := [RSI, RCX, BY, OVER]
+    for j in 0..k {
+        alloc r := k == 4 ? s[j] : RAX
+        x.load(r, N, 8 * j)
+        x.alu_rr(AND, r, RDX)
+        if k > 4 { x.store(N, other(k, j), r) }
+    }
+    for j in 0..k {
+        alloc r := k == 4 ? T[j] : RAX
+        if k == 4 {
+            if j == 0 { sum(r, s[j]) } else { sum_on(r, s[j]) }
+        } else {
+            x.load(r, N, word(k, j))
+            if j == 0 { sum_m(r, N, other(k, j)) } else { sum_on_m(r, N, other(k, j)) }
+        }
+        x.store(RDI, 8 * j, r)
+    }
+    asm.leave(0, true)
+}
+
+# ---- What native-x64.omg asks for ------------------------------------------
+
+proc both(p: Proc, k: Int := 0): [Proc] {
+    alloc made := k == 0 ? p : proc() { p(k) }
+    return [made, made]
+}
+
+alloc KERNELS := {
+    __times_4: both(product, 4), __times_6: both(product, 6), __times_9: both(product, 9), __times_any: both(product_of_any),
+    __plus_4: both(plus, 4), __plus_6: both(plus, 6), __plus_9: both(plus, 9),
+    __minus_4: both(minus, 4), __minus_6: both(minus, 6), __minus_9: both(minus, 9)
+}

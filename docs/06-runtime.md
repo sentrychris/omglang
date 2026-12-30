@@ -25,6 +25,7 @@ Windows, and then the C runtime in detail.
 | `float.omg`    | ~780  | Floats to text and back, exactly, using its own big-number arithmetic |
 | `builtins.omg` | ~3710 | Every builtin, one `bi_` proc each, and the table `call_builtin` uses |
 | `ciphers.omg`  | ~830 | What `std/crypto` stands on: `_omg_digest` and `_omg_cipher`, around the loops that `backends/digests.omg` and `backends/ciphers.omg` write ([ADR 123](adr/0123-secrets-in-constant-steps.md)) |
+| `numbers.omg`  | ~310 | Arithmetic modulo large numbers for public keys: `_omg_numbers`, a small machine that runs rows of steps, around the loops of `backends/numbers.omg` |
 | `linux.omg`    | ~2790 | The `os_*` procs on Linux system calls, a window by speaking X11 to the display's socket, and sound by speaking to the sound server's |
 | `windows.omg`  | ~1850 | The same `os_*` procs on `kernel32.dll` and `ws2_32.dll`, a window through `user32.dll` and `gdi32.dll`, and sound through `winmm.dll` |
 | `macos.omg`    | ~700  | What `linux.omg` asks of the system, on macOS: a proc for each system call, on the functions of `libSystem` |

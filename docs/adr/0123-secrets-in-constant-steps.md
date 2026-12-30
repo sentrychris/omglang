@@ -14,15 +14,22 @@ Processors have instructions for all of this, which OMG has no words for.
 
 ## Decision
 
-**Two builtins do the inner loops**, on byte lists, where the bytes are:
+**Three builtins do the inner loops**, on byte lists, where the bytes are:
 
     _omg_digest(what, state, data, from, count)     # whole blocks of MD5, SHA-1, SHA-2, and the turns of PBKDF2
     _omg_cipher(what, context, data, from, count)   # AES in its modes, GCM, ChaCha20, Poly1305
+    _omg_numbers(what, context, data, from, count)  # rows of steps with numbers modulo a large one, for public keys
 
 `what` is a number, `state` and `context` are byte lists that the library makes, copies and forgets like any other. The
 first 32 bytes of a context have a meaning for the library (the number that is counted up, the block before or the tag);
 the rest belongs to the runtime. [`runtime/x64/ciphers.omg`](../../src/runtime/x64/ciphers.omg) says what each number does. All that
 is a decision (which nonce, how long, what an error is) stays in `std/crypto`, in OMG.
+
+`_omg_numbers` is a small machine: a modulus of 256 to 8,192 bits, up to 256 registers, and seven steps of four bytes each (times,
+squared n times, plus, minus, change places if, take one of sixteen, take if). What X25519, a curve or RSA computes is such
+a row, written down by the library, and is done in one call. So the formulas of a curve stay in OMG, where they can be read beside
+the papers they come from, and only the products are in four runtimes. A bit of a secret is a byte in a step
+that says whether or which, never which step comes next.
 
 **They are private.** Their names begin with `_omg_` and stand in `cc_private_builtins` of `compiler.omg`. No manual, hint
 or editor knows them, and they may change with every version. The compiler does not forbid them elsewhere, since the tests
@@ -58,6 +65,7 @@ that a tag was wrong.
 - *Calling OpenSSL.* It would be quicker by some percent, but then programs need a library that Windows and small
   systems do not have, and OMG OS neither.
 - *Builtins that everybody can call*, `sha256(b)` and the like. Each would stay for ever, and there would be thirty.
+- *A builtin for each curve.* Four curves and RSA in three languages, for a few microseconds.
 - *Only making OMG faster.* Even perfect code from OMG would not have the processor's instructions, and could not
   promise that a compiler leaves the steps as they are written.
 - *Tables for AES, with all of them read each time.* That costs more than working in bits.
@@ -67,10 +75,9 @@ that a tag was wrong.
 
 - The four runtimes have each algorithm once: a fault in one is found by the others and by the comparison with
   OpenSSL (`tests/library/crypto.sh`), and what the standards print is in `tests/conformance/digests.omg`, `ciphers.omg` and
-  `chacha.omg`.
+  `chacha.omg`; `numbers_private.omg` has sums that Python found as well.
 - The C runtime promises less: its source has no jump on a secret, but a C compiler may make one. A JavaScript engine
   may do anything. The comment of `std/crypto` says so.
 - **Nobody outside of this project has reviewed it.** That stays the first thing to be done about cryptography
   ([`production.md`](../production.md)).
 - The programs in `tools/` can throw away their own AES, SHA and PBKDF2, one after the other.
-- Public keys (X25519, Ed25519, P-256, RSA) are still computed in OMG.
