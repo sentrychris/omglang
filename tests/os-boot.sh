@@ -4244,7 +4244,7 @@ done
 osb_wait '^\[TERM\] folder: over' 1
 osb_stop
 assert_eq "a phone as a folder for all programs: opened, opened again at once, and pulled out" \
-"true 0 /net/OMG_Phone [Internal shared storage, SD card]
+"true 0 /net/OMG_Phone [\"Internal shared storage\", \"SD card\"]
 closed 0 , still there false
 again 0 /net/OMG_Phone true
 from OMG OS, in use 1, still there true
