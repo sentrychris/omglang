@@ -19,6 +19,7 @@ import "rules.omg" as rules
 import "sense.omg" as sense
 
 alloc SIZE := 256                      # lines in a piece
+alloc STEP := 32                       # after so many lines what is open is kept, where somebody has asked
 
 alloc LINE := 0
 alloc FROM := 1
@@ -37,14 +38,29 @@ class Brackets {
         self.wb := wb
         self.m := m
         self.pieces := []              # [lines, brackets with lines from the beginning of the piece, or none]
+        self.tints := {}               # sign, or two of them -> do they have a colour?
         self.signs := {}               # language -> [Rules, {text: [sign, closes]}]
+        self.lines := {}               # line -> its brackets, as far as somebody has asked,
+        self.stacks := {}              # and line // STEP -> what is open where it begins
+        self.serial := 0               # another one when something may be different
         self.cut_all()
         m.on_change.on(proc(e) { self.changed(e.changes) })
-        if m.tokens != none and (m.tokens.on_change ?? none) != none { m.tokens.on_change.on(proc(lines) { self.forget(lines) }) }
+        m.on_state.on(proc(what) { if what == "tokens" or what == "language" { self.watch_tokens() } })
+        self.watch_tokens()
     }
+    # Whoever knows what the parts of the lines are can come later than the text, and be another one after a change of the language.
+    proc watch_tokens() {
+        if self.stop != none { self.stop() }
+        self.stop := none
+        alloc t := self.m.tokens
+        if t != none and (t.on_change ?? none) != none { self.stop := t.on_change.on(proc(lines) { self.forget(lines) }) }
+        return self.forget(none)
+    }
+    alloc stop := none
     proc cut_all() {
         alloc n := self.m.line_count()
         self.pieces := []
+        self.gone(0, true)
         loop n > 0 {
             append(self.pieces, [n < SIZE * 3 // 2 ? n : SIZE, none])
             n -= n < SIZE * 3 // 2 ? n : SIZE
@@ -61,6 +77,13 @@ class Brackets {
         alloc n := length(self.pieces)
         return [n - 1, at - self.pieces[n - 1][0]]
     }
+    # Nothing is known any more of line `first`, and of those behind it, or only of what is open there.
+    proc gone(first: Int, moved: Bool) {
+        self.serial += 1
+        for at in dict_keys(self.stacks) { if int(at) * STEP > first { dict_delete(self.stacks, at) } }
+        if moved { for line in dict_keys(self.lines) { if int(line) >= first { dict_delete(self.lines, line) } } }
+        return none
+    }
     proc changed(changes: [Dict]) {
         if length(changes) > 200 { return self.cut_all() }
         for c in changes {
@@ -68,6 +91,9 @@ class Brackets {
             alloc [a, at] := self.piece_of(r[0])
             alloc [b, bt] := r[2] == r[0] ? [a, at] : self.piece_of(r[2])
             alloc lines := bt + self.pieces[b][0] - at + c.lines - (r[2] - r[0])
+            alloc same := r[2] - r[0] == c.lines
+            self.gone(r[0], not same)
+            if same { for k in r[0]..=r[2] { if has_key(self.lines, k) { dict_delete(self.lines, k) } } }
             alloc new := []
             loop lines > SIZE * 2 {
                 append(new, [SIZE, none])
@@ -80,6 +106,11 @@ class Brackets {
     }
     # The colours of these lines have changed ([first, last], none for all): what was a bracket is in a comment now
     proc forget(lines) {
+        if lines == none or lines[1] - lines[0] > 200 { self.gone(lines == none ? 0 : lines[0], true) } else {
+            self.gone(lines[0], false)
+            for k in lines[0]..=lines[1] { if has_key(self.lines, k) { dict_delete(self.lines, k) } }
+        }
+        if lines == none { self.lines := {} }
         alloc at := 0
         for p in self.pieces {
             if lines == none or at <= lines[1] and lines[0] < at + p[0] { p[1] := none }
@@ -95,10 +126,23 @@ class Brackets {
         for s, how in r.signs { by[s] := [language + ":" + s, how.opens ? none : [language + ":" + o for o in how.with]] }
         one := [r, by]
         self.signs[language] := one
+        self.tints := {}
         return one
     }
-    # The brackets of a line
+    # The brackets of a line, kept: whoever wants to change them takes others
+    proc of_line(line: Int): List {
+        alloc known := self.lines[line] ?? none
+        if known != none { return known }
+        if length(self.lines) > 8000 { self.lines := {} }
+        known := self.find_in(line, [])
+        self.lines[line] := known
+        return known
+    }
     proc in_line(line: Int, out: List) {
+        for x in self.of_line(line) { append(out, x) }
+        return out
+    }
+    proc find_in(line: Int, out: List) {
         alloc b := self.m.line(line)
         if length(b) == 0 { return out }
         alloc from := 0
@@ -124,7 +168,7 @@ class Brackets {
         alloc p := self.pieces[i]
         if p[1] != none { return p[1] }
         alloc out := []
-        for line in first..(first + p[0]) { self.in_line(line, out) }
+        for line in first..(first + p[0]) { self.find_in(line, out) }
         # pairs are taken out as long as nothing in between could close something further out
         alloc rest := []
         alloc sure := 0                # how many at the end of `rest` are open ones
@@ -167,15 +211,57 @@ class Brackets {
     proc moved(x: List, by: Int): List { return [x[LINE] + by, x[FROM], x[TO], x[SIGN], x[CLOSES]] }
     # The open ones before a place: those that begin before it, or end there (`at_end`: that end at it do not count)
     proc open_at(line: Int): List {
-        alloc stack := []
+        alloc step := line // STEP
+        alloc stack := self.stacks[step] ?? none
+        alloc from := step * STEP
+        if stack == none {
+            stack := []
+            alloc at := 0
+            # from the nearest place before it that is known
+            for k in 1..=SIZE // STEP {
+                if has_key(self.stacks, step - k) {
+                    stack := self.stacks[step - k][:]
+                    at := (step - k) * STEP
+                    break
+                }
+            }
+            if at == 0 {
+                for i, p in self.pieces {
+                    if at + p[0] > from { break }
+                    for x in self.rest_of(i, at) { self.add(stack, self.moved(x, at), none, none) }
+                    at += p[0]
+                }
+            }
+            for l in at..from { for y in self.of_line(l) { self.add(stack, y, none, none) } }
+            if length(self.stacks) > 2000 { self.stacks := {} }
+            self.stacks[step] := stack[:]
+        } else { stack := stack[:] }
+        for l2 in from..line { for y2 in self.of_line(l2) { self.add(stack, y2, none, none) } }
+        return stack
+    }
+    # Can what is open at a line be said at once? In a long text that has just been opened the pieces before it are not all known.
+    proc is_ready(line: Int): Bool {
         alloc at := 0
-        for i, p in self.pieces {
-            if at + p[0] > line { break }
-            for x in self.rest_of(i, at) { self.add(stack, self.moved(x, at), none, none) }
+        alloc new := 0
+        for p in self.pieces {
+            if at > line { break }
+            if p[1] == none { new += 1 }
             at += p[0]
         }
-        for l in at..line { for y in self.in_line(l, []) { self.add(stack, y, none, none) } }
-        return stack
+        return new < 12
+    }
+    # Look at pieces that are not known yet for some milliseconds; true: there are none any more.
+    proc work(ms: Int): Bool {
+        alloc end := clock_ms() + ms
+        alloc at := 0
+        for i, p in self.pieces {
+            if p[1] == none {
+                if clock_ms() >= end { return false }
+                self.rest_of(i, at)
+            }
+            at += p[0]
+        }
+        return true
     }
     proc go_on(stack: List, line: Int, on, wrong) {
         alloc [i, at] := self.piece_of(line)
@@ -211,14 +297,21 @@ class Brackets {
         return best
     }
     proc around(p: [Int]): List? {
+        alloc stack := self.open_at(p[0])
+        alloc rest := []
+        for x in self.of_line(p[0]) {
+            if x[CLOSES] == none ? x[FROM] < p[1] : x[TO] <= p[1] { self.add(stack, x, none, none) } else { append(rest, x) }
+        }
+        # the first of those that are open here to be closed
+        alloc n := length(stack)
+        if n == 0 { return none }
         alloc best := none
-        self.go_on(self.open_at(p[0]), p[0], proc(open, close, k) {
-            if is_before([open[LINE], open[FROM]], p) and is_before(p, [close[LINE], close[TO]]) {
-                best := [range_of(open), range_of(close)]
-                return true
-            }
-            return false
-        }, none)
+        proc on(open, close, k) {
+            if k < n { best := [range_of(open), range_of(close)] }
+            return k < n
+        }
+        for y in rest { if self.add(stack, y, on, none) { return best } }
+        self.go_on(stack, p[0] + 1, on, none)
         return best
     }
     # All pairs around a place, the innermost first
@@ -383,7 +476,20 @@ class Brackets {
         for mark2 in out { if mark2.opens and mark2.other == none { mark2.wrong := true } }
         return out
     }
+    # Does this pair have a colour?
+    proc colors(open: List, close: List): Bool {
+        alloc key := open[SIGN] + " " + close[SIGN]
+        if not has_key(self.tints, key) {
+            alloc [a, b] := [open[SIGN], close[SIGN]]
+            self.tints[key] := a[str_find(a, ":") + 1:] in self.signs_of(b[:str_find(b, ":")])[0].signs[b[str_find(b, ":") + 1:]].colored
+        }
+        return self.tints[key]
+    }
     proc is_colored(x: List): Bool {
+        if not has_key(self.tints, x[SIGN]) { self.tints[x[SIGN]] := self.can_color(x) }
+        return self.tints[x[SIGN]]
+    }
+    proc can_color(x: List): Bool {
         alloc s := x[SIGN]
         alloc at := str_find(s, ":")
         alloc r := self.signs_of(s[:at])[0]
