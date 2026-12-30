@@ -1,7 +1,6 @@
 # 76. Programs do several things at once with tasks, which are switched where they wait
 
-2026-12-29. Accepted. Built in all back ends and in the interpreter; what `omg --check` is to say about the builtins below is not. The
-figures are from the prototype.
+2026-12-29. Accepted. Built in all back ends and in the interpreter. The figures are from the prototype.
 
 ## Context
 
@@ -96,7 +95,7 @@ between them.
 
 **Underneath is one mechanism, coroutines,** which generators (decision 84) use as well.
 Builtins: `co_make(proc)`, `co_run(c)`, `co_fail(c, error)`, `co_value(c[, more])`, `co_rest(value)`, `co_wait(until)`,
-`co_ready(ms)`. They belong to the runtime and `std/`, are not promised, and `omg --check` says so where a program uses them. The value is a proc (`type_of` 7) that equals only itself and cannot be written as bytes or JSON.
+`co_ready(ms)`. They belong to the runtime and `std/`, and are not promised to programs. The value is a proc (`type_of` 7) that equals only itself and cannot be written as bytes or JSON.
 The loop, timers, groups and channels are OMG, in `std/tasks`, once for all back ends. How each back end does it, and
 the answers to what was asked about it: [tasks, from the inside](../engineering/2026-12-29-tasks.md).
 
@@ -130,7 +129,7 @@ gets one comparison in each builtin that waits.
 ## Consequences
 
 - **Can break a program** that raises a `CancelledError` of its own and takes it with an `except` without kinds: it
-  goes on to the next one that names it. `omg --check` names each `raise("CancelledError", ...)` outside of `std/`.
+  goes on to the next one that names it.
 - A proc that waits looks like any other. Each one in `std/` says so in its comment.
 - A task can call 20,000 procs deep, the program itself 1,300,000. Beyond that is the RuntimeError of today.
 - C and JavaScript need more work for it than machine code: JavaScript gets the procs that can wait twice, in programs
