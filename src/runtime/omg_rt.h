@@ -3731,6 +3731,7 @@ static void omg_gcm_tag(uint8_t *c, int64_t count) {
     memcpy(work, c + OMG_CTX_COUNT, 16);
     omg_aes_blocks(c, work, 1, 0);
     omg_xor_bytes(c + OMG_CTX_CHAIN, work, 16);
+    omg_wipe(work, sizeof work);
 }
 
 /* ChaCha20 and Poly1305 (RFC 8439). In the context: the key, how many bytes were only proved,
