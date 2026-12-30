@@ -86,6 +86,7 @@ alloc _NEW_CALLS := ["changes64", "error_offset", "txn_state", "db_filename"]
 
 import "std/str" as str
 import "std/tasks" as tasks
+import "std/tasks/turns" as turns
 
 alloc _databases := 0                   # so many were opened
 
@@ -327,10 +328,7 @@ class Database {
         self._timeout := 0
         self._waits := 0           # so long SQLite itself waits for other programs
         _databases += 1
-        self._name := f"std/sqlite {_databases}"
-        self._turns := 0           # so many transactions are open, one in the other
-        self._line := []           # what waits for its turn: {level, takes, told, has}
-        self._told := 0            # so many of them may go on and have not yet
+        self._turns := turns.Turns(f"std/sqlite {_databases}", 0)      # whose transaction it is
         self._library := has_key(options, "library") ? options.library : none
         self._readers := []        # its connections for reading, see _source
         self._free := []           # those of them that nobody uses
@@ -358,6 +356,7 @@ class Database {
             # is no reason to wait.)
             try { self.value("PRAGMA schema_version") } except _: DatabaseError.Busy { self.last_error := none }
             self._timeout := has_key(options, "timeout_ms") ? options.timeout_ms : 5000
+            self._turns.ms := self._timeout
             self.read_only := ffi_call(calls.db_readonly, "i32:ptr,str", [at, "main"]) == 1
             alloc keys := not has_key(options, "foreign_keys") or options.foreign_keys
             self.run("PRAGMA foreign_keys = " + (keys ? "ON" : "OFF"))
@@ -727,7 +726,7 @@ class Database {
         self._new := {}
         self._old := {}
         if self._copied or getpid() != self._pid { return none }
-        for one in self._line { one.told.send(true) }
+        self._turns.end()
         for one in self._readers { one.close() }
         self._readers := []
         self._free := []
@@ -773,7 +772,7 @@ class Statement {
 
     proc _read(values, how) {
         alloc db := self._db
-        if db._turns > 0 and self._it.at != 0 and not self._it.closed {
+        if db._turns.open > 0 and self._it.at != 0 and not self._it.closed {
             alloc from := _source(db, self.sql, false)
             if from != none { return _read_from(db, from, self.sql, values, how) }
         }
@@ -861,68 +860,14 @@ class Statement {
 #   large      it holds a large value
 
 # --- Tasks ----------------------------------------------------------------------
-#
-# A connection has one transaction at a time, and all tasks of a program share the connection. So
-# a transaction has the turn while it lasts, and what other tasks want waits in a line. A
-# transaction in a transaction has a turn in that one: of two tasks that work in the same transaction
-# only one at a time can have an inner one.
-#
-# Tasks of a group that is opened in a transaction belong to it: tasks.value_of says for each task in
-# how many of the open turns it is. If in all, it can go on.
-
-# Wait until this task can go on. `takes`: it has the turn from then on.
-proc _wait_for_turn(db, takes) {
-    alloc level := tasks.value_of(db._name, 0)
-    if level == db._turns and (not takes or db._told == 0) {
-        if takes { db._turns += 1 }
-        return none
-    }
-    alloc one := {level: level, takes: takes, told: tasks.Channel(1), has: false, gone: false}
-    append(db._line, one)
-    alloc goes_on := false
-    try {
-        tasks.within(db._timeout, proc() { one.told.receive() })
-        goes_on := true
-    } except _: TimeoutError {
-        goes_on := one.has
-    } finally {
-        if not one.has {
-            one.gone := true
-            db._line := [other for other in db._line if not other.gone]
-        } elif not takes { db._told -= 1 } elif not goes_on { db._turns -= 1 }
-        _next_turn(db)
-    }
-    if not goes_on { _fail_with(db, 5, "another task of this program is in a transaction, which did not end in time", none, none, none) }
-}
-
-# Who is next? Those that only have a statement to run go on all at once, up to the first that wants
-# the turn. It gets it when they have run.
-proc _next_turn(db) {
-    alloc i := 0
-    loop i < length(db._line) {
-        alloc one := db._line[i]
-        if one.level != db._turns {
-            i += 1
-            continue
-        }
-        if one.takes and db._told > 0 { return none }
-        db._line := db._line[:i] + db._line[i + 1:]
-        one.has := true
-        if one.takes { db._turns += 1 } else { db._told += 1 }
-        one.told.send(true)
-        if one.takes { return none }
-    }
-}
 
 # Do `work` while no other task uses the database.
 proc _alone(db, work) {
     _open_for(db)
-    _wait_for_turn(db, true)
-    try { return tasks.with_value(db._name, db._turns, work) } finally {
-        db._turns -= 1
-        _next_turn(db)
-    }
+    return db._turns.alone(work, proc() { _too_long(db) })
 }
+
+proc _too_long(db) { _fail_with(db, 5, "another task of this program is in a transaction, which did not end in time", none, none, none) }
 
 # SQLite says at once that another program is writing, when a task asks. Then that task sleeps and
 # asks again, and the others go on meanwhile.
@@ -954,8 +899,8 @@ class _Nap {
 # Can the database be used, by this task and now?
 proc _ready(db) {
     _open_for(db)
-    if db._turns > 0 {
-        _wait_for_turn(db, false)
+    if db._turns.open > 0 {
+        if not db._turns.wait(false) { _too_long(db) }
         _open_for(db)
     }
     alloc wanted := tasks.current() == none ? db._timeout : 0
@@ -990,9 +935,9 @@ proc _source(db, sql, long) {
     # What is not in order, _ready says.
     if db._at == 0 or db._copied or not db._alike or db._lost != none or getpid() != db._pid { return none }
     # In a transaction of its own it has to see what was written there.
-    if tasks.value_of(db._name, 0) > 0 { return none }
+    if db._turns.level() > 0 { return none }
     alloc calls := db._calls
-    if db._turns == 0 and (not long or ffi_call(calls.get_autocommit, "i32:ptr", [db._at]) == 0) { return none }
+    if db._turns.open == 0 and (not long or ffi_call(calls.get_autocommit, "i32:ptr", [db._at]) == 0) { return none }
     alloc free := length(db._free)
     # What such a connection has read before, it can read again.
     if (free == 0 or not has_key(db._free[free - 1]._new, sql)) and not _only_reads(sql) { return none }
@@ -1075,7 +1020,7 @@ proc _answer(db, it, values, how) {
 
 # `how`: 0 is query(), 1 rows(), 2 one(), 3 value().
 proc _read(db, sql, values, how) {
-    if db._turns > 0 {
+    if db._turns.open > 0 {
         alloc from := _source(db, sql, false)
         if from != none { return _read_from(db, from, sql, values, how) }
     }
@@ -1463,7 +1408,7 @@ proc _each(db, it, values, work) {
     _bind(db, it, values)
     alloc more := _begin(db, it)
     if more { _name_columns(db, it) }
-    if tasks.current() != none and not db._reads and tasks.value_of(db._name, 0) == 0 {
+    if tasks.current() != none and not db._reads and db._turns.level() == 0 {
         # `work` may wait, and until the last row the file is locked for those that write. Two programs
         # and a task that wants to write can then wait for each other. So a list that is not long is read before.
         alloc rows := []
@@ -1501,7 +1446,7 @@ proc _changes(db) {
 # for good, one by one. In a task: did somebody begin one without it, into which all other
 # tasks would write?
 proc _look_for_end(db) {
-    if db._turns == 0 and tasks.current() != none and ffi_call(db._calls.get_autocommit, "i32:ptr", [db._at]) == 0 {
+    if db._turns.open == 0 and tasks.current() != none and ffi_call(db._calls.get_autocommit, "i32:ptr", [db._at]) == 0 {
         db.run("ROLLBACK")
         raise("ValueError", "sqlite: BEGIN in a task, and others would write into that transaction. transaction() is for this")
     }
