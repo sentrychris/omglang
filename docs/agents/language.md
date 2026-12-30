@@ -498,7 +498,8 @@ emit [g.next(), g.next(), g.next(), g.next("over")]     # [0, 2, none, "over"]
 - `g.next()` gives `none` when there is none left, `g.next(v)` gives `v`; `g.close()` ends
   it. One that is not gone through to its end by a loop and not closed is given back
   without its `finally`.
-- As a type: `Generator`, which `is` knows too. `length(g)`, `g[0]` and destructuring do not work on it.
+- As a type: `Generator`, which `is` knows too, or `Generator<Int>` for one that yields Ints. That is a promise like the items of a
+  `[Int]`: only `omg --check` compares it with what stands behind `yield`. `length(g)`, `g[0]` and destructuring do not work on it.
 - `yield` is a word only at the beginning of a statement with a value behind
   it in the same line. In a file that declares something called `yield`, `yield (x)`,
   `yield [x]`, `yield -x` and `yield +x` go on with that name.

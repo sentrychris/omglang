@@ -587,10 +587,13 @@ class Tree {
 emit [*Tree(2, Tree(1), Tree(3))]       # [1, 2, 3]
 ```
 
-As a type it is written `Generator`: `proc countdown(n: Int): Generator`. `yield`
-is a word only at the beginning of a statement, with a value behind it. A value
-from a generator costs about 100 ns. Of a list that is there anyway, a loop
-over the list is much faster. The
+As a type it is written `Generator`, or `Generator<Int>` to say what it yields:
+`proc countdown(n: Int): Generator<Int>`. `omg --check` holds the `yield`s to that,
+and knows it in the loop.
+
+`yield` is a word only at the beginning of a statement, with a value behind it.
+A value from a generator costs about 100 ns. Of a list that is there anyway, a
+loop over the list is much faster. The
 [decision record](adr/0084-generators.md) says why it is this way.
 
 ## Classes & inheritance

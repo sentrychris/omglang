@@ -75,8 +75,9 @@ Comprehensions and `[*g]` make a list of the values first, so they do not end wi
 after the other, stops at the first that is equal and ends the generator. `g[0]` and
 destructuring do not work: put it into a list.
 
-**Types.** `proc pieces(path: String): Generator`. `omg --check` follows what is yielded to the variable of the loop. With type
-parameters (ADR 75, step 4) one can write `Generator<Bytes>`.
+**Types.** `proc pieces(path: String): Generator`, or `Generator<Bytes>` to say what it yields (ADR 75). That is a promise like the items
+of a list: nothing looks at it while the program runs. `omg --check` compares it with each `yield`, and follows what is yielded to the
+variable of the loop, to `next()` and into lists, whether it is written or not.
 
 **`yield` is a word only at the beginning of a statement, with a value behind it on the same line.** Before `(`, `[`, `-` and `+` it stays a name in a file that declares
 something called `yield`. Without such a declaration that line was an error before (ADR 95), so no program changes.

@@ -295,6 +295,7 @@ bad_program "types for List"             'alloc x: List<Int> := [1]\n'          
 bad_program "types for Dict"             'alloc x: Dict<Int> := {}\n'             "'Dict' takes no types. A dict whose values are Int is {Int}"
 bad_program "types for a class without parameters" 'class S { }\nalloc x: S<Int> := S()\n' "'S' takes no types, not 1 on line 3"
 bad_program "too many types"             'class S<T> { }\nalloc x: S<Int, Int> := S()\n' "'S' takes one type, not 2 on line 3"
+bad_program "too many types for a generator" 'proc f(): Generator<Int, Int> { yield 1 }\n' "'Generator' takes one type, not 2 on line 2"
 bad_program "too few types"              'type P<A, B> := [A | B]\nproc f(x: {P<Int>}) {}\n' "'P' takes 2 types, not 1 on line 3"
 bad_program "too few types for a parent" 'class P<A, B> { }\nclass Q extends P<Int> { }\n' "'P' takes 2 types, not 1 on line 3"
 bad_program "types behind is"            'class S<T> { }\nemit S() is S<Int>\n'   "so 'is' takes the name alone"

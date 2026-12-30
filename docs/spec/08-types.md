@@ -205,6 +205,12 @@ name := 5                       # TypeError
 
 ```omg
 ;;;omg
+proc up(): Generator<Int> { yield "not tested either" }
+emit up().next()                # not tested either
+```
+
+```omg
+;;;omg
 class Box<T> { }
 alloc b: Box<Int, Int> := Box()         # SyntaxError
 ```

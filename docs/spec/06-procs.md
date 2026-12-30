@@ -118,7 +118,7 @@ alloc ten := adder(10)
 emit [five(1), ten(1)]          # [6, 11]
 ```
 
-**[procs.generator]** A proc with a `yield` in its own block, wherever that stands in it, is a generator proc. A call gives values to its parameters and tests their types, and carries out nothing of the block. It gives a new object of the class `Generator`, which every file knows without an import; a name that the program declares comes first.
+**[procs.generator]** A proc with a `yield` in its own block, wherever that stands in it, is a generator proc. A call gives values to its parameters and tests their types, and carries out nothing of the block. It gives a new object of the class `Generator`, which every file knows without an import; a name that the program declares comes first. The class has one type parameter, [what is yielded](08-types.md): `Generator<Int>`.
 
 ```omg
 ;;;omg

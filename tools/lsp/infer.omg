@@ -12,7 +12,7 @@
 #     proc      sym                     class     members (of analysis.omg)
 #     module    file                    instance  members
 #     dict      fields, frozen, open    type      type ("int", "string", ...)
-#     generator sym (the proc with the `yield`)
+#     generator sym (the proc with the `yield`, or none), of (what it yields if that is written: [chunk, type, given], or none)
 #
 # An instance, a proc and what a name stands for can have `given`: what the type parameters of
 # the class or the proc stand for there, {name: [chunk, type, given]}, as in `alloc s: Stack<Dog>`.
@@ -80,7 +80,8 @@ proc is_type(v: Dict?, type: String): Bool { return v != none and v.k == "type" 
 proc same_shape(a: Dict, b: Dict): Bool {
     if a.k != b.k { return false }
     if a.k == "type" { return a.type == b.type }
-    if a.k == "proc" or a.k == "generator" { return a.sym.id == b.sym.id }
+    if a.k == "proc" { return a.sym.id == b.sym.id }
+    if a.k == "generator" { return a.sym != none and b.sym != none and a.sym.id == b.sym.id }
     if a.k == "module" { return a.file.path == b.file.path }
     if a.k == "class" or a.k == "instance" { return a.members.sym.id == b.members.sym.id }
     return true
@@ -508,6 +509,21 @@ class Inference {
                 alloc v := typ == none and part[3] == "List" and e[0] == "list" ? self.first_of(chunk, e[3], depth + 1) : none
                 if typ != none { out[one] := typ } elif v != none { out[one] := [none, v, none] }
             }
+            if part[4] != none and part[8] != none {
+                # `Generator<T>`, or `Stack<T>` for an object of this very class.
+                alloc v := self.value(chunk, e, depth + 1)
+                alloc name := part[4][0] == "dot" ? part[4][4][3] : part[4][3]
+                alloc its := v != none and v.k == "instance" and v.members.sym.name == name ? [has_key(given_of(v), p[3]) ? given_of(v)[p[3]] : none for p in tree.type_params_of(v.members.node)] : []
+                if v != none and v.k == "generator" {
+                    alloc each := v.of == none ? self.handed_out(v, depth + 1) : none
+                    its := [each == none ? v.of : [none, each, none]]
+                }
+                for k, stands in its {
+                    one := k < length(part[8]) ? lone_param(part[8][k], params) : none
+                    if one != none and stands != none and not has_key(out, one) { out[one] := stands }
+                }
+                continue
+            }
             one := part[7] == none ? none : lone_param(part[7][1], params)
             if one != none and not has_key(out, one) {
                 alloc v := self.value(chunk, e, depth + 1)
@@ -549,7 +565,7 @@ class Inference {
         }
         if sym.which < 0 and over != none and over.k == "dict" { return typed("string") }
         if is_type(over, "string") { return typed("string") }
-        if over != none and over.k == "generator" { return self.yielded(over.sym, depth + 1) }
+        if over != none and over.k == "generator" { return self.handed_out(over, depth) }
         if iter[0] == "range" { return typed("int") }
         return iter[0] == "list" ? self.first_of(chunk, iter[3], depth) : none
     }
@@ -577,6 +593,9 @@ class Inference {
             return v != none and v.k == "type" and (optional or several) ? none : v
         }
         if cls != none {
+            if cls[0] == "id" and cls[3] == "Generator" and self.symbol(chunk, cls) == none {
+                return {k: "generator", sym: none, of: args != none and length(args) == 1 ? [chunk, args[0], given] : none}
+            }
             alloc v := self.value(chunk, cls, depth + 1)
             return v != none and v.k == "class" ? {k: "instance", members: v.members, given: handed(tree.type_params_of(v.members.node), args, chunk, given)} : none
         }
@@ -747,6 +766,13 @@ class Inference {
                 }
                 return type == none or type in ["any", "never", "none", "number"] ? none : typed(type)
             }
+        } elif callee[0] == "dot" and callee[4][3] == "next" {
+            alloc from := self.value(chunk, callee[3], depth + 1)
+            if from != none and from.k == "generator" {
+                # Or none, when there is none left.
+                alloc v := self.handed_out(from, depth)
+                return v != none and v.k == "type" ? none : v
+            }
         }
         alloc v := self.value(chunk, callee, depth + 1)
         if v == none { return none }
@@ -796,7 +822,12 @@ class Inference {
         return numbers ? typed("float") : none
     }
 
-    # What a generator yields, if all of it is of one kind.
+    # What a loop over a generator gets.
+    proc handed_out(v: Dict, depth: Int): Dict? {
+        if v.of != none { return self.value_of_type(v.of[0], v.of[1], depth + 1, v.of[2]) }
+        return v.sym == none ? none : self.yielded(v.sym, depth + 1)
+    }
+    # What a proc yields, if all of it is of one kind.
     proc yielded(sym, depth: Int): Dict? {
         if depth > DEEPEST { return none }
         alloc all := []
@@ -815,7 +846,10 @@ class Inference {
     proc result(sym, depth: Int, given := {}): Dict? {
         if length(given) > 0 and depth <= DEEPEST {
             alloc t := tree.result_of(sym.node)
-            if true in [tree.names_it(t, name) for name in given] { return self.value_of_type(sym.chunk, t, depth + 1, given) }
+            if true in [tree.names_it(t, name) for name in given] {
+                alloc v := self.value_of_type(sym.chunk, t, depth + 1, given)
+                return v != none and v.k == "generator" ? {**v, sym: sym} : v
+            }
         }
         if sym.gives != none { return sym.gives[0] }
         if depth > DEEPEST or not (sym.node[0] in ["func", "anon_func", "method"]) { return none }
@@ -844,7 +878,8 @@ class Inference {
             alloc body := tree.body_of(sym.node)[3]
             returns(body, all, "yield")
             if length(all) > 0 {
-                sym.gives := [{k: "generator", sym: sym}]
+                alloc said := self.value_of_type(sym.chunk, tree.result_of(sym.node), 1)
+                sym.gives := [{k: "generator", sym: sym, of: said != none and said.k == "generator" ? said.of : none}]
                 append(self.known, sym)
                 self.cut := before
                 return sym.gives[0]

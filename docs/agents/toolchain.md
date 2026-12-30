@@ -211,6 +211,9 @@ For an object that is made, `made_with` does the same with what its `init` gets.
 make it `T_NOTHING`, a method may fill the object from a file. A list or an object that is made just there has in
 `[6]` what is in it (`known_items`), and `join` drops that as soon as a variable holds it.
 
+`Generator<T>` is a class that no file declares: `GENERATOR` in there holds it as a few lines of OMG, which are read
+beside the program when it has a `yield` or names the type. What stands behind `yield` is joined in the proc (`yields`).
+
 It reports only what cannot be right: two types with nothing in common.
 Where nothing is known the mask is `ALL`, which has something in common
 with everything. So a change there must keep to one rule: when in doubt,

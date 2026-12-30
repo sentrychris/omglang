@@ -293,10 +293,22 @@ proc same_new(a: List, b: List): Bool {
     return same(a, b) and length(a) == length(b) and (length(a) <= 6 or same_new(a[6], b[6]))
 }
 
+# What `*node` puts into a list.
+proc items_put_in(node: List): List {
+    alloc t := quietly(node)
+    if is_a_generator(t) { return items_of(t, node)[0] }
+    return t[K] == 0 ? t : is_list(t) ? known_items(t) : T_ANY
+}
+# What `**node` puts into a dict.
+proc values_put_in(node: List): List {
+    alloc t := quietly(node)
+    return t[K] == 0 ? t : t[K] == DICT ? known_values(t) : T_ANY
+}
+
 # A list or a dict that is written out, of what `quietly` says of its parts.
 proc list_of_parts(node: List): List {
     alloc items := T_NEVER
-    for part in node[1] { items := join_new(items, part[0] == "spread" ? T_ANY : quietly(part)) }
+    for part in node[1] { items := join_new(items, part[0] == "spread" ? items_put_in(part[1]) : quietly(part)) }
     return a_new_list(LIST, items)
 }
 
@@ -305,7 +317,7 @@ proc dict_of_parts(node: List): List {
     alloc plain := plain_dicts
     for pair in node[1] {
         if pair[0] == "spread" { plain := false }
-        values := join_new(values, pair[0] == "spread" ? T_ANY : quietly(pair[1]))
+        values := join_new(values, pair[0] == "spread" ? values_put_in(pair[1]) : quietly(pair[1]))
     }
     return [DICT, plain ? [] : false, false, false, false, "", values]
 }
@@ -637,8 +649,14 @@ proc named(c: List, type: List, declared: Bool, given: Dict): List {
     alloc its := cc.cc_declared_type(node, path)
     if its == false {
         alloc cls := expr(declared and node[0] != "global" ? cc.cc_name_from(node, path) : node)
-        # As Generator, which no file declares.
+        if cls[K] == 0 and rounds == 0 {
+            # A class further down. What is known of its objects comes with the next round.
+            changed := true
+            return [T_NOTHING, false]
+        }
         if cls[S] == false or cls[S].what != "class" { return [T_DICT, true] }
+        # What a generator yields nobody changes, so what a call passes is enough to know it.
+        if c[0] == "of" and has_generators and cls[S].id == the_generator().id { args := [known_or_any(within(a, declared, given)) for a in c[2]] }
         if not declared { fits_bounds(cls[S].params, args, cls[S].name, type) }
         return [[DICT, [applied(cls[S], args)], false, false, false], false]
     }
@@ -858,7 +876,7 @@ proc learn(type: Bool | List, t: List, got: {List}, value: Bool | List) {
     if value != false and (value[0] == "list" and type[2] != false or value[0] == "dict" and type[3] != false) {
         for part in value[1] {
             alloc one := value[0] == "list" ? part : part[1]
-            alloc its := part[0] == "spread" ? T_ANY : quietly(one)
+            alloc its := part[0] != "spread" ? quietly(one) : value[0] == "list" ? items_put_in(part[1]) : values_put_in(part[1])
             learn(value[0] == "list" ? type[2] : type[3], its[K] == 0 ? T_ANY : its, got, part[0] == "spread" ? false : one)
         }
         return none
@@ -1013,17 +1031,15 @@ proc expect(type: List, want: List, what: String, place: List, value: Bool | Lis
     }
     if value != false and value[0] == "list" and want[I] != false {
         for item in value[1] {
-            if item[0] != "spread" {
-                expect_inside(item, want[I], "an item of " + what)
-            }
+            if item[0] == "spread" { expect_tested(items_put_in(item[1]), want[I], "an item of " + what, item[1], false) }
+            else { expect_inside(item, want[I], "an item of " + what) }
         }
         return none
     }
     if value != false and value[0] == "dict" and want[V] != false {
         for pair in value[1] {
-            if pair[0] != "spread" {
-                expect_inside(pair[1], want[V], "a value of " + what)
-            }
+            if pair[0] == "spread" { expect_tested(values_put_in(pair[1]), want[V], "a value of " + what, pair[1], false) }
+            else { expect_inside(pair[1], want[V], "a value of " + what) }
         }
         return none
     }
@@ -1343,6 +1359,31 @@ proc builtin_type(name: String): List {
     return builtin_types[name]
 }
 
+# --- Generators ---
+#
+# A proc with a `yield` in it gives an object of a class that no file declares (ADR 84). This
+# is what its types would be. Behind the parser the proc is `return _omg_generator(proc() { ... })`, and
+# each `yield x` in there a call of _omg_yield.
+alloc GENERATOR := ";;;omg
+class Generator<T> {
+    alloc run := none
+    alloc over := false
+    proc next<U>(otherwise: U := none): T | U { return otherwise }
+    proc close(): None { }
+}"
+alloc GENERATOR_FILE := "Generator"
+alloc has_generators := false      # is there a `yield` in the program, or a type that speaks of them?
+alloc generator_for := false        # what the next one read has to yield, [type, the name of the proc], or false
+
+proc the_generator(): Dict {
+    alloc t := files[GENERATOR_FILE].scope["Generator"].type
+    return t[S]
+}
+
+proc is_a_generator(t: List): Bool {
+    return t[K] == DICT and t[S] == false and t[C] != false and length(t[C]) == 1 and has_key(files, GENERATOR_FILE) and t[C][0].name == "Generator" and t[C][0].id == the_generator().id
+}
+
 # The builtin itself, as in list.map(words, length).
 proc builtin_value(name: String): List {
     if has_key(BUILTINS, name) == false { return [PROC, false, false, false, false] }
@@ -1351,14 +1392,27 @@ proc builtin_value(name: String): List {
 }
 
 proc call_builtin_named(name: String, args: [List], types: [List], place: List): List {
-    if has_key(BUILTINS, name) == false {
-        if name == "_omg_generator" and has_key(operators, "__iter__") == false {
+    if name == "_omg_yield" {
+        if here == false { return T_NONE }
+        # What is known of a list ends here: whoever gets it may store something else into it.
+        alloc now := join(here.yields, types[0][:5])
+        if not same(now, here.yields) {
+            here.yields := now
+            changed := true
+        }
+        if here.yields_to != false { expect_inside(args[0], here.yields_to[0], "what " + here.yields_to[1] + "() yields") }
+        return T_NONE
+    }
+    if name == "_omg_generator" {
+        if has_key(operators, "__iter__") == false {
             # What is only known to be some dict can be a generator from now on (ADR 84).
             operators["__iter__"] := true
             changed := true
         }
-        return T_ANY
+        alloc yields: List := types[0][S].yields
+        return [DICT, [applied(the_generator(), [yields[K] == 0 ? T_ANY : yields])], false, false, false]
     }
+    if has_key(BUILTINS, name) == false { return T_ANY }
     alloc known := builtin_type(name)
     if name == "pow" and length(types) == 2 and (may_ask(types[0], "__pow__") or may_ask(types[1], "__rpow__")) {
         return T_ANY
@@ -1404,7 +1458,8 @@ proc proc_info(name: String, params: [String], sig: Bool | List): Dict {
         return {
             what: "proc", id: numbers, name: name, params: [false for p in params], names: params,
             least: length(params) - length(defaults_of(sig)), count: length(params),
-            result: T_NOTHING, fixed: false, scope: {}, comes_back: false, sig: false, given: {}
+            result: T_NOTHING, fixed: false, scope: {}, comes_back: false, sig: false, given: {},
+            yields: T_NOTHING, yields_to: false
         }
     }
     alloc info := again(make)
@@ -1979,6 +2034,9 @@ proc made_with(c: Dict, up: Dict, args: [List], types: [List]): Dict {
 proc call(node: List): List {
     alloc callee := node[1]
     alloc args := node[2]
+    if callee == ["id", "_omg_generator", callee[-1]] and here != false and here.fixed and is_a_generator(here.result) and length(args_of(here.result[C][0])) == 1 {
+        generator_for := [args_of(here.result[C][0])[0], here.name]
+    }
     alloc types := [read_part(value_of(a)) for a in args]
     if callee[0] == "id" {
         alloc name := callee[1]
@@ -2018,6 +2076,8 @@ proc call(node: List): List {
         wrong(node, show(t) + " cannot be called", true)
         return T_NOTHING
     }
+    # Nothing is known yet of what is called.
+    if t[K] == 0 { return T_NOTHING }
     if t[S] == false {
         return T_ANY
     }
@@ -2036,6 +2096,11 @@ proc call(node: List): List {
 proc items_of(t: List, place: List): [List] {
     if t[K] == 0 {
         return [T_NOTHING, T_NOTHING, T_NOTHING]
+    }
+    if is_a_generator(t) {
+        alloc args := args_of(t[C][0])
+        alloc one := length(args) == 0 ? T_ANY : args[0]
+        return [one, T_INT, one]
     }
     if t[K] & (STRING | LISTS | DICT) == 0 {
         wrong(place, "there is nothing to go through in " + show(t), true)
@@ -2144,10 +2209,12 @@ proc expr(node: List): List {
         case "id" {
             alloc var := lookup(node[1])
             if var == false and calls_builtin(node[1]) { return builtin_value(node[1]) }
+            if var == false and node[1] == "Generator" and has_key(files, GENERATOR_FILE) { return [DICT, false, false, false, the_generator()] }
             return var == false ? T_ANY : var.type
         }
         case "global" {
             alloc var := top_of_file(node)
+            if var == false and node[1] == "Generator" and has_key(files, GENERATOR_FILE) { return [DICT, false, false, false, the_generator()] }
             return var == false ? T_ANY : var.type
         }
         case "bin" {
@@ -2182,7 +2249,7 @@ proc expr(node: List): List {
             return list_of_parts(node)
         }
         case "spread" {
-            expr(node[1])
+            read_part(node[1])
             return T_ANY
         }
         case "dict" {
@@ -2273,6 +2340,8 @@ proc expr(node: List): List {
     }
     if kind == "anon_func" {
         alloc info := proc_info("", node[1], sig_at(node, 4))
+        info.yields_to := generator_for
+        generator_for := false
         body(info, node[1], node[2], sig_at(node, 4))
         return a_proc(info)
     }
@@ -2577,6 +2646,8 @@ proc note_names(node) {
         } elif (kind == "index_assign" or kind == "aug_index_assign") and length(node) > 2 and type_of(node[2]) == 5 and length(node[2]) > 1 and node[2][0] == "str" {
             given_names["" + node[2][1]] := true
             if node[2][1] == "__class__" { fixed_classes := false }
+        } elif kind == "id" and (node[1] == "_omg_generator" or node[1] == "Generator") {
+            has_generators := true
         } elif kind == "class" and length(node) > 6 {
             for some in [node[5], node[6]] {
                 if type_of(some) == 5 { for m in some { if type_of(m) == 5 and length(m) > 0 { method_names["" + m[0]] := true } } }
@@ -2643,6 +2714,14 @@ proc check(units: [List]): [String] {
     interfaces := {}
     comparing := []
     rounds := 0
+    generator_for := false
+    has_generators := false
+    for unit in units { note_names(unit[1]) }
+    if has_generators {
+        alloc ast := cc.parse_program(GENERATOR_FILE, cc.tokenize(GENERATOR, GENERATOR_FILE))
+        note_names(ast)
+        units := [[GENERATOR_FILE, ast]] + units
+    }
     for unit in units {
         alloc scope := declared_here(cc.cc_collect_top_names(unit[1]))
         for name, type in {args: T_STRINGS, module_file: T_STRING, current_dir: T_STRING} {
@@ -2655,7 +2734,6 @@ proc check(units: [List]): [String] {
             }
         }
         files[unit[0]] := {path: unit[0], ast: unit[1], scope: scope}
-        note_names(unit[1])
     }
     for path, f in files {
         for name, var in f.scope {
