@@ -72,7 +72,10 @@ The head of each file says how it is used. In short:
 - `languages`: which language a file is in, its configuration, and providers (below).
 - `schemas` (`work/schemas.omg`): `add({uri, files: ["/.vscode/x.json"], schema or proc() -> schema, names, values})`: suggestions, explanations and problems for a kind of JSON file. Settings
   and commands are in the schemas of settings.json and keybindings.json by themselves; a command says what its `args` are with `args_schema`.
-- `markers`: problems. `output.channel(name)`: logs. `status.add(...)`. `notify.info/warn/error/progress`. `quick.pick/input/wizard/add` (its head lists all options). `ask(text, detail, [buttons], fn)`: a question that has to be answered. `storage`, `storage.of_folder`.
+- `markers`: problems. `output.channel(name)`: logs.
+- `status.add({id, name, text, tip, command, side, priority, kind})` -> entry with `update({...})` and `remove()`; `text` may have icons, also turning ones (`$(sync~spin)`); `status.message(text, ms)` -> what ends it.
+- `notify.info/warn/error(text, actions)`, `notify.tell({kind, text, source, actions, more, once, sticky, silent})` with all that VS Code's have. What takes time: `progress.begin({place: "notification" | "window" | id of a view, title, stop})` -> `report({text, add})`, `done()`.
+- `quick.pick/input/wizard/add` (its head lists all options). `ask(text, detail, [buttons], fn)`: a question that has to be answered. `storage`, `storage.of_folder`.
 - `layout.float(widget, fn)`: a widget over the rest. `win.after(ms, fn)`, `win.every`, `win.hear(handle, fn)`. `wb.editor()`: the editor that has the
   keyboard. `wb.new_editor(options)`: one more, for a diff, a peek, an input with colours.
 - `terminals` (`term/terminals.omg`): `create({name, argv or profile, dir, env, location: "panel", "editor" or "hidden", stays, before, on_end, on_data, focus})`

@@ -2,47 +2,101 @@
 
 # tools/code/work/status.omg
 #
-# The bar at the bottom: short texts, some of which can be clicked.
+# The bar at the bottom: short texts, some of which can be clicked. The user can hide each of them (right click), and reach them with the keyboard
+# ("View: Focus Status Bar", arrows, Enter).
 #
-#     alloc it := wb.status.add({id: "editor.position", side: "right", priority: 100, text: "Ln 1, Col 1", tip: "Go to Line/Column", command: "workbench.action.gotoLine"})
+#     alloc it := wb.status.add({id: "editor.position", name: "Editor Selection", side: "right", priority: 100, text: "Ln 1, Col 1", tip: "Go to Line/Column",
+#         command: "workbench.action.gotoLine"})
 #     it.update({text: "Ln 2, Col 1"})          # "" hides it
 #     it.remove()
+#     alloc stop := wb.status.message("Copied.", 3000)        # a word for a moment, at the end of the left side; 0: until stop() is called
+#
+# text may have icons, "$(sync~spin) Fetching...", also turning ones. command: an id, or a proc. kind: "", "error", "warning", "prominent", "remote",
+# "offline": the ground it stands on. color: a name from the theme or "#rrggbb". compact: closer to what stands beside it. priority: the higher, the
+# further to the left, on both sides; what everybody knows by its place (Ln, Spaces, UTF-8, ...) gets its number from PLACES.
+#
+# What the editor itself has there is in status_items.omg.
 
+import "std/str.omg" as strings
 import "../../draw/canvas.omg" as canvas
 import "../../ui/core.omg" as core
+import "../../ui/menus.omg" as ui_menus
 import "../../ui/theme.omg" as theme
-import "../../lang/say.omg" as say
 import "look.omg" as look
 
+# VS Code's numbers, so that what extensions add stands between them where it stands there.
+alloc PLACES := {
+    "status.host": 1e9, "status.progress": 1e8, "status.problems": 50, "status.message": -1e9, "status.notifications": -1e9, "status.editor.tabFocusMode": 100.7,
+    "status.editor.inputMode": 100.6, "status.editor.columnSelectionMode": 100.8, "status.editor.screenReaderMode": 100.65, "status.editor.selection": 100.5,
+    "status.editor.indentation": 100.4, "status.editor.encoding": 100.3, "status.editor.eol": 100.2, "status.languageStatus": 100.15, "status.editor.mode": 100.1
+}
+
+# The same one, or none both.
+proc same(a, b): Bool { return a == none or b == none ? a == none and b == none : a.number == b.number }
+
+alloc numbers := [0]
 class Entry {
     proc init(bar, how) {
         self.bar := bar
-        self.how := {id: "", side: "left", priority: 0, text: "", tip: "", command: "", args: none, name: "", color: "", background: "", **how}
+        numbers[0] += 1
+        self.number := numbers[0]
+        self.id := how.id ?? ""
+        self.how := {id: "", side: "left", priority: 0, text: "", tip: "", command: "", args: none, name: "", color: "", background: "", kind: "", compact: false, **how}
+        if has_key(PLACES, self.id) { self.how.priority := PLACES[self.id] }
+        self.renew()
+    }
+    proc renew() {
         self.pieces := look.pieces(self.how.text)
+        self.turns := look.turns(self.pieces)
+        # extensions give the name of the colour of the ground
+        for k in ["error", "warning", "prominent", "remote", "offline"] { if self.how.background == f"statusBarItem.{k}Background" { self.how.kind := k } }
+        return none
     }
     proc update(how: Dict) {
-        for k, v in how { self.how[k] := v }
-        self.pieces := look.pieces(self.how.text)
-        self.bar.damage()
+        alloc same := true
+        for k, v in how {
+            if (self.how[k] ?? none) != v { same := false }
+            self.how[k] := v
+        }
+        if same { return none }
+        self.renew()
+        self.bar.changed_items()
         return none
     }
     proc remove() {
-        self.bar.entries := [e for e in self.bar.entries if e != self]
-        self.bar.damage()
-        return none
+        self.bar.entries := [e for e in self.bar.entries if e.number != self.number]
+        return self.bar.changed_items()
+    }
+    proc name(): String { return self.how.name != "" ? self.how.name : (self.id != "" ? self.id : look.letters_of(self.how.text)) }
+    proc said(): String {
+        alloc t := strings.trim(look.letters_of(self.how.text))
+        return self.how.label ?? (t != "" ? t : self.how.tip)
+    }
+    proc runs(): Bool { return self.how.command != "" }
+    proc run() {
+        alloc c := self.how.command
+        if c == "" { return none }
+        return type_of(c) == 7 ? c() : self.bar.wb.commands.run(c, self.how.args)
     }
 }
 
 class Status extends core.Widget {
     alloc role := "status"
     alloc news := ""
-    alloc focusable := false
-    alloc mark := none
+    alloc focusable := true
+    alloc hovers := true
+    alloc mark := none                 # the entry under the pointer
+    alloc at_entry := none             # and that of the keyboard
+    alloc timer := 0
+    alloc styles := []                 # [[number, {background, foreground, border}], ...]: the last one counts
     proc init(wb) {
         super.init()
         self.wb := wb
         self.name := "Status bar"
         self.entries := []
+        self.context := {statusBarFocused: true}
+        self.hidden := none
+        self.said := none
     }
     # priority: the higher, the further to the left, on both sides, as VS Code and its extensions have it.
     proc add(how: Dict) {
@@ -50,42 +104,131 @@ class Status extends core.Widget {
         alloc at := 0
         loop at < length(self.entries) and self.entries[at].how.priority >= e.how.priority { at += 1 }
         self.entries := [*self.entries[:at], e, *self.entries[at:]]
-        self.damage()
+        self.changed_items()
         return e
     }
+    proc get(id: String) {
+        for e in self.entries { if e.id == id { return e } }
+        return none
+    }
+    # A word for a moment: ms, or 0 for as long as nobody calls the proc that comes back.
+    proc message(text: String, ms: Int, how: Dict := {}): Proc {
+        if self.said != none { self.said.remove() }
+        alloc e := self.add({id: "status.message", name: "Status Message", side: "left", text: text, **how})
+        self.said := e
+        proc stop() {
+            if same(self.said, e) { self.said := none }
+            return e.remove()
+        }
+        if ms > 0 { self.wb.win.after(ms, stop) }
+        return stop
+    }
+    # Another ground for the whole bar while something is so (a program is being debugged). Returns what ends it.
+    proc style(how: Dict): Proc {
+        numbers[0] += 1
+        alloc s := {background: "", foreground: "", border: "", **how, number: numbers[0]}
+        append(self.styles, s)
+        self.damage()
+        return proc() {
+            self.styles := [o for o in self.styles if o.number != s.number]
+            return self.damage()
+        }
+    }
+
+    # --- which are there ---
+
+    proc hidden_ids(): Dict {
+        if self.hidden == none { self.hidden := {id: true for id in self.wb.storage.get("status.hidden", [])} }
+        return self.hidden
+    }
+    proc is_hidden(id: String): Bool { return id != "" and has_key(self.hidden_ids(), id) }
+    proc hide(id: String, yes: Bool) {
+        alloc h := self.hidden_ids()
+        if yes { h[id] := true } elif has_key(h, id) { dict_delete(h, id) }
+        self.wb.storage.set("status.hidden", dict_keys(h))
+        return self.changed_items()
+    }
+    proc changed_items() {
+        self.places := none
+        alloc turns := false
+        for e in self.entries { if e.turns and e.how.text != "" and not self.is_hidden(e.id) { turns := true } }
+        if self.win != none {
+            if turns and self.timer == 0 { self.timer := self.win.every(50, proc() { self.damage() }) }
+            if not turns and self.timer != 0 {
+                self.win.cancel(self.timer)
+                self.timer := 0
+            }
+        }
+        return self.damage()
+    }
+    proc attach(win, up) {
+        super.attach(win, up)
+        return self.changed_items()
+    }
+    proc detach() {
+        if self.timer != 0 { self.win.cancel(self.timer) }
+        self.timer := 0
+        return super.detach()
+    }
     proc tall(w: Int): [Int] { return [theme.px(22), theme.px(22)] }
+    proc arrange() {
+        self.places := none
+        return none
+    }
+    alloc places := none
     # [[entry, x, w], ...]
     proc spots(): List {
+        if self.places != none { return self.places }
         alloc out := []
-        alloc a := self.x + theme.px(6)
+        alloc a := self.x + theme.px(4)
         alloc right := []
-        alloc b := self.x + self.w - theme.px(6)
+        alloc b := self.x + self.w - theme.px(4)
+        alloc lefts := []
         for e in self.entries {
-            if e.how.text == "" { continue }
-            alloc w := look.pieces_width(e.pieces, "small") + theme.px(12)
-            if e.how.side == "left" {
-                append(out, [e, a, w])
-                a += w
-            } else {
+            if e.how.text == "" or self.is_hidden(e.id) { continue }
+            alloc w := look.pieces_width(e.pieces, "small") + theme.px(e.how.compact ? 7 : 12)
+            if e.how.side == "left" { append(lefts, [e, 0, w]) } else {
                 append(right, [e, 0, w])
                 b -= w
             }
+        }
+        # what does not fit at the left any more is not there: the last ones first
+        alloc sum := 0
+        for l in lefts { sum += l[2] }
+        loop length(lefts) > 0 and a + sum > b {
+            sum -= lefts[-1][2]
+            lefts := lefts[:length(lefts) - 1]
+        }
+        for l2 in lefts {
+            append(out, [l2[0], a, l2[2]])
+            a += l2[2]
         }
         for r in right {
             r[1] := b
             b += r[2]
             append(out, r)
         }
+        self.places := out
         return out
     }
     proc under(x) {
         for s in self.spots() { if x >= s[1] and x < s[1] + s[2] { return s[0] } }
         return none
     }
+
+    # --- the pointer and the keyboard ---
+
     proc moved(x, y) {
-        self.mark := self.under(x)
-        self.tip := self.mark == none ? "" : self.mark.how.tip
-        return self.damage()
+        alloc e := self.under(x)
+        if not same(e, self.mark) { self.damage() }
+        self.mark := e
+        self.tip := self.mark == none ? "" : self.tip_of(self.mark)
+        return none
+    }
+    proc tip_of(e): String {
+        alloc t := e.how.tip
+        if type_of(t) == 7 { t := t() }
+        return e.runs() and type_of(e.how.command) == 4 ? self.wb.keys.with_label(t, t == "" ? "" : e.how.command) : t
     }
     proc leave() {
         self.mark := none
@@ -94,22 +237,118 @@ class Status extends core.Widget {
     }
     proc press(x, y, button, clicks, held) {
         alloc e := self.under(x)
-        if button != 1 or e == none or e.how.command == "" { return false }
-        self.wb.commands.run(e.how.command, e.how.args)
+        if button == 3 {
+            ui_menus.open_at(self.win, self.menu_of(e), x, y)
+            return true
+        }
+        if button != 1 { return false }
+        self.held := e
         return true
     }
-    proc parts() {
-        return [{role: s[0].how.command == "" ? "text" : "button", name: s[0].how.name != "" ? s[0].how.name : s[0].how.text, value: s[0].how.text, states: [], rect: [s[1], self.y, s[2], self.h], kids: []} for s in self.spots()]
+    alloc held := none
+    proc release(x, y, button) {
+        alloc e := self.held
+        self.held := none
+        if e != none and same(self.under(x), e) and y >= self.y and y < self.y + self.h { e.run() }
+        return none
     }
+    proc menu_at(x, y) { return ui_menus.open_at(self.win, self.menu_of(x < 0 ? self.at_entry : self.under(x)), x < 0 ? self.x : x, y) }
+    proc menu_of(e): [Dict] {
+        alloc rows := [ui_menus.item("Hide Status Bar", self.wb.keys.label("workbench.action.toggleStatusbarVisibility"), proc() { return self.wb.commands.run("workbench.action.toggleStatusbarVisibility", none) }), ui_menus.line()]
+        alloc names := {}
+        for side in ["left", "right"] {
+            for o in self.entries {
+                if o.how.side != side or o.how.text == "" and not self.is_hidden(o.id) or o.id == "" or o.id == "status.message" or has_key(names, o.id) { continue }
+                names[o.id] := true
+                append(rows, self.turn(o))
+            }
+        }
+        if e != none and e.id != "" and e.id != "status.message" {
+            append(rows, ui_menus.line())
+            append(rows, ui_menus.item(f"Hide '{e.name()}'", "", proc() { return self.hide(e.id, true) }))
+            if (e.how.extension ?? "") != "" { append(rows, ui_menus.item("Manage Extension", "", proc() { return self.wb.commands.run("workbench.extensions.action.showExtensionsWithIds", [[e.how.extension]]) })) }
+        }
+        return rows
+    }
+    proc turn(o): Dict { return ui_menus.tick(o.name(), not self.is_hidden(o.id), proc(yes) { return self.hide(o.id, not yes) }) }
+    proc step(by: Int) {
+        alloc list := [s[0] for s in self.spots()]
+        if length(list) == 0 { return none }
+        alloc at := -1
+        for i, e in list { if same(e, self.at_entry) { at := i } }
+        self.at_entry := list[at < 0 ? (by < 0 ? length(list) - 1 : 0) : (at + by + length(list)) % length(list)]
+        return self.damage()
+    }
+    proc focus() {
+        if self.at_entry == none { self.step(1) }
+        return super.focus()
+    }
+    proc blur() {
+        self.at_entry := none
+        return super.blur()
+    }
+    proc key(name, held) {
+        if held != 0 { return false }
+        match name {
+            case "right" { self.step(1) }
+            case "left" { self.step(-1) }
+            case "home" {
+                self.at_entry := none
+                self.step(1)
+            }
+            case "end" {
+                self.at_entry := none
+                self.step(-1)
+            }
+            case "enter" { if self.at_entry != none { self.at_entry.run() } }
+            case "space" { if self.at_entry != none { self.at_entry.run() } }
+            else { return false }
+        }
+        return true
+    }
+    proc value(): String { return self.at_entry == none ? "" : self.at_entry.said() }
+    proc part_of(s: List): Dict {
+        alloc e := s[0]
+        return {role: e.runs() ? "button" : "text", name: e.how.name != "" ? e.how.name : e.said(), value: e.said(), states: same(e, self.at_entry) ? ["focused"] : [], rect: [s[1], self.y, s[2], self.h], kids: []}
+    }
+    proc here() {
+        for s in self.spots() { if same(s[0], self.at_entry) { return self.part_of(s) } }
+        return none
+    }
+    proc parts() { return [self.part_of(s) for s in self.spots()] }
     proc paint() {
         alloc c := look.c
-        canvas.fill(self.x, self.y, self.w, self.h, c["statusBar.background"])
-        if c["statusBar.border"] != 0 { canvas.fill(self.x, self.y, self.w, theme.px(1), c["statusBar.border"]) }
+        alloc no_folder := length(self.wb.folders) == 0
+        alloc style := length(self.styles) > 0 ? self.styles[-1] : none
+        proc of(name, other) {
+            if style != none and style[name] != "" { return look.color(style[name]) }
+            return c[other] ?? 0
+        }
+        alloc back := of("background", no_folder ? "statusBar.noFolderBackground" : "statusBar.background")
+        alloc ink := of("foreground", no_folder and (c["statusBar.noFolderForeground"] ?? 0) != 0 ? "statusBar.noFolderForeground" : "statusBar.foreground")
+        alloc edge := of("border", no_folder and (c["statusBar.noFolderBorder"] ?? 0) != 0 ? "statusBar.noFolderBorder" : "statusBar.border")
+        canvas.fill(self.x, self.y, self.w, self.h, back)
+        if edge != 0 { canvas.fill(self.x, self.y, self.w, theme.px(1), edge) }
         for s in self.spots() {
             alloc e := s[0]
-            if e.how.background != "" { canvas.fill(s[1], self.y, s[2], self.h, c[e.how.background] ?? 0) }
-            if e == self.mark and e.how.command != "" { canvas.fill(s[1], self.y, s[2], self.h, c["statusBarItem.hoverBackground"]) }
-            look.draw_pieces(e.pieces, "small", s[1] + theme.px(6), self.y, self.h, e.how.color == "" ? c["statusBar.foreground"] : (c[e.how.color] ?? c["statusBar.foreground"]))
+            alloc my := ink
+            alloc kind := e.how.kind
+            if kind != "" {
+                alloc ground := c[f"statusBarItem.{kind}Background"] ?? 0
+                if ground != 0 { canvas.fill(s[1], self.y, s[2], self.h, ground) }
+                alloc on_it := c[f"statusBarItem.{kind}Foreground"] ?? 0
+                if on_it != 0 { my := on_it }
+            }
+            if e.how.color != "" {
+                alloc given := look.read_color(e.how.color) ?? c[e.how.color] ?? 0
+                if given != 0 { my := given }
+            }
+            if e.runs() and (same(e, self.mark) or same(e, self.at_entry) and self.focused()) {
+                canvas.fill(s[1], self.y + theme.px(1), s[2], self.h - theme.px(1), c[same(e, self.held) ? "statusBarItem.activeBackground" : "statusBarItem.hoverBackground"])
+                if kind == "" and e.how.color == "" and (c["statusBarItem.hoverForeground"] ?? 0) != 0 and style == none { my := c["statusBarItem.hoverForeground"] }
+            }
+            if same(e, self.at_entry) and self.focused() { canvas.frame(s[1], self.y + theme.px(1), s[2], self.h - theme.px(1), theme.px(1), c["statusBarItem.focusBorder"] == 0 ? my : c["statusBarItem.focusBorder"]) }
+            look.draw_pieces(e.pieces, "small", s[1] + theme.px(e.how.compact ? 3 : 6), self.y, self.h, my)
         }
         return none
     }
