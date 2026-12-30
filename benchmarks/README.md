@@ -1,7 +1,7 @@
 # Benchmarks
 
 How long the toolchain takes, and how fast the programs it builds are.
-There are three runners:
+There are four runners:
 
 - **`run.sh`** prints a page of Markdown about one version: small loops
   that each exercise one thing (`micro.omg`) on every back end, the
@@ -11,6 +11,7 @@ There are three runners:
   another. It is what shows that a change made something faster.
 - **`languages.omg`** runs the same programs in OMG and in seven other
   languages.
+- **`pauses.omg`** says how long a program stands still at most while its memory is looked after.
 
 The first two need only `bin/omg` and a shell; a C compiler, `node` and QEMU
 widen what they cover. All check the answers of what they run, and fail
@@ -144,6 +145,20 @@ compare `vm` with `vm`, not with `x64`.
 Every run's answer is checked against `sizes.json`; a wrong one fails
 the benchmark. `peak memory` is the kernel's high-water mark for the
 process (Linux only).
+
+## How long a program stands still
+
+```sh
+bin/omg benchmarks/pauses.omg                                       # half a minute
+bin/omg benchmarks/pauses.omg --against /tmp/before/omg --ways x64,c   # two toolchains, and through C
+```
+
+Programs that do many small pieces of work, each a request of a service, and look at the
+clock after every one. What makes them stand still is the search for values that hold each other
+([ADR 110](../docs/adr/0110-the-search-goes-in-small-steps.md)): users and sessions that know each other, in
+three sizes and once without circles, a tree that only grows, and long chains that nobody needs any more. On a
+machine that does other things too, a pause can be one of that machine: run it again before
+believing a single one.
 
 ## Pictures on the desktop
 
