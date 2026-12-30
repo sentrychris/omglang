@@ -26,9 +26,10 @@
 # does a proc of a library in C (`std/ffi`) that waits.
 # A line that is typed at a console of Windows holds them up as well, once it is begun.
 #
-# **Every task belongs to a group, and `group` returns when all its tasks have ended.** So none
+# **A task belongs to a group, and `group` returns when all its tasks have ended.** So none
 # is forgotten and no error is lost: the first one cancels the others, and when they have ended
-# `group` raises it.
+# `group` raises it. What has to go on beside all of them, such as the reading of a connection that
+# many share, is for `background`.
 #
 # **Cancelling is an error**, a `CancelledError`, that is raised where the task waits. So
 # `finally` and `defer` clean up as always. An `except` that names no kinds does not take it;
@@ -40,6 +41,8 @@ alloc _times := []             # a heap of [moment, task], the earliest first: _
 alloc _times_n := 0
 alloc _times_over := 0         # so many of them mean nothing any more
 alloc _number := 0             # of the youngest task
+alloc _behind := []            # those of `background`
+alloc _behind_in := 0          # the number of the program that they run in
 
 alloc _CANCELLED := "CancelledError: this task was told to end"
 
@@ -75,6 +78,7 @@ class Task {
     alloc _deaf := false       # it is not to be told that it is over
     alloc _fault := none       # an error to be raised where it stands
     alloc _until := -1         # when its wait ends
+    alloc _missing := false    # it runs in the program that this one is a copy of
     alloc _alarm := -1         # the first word of its entry in _times. Others with this task are over
     alloc _waiters := none     # those that wait for its result
     alloc _groups := none      # those that it has opened and that have not ended
@@ -93,13 +97,14 @@ class Task {
     # raises it; if it was cancelled, a ValueError.
     proc result() {
         if self.done == false {
-            if _now == none { raise("RuntimeError", "tasks: only a task can wait for another one") }
+            if _now == none { return _wait_outside(proc() { return self.result() }) }
             if _now._id == self._id { raise("RuntimeError", "tasks: a task cannot wait for itself") }
             if self._waiters == none { self._waiters := [] }
             append(self._waiters, _now)
             _now._what_for := 1
             try { loop self.done == false { co_wait(-1) } } finally { _now._what_for := 0 }
         }
+        if self._missing { raise("RuntimeError", "tasks: this task goes on in the program that this one is a copy of") }
         if self.cancelled { raise("ValueError", "tasks: this task was cancelled and has no result") }
         return co_value(self._co)
     }
@@ -335,6 +340,10 @@ proc _step(task) {
         task._error := err
     }
     if task._group != none { task._group._ended(task) }
+    if length(_behind) > 0 and task in _behind {
+        _behind := [t for t in _behind if t._id != task._id]
+        if task._error != none and task.cancelled == false and task._waiters == none { _say("tasks.background: " + task._error) }
+    }
     if task._waiters != none {
         for w in task._waiters { if w._what_for == 1 { _wake(w) } }
         task._waiters := none
@@ -346,6 +355,7 @@ alloc _alone := false          # this is a copy of the program, and only one tas
 
 # Does this in a first task, and comes back when that has ended.
 proc _run(work) {
+    if length(_behind) > 0 and getpid() != _behind_in { _leave_behind() }
     alloc first := Task(work, _Scope(none), none)
     _root := first
     append(_ready, first)
@@ -353,9 +363,13 @@ proc _run(work) {
         loop _root.done == false {
             alloc batch := _ready
             _ready := []
-            for task in batch {
+            for i, task in batch {
                 _step(task)
-                if _root.done or _alone { break }
+                if _alone { break }
+                if _root.done {
+                    _ready := batch[i + 1:] + _ready         # of `background`, for the next time
+                    break
+                }
             }
             _alone := false
             if _root.done { break }
@@ -376,9 +390,11 @@ proc _run(work) {
         }
     } finally {
         _now := none
-        _ready := []
-        _times := []
-        _times_over := 0
+        if length(_behind) == 0 or first.done == false {
+            _ready := []
+            _times := []
+            _times_over := 0
+        }
     }
     if first.done == false { _end_the_copy(_root) }
     return co_value(first._co)
@@ -401,15 +417,14 @@ proc _nothing_can_wake_them() {
     for t in all {
         if t._waits and (found == none or t._what_for < found._what_for or (t._what_for == found._what_for and t._id < found._id)) { found := t }
     }
-    found._fault := length(all) == 1 ? "RuntimeError: tasks: the only one waits, and nothing can wake it" : f"RuntimeError: tasks: all {length(all)} wait, and nothing can wake them"
+    alloc n := length(all) + length(_behind)
+    found._fault := n == 1 ? "RuntimeError: tasks: the only one waits, and nothing can wake it" : f"RuntimeError: tasks: all {n} wait, and nothing can wake them"
     _wake(found)
 }
 
 # After fork(), in the copy: only the task that called it goes on.
 proc _go_on_alone(task) {
-    _ready := []
-    _times := []
-    _times_over := 0
+    _leave_behind()
     task._alarm := -1
     if task._groups != none {
         for g in task._groups {
@@ -420,6 +435,30 @@ proc _go_on_alone(task) {
     _root := task
     _alone := true
     task._begun := false       # it comes back from fork(), whatever has happened meanwhile
+}
+
+# In a copy of the program: those of `background` are in the other one, with what they read and write.
+proc _leave_behind() {
+    alloc those := _behind
+    _behind := []
+    _ready := []
+    _times := []
+    _times_over := 0
+    for task in those {
+        task.done := true
+        task._missing := true
+        task._waits := false
+        if task._waiters != none {
+            for w in task._waiters { if w._what_for == 1 { _wake(w) } }
+            task._waiters := none
+        }
+    }
+}
+
+# Somebody waits outside of tasks. That makes sense when some go on in the background.
+proc _wait_outside(work) {
+    if length(_behind) == 0 { raise("RuntimeError", "tasks: this would wait for ever, there is no other task") }
+    return _run(work)
 }
 
 # The copy ends with the task that made it, unless that was the first.
@@ -560,6 +599,130 @@ proc _limited(ms, work, shield) {
         raise()
     } finally {
         me._scope := outer
+    }
+}
+
+# A task that belongs to no group and that nobody has to wait for: `work()` goes on beside all others, and a time limit or
+# an end around this call is none for it. Returns the task. `cancel()` ends it, and `result()` gives what it returned, or raises its error.
+# An error for which nobody waits at that moment is said on standard error, so it is not lost either.
+#
+# It runs while others wait, as every task. So it stands still while a program that is in no task calculates, or waits
+# with `sleep_ms` or `tcp_read`. When the program ends, it ends as well, where it stands. In a copy of the
+# program (`fork`, `std/workers`) it is missing: `result()` is a RuntimeError there.
+#
+#     alloc n := 0
+#     alloc counter := tasks.background(proc() { loop true { n += 1 sleep_ms(1) } })
+#     tasks.group(proc(g) { sleep_ms(20) })
+#     n > 1                                      # true
+#     counter.cancel()
+#
+# Use a group where you can. This is for what outlives the call that began it, such as the end of a connection that several tasks share.
+# There one task has to read for all: if each read its own answer, one that is cancelled between question and answer would
+# leave its answer to the next.
+#
+#     # (not run)
+#     class Client {
+#         proc init(socket) {
+#             self.socket := socket
+#             self.asked := []               # a promise for each question that was sent, in their order
+#             self.turn := tasks.Lock()
+#             self.reader := tasks.background(self._read)
+#         }
+#         # For any task, at any time. A time limit around it does no harm to the others.
+#         proc ask(question) {
+#             alloc answer := tasks.Promise()
+#             self.turn.hold(proc() {
+#                 if self.reader.done { raise("NetError.Closed", "this connection is over") }
+#                 append(self.asked, answer)
+#                 # Nobody is to end this in the middle: the other side would get half a question.
+#                 tasks.shielded(5000, proc() { tcp_write(self.socket, question) })
+#             })
+#             return answer.result()
+#         }
+#         proc _read() {
+#             defer { for answer in self.asked { answer.fail("NetError.Closed: this connection is over") } }
+#             loop true {
+#                 alloc some := tcp_read(self.socket, 1)        # here each answer has one byte
+#                 if length(some) == 0 { break }
+#                 alloc answer := list_pop(self.asked, 0)
+#                 answer.give(bytes_to_string(some))
+#             }
+#         }
+#         proc close() {
+#             self.reader.cancel()
+#             tcp_close(self.socket)
+#         }
+#     }
+#     alloc c := Client(tcp_connect("127.0.0.1", 7000))
+#     emit tasks.map(["a", "b", "c"], c.ask)
+proc background(work: Proc | Dict): Dict {
+    alloc pid := getpid()
+    if length(_behind) > 0 and pid != _behind_in { _leave_behind() }
+    _behind_in := pid
+    _errors_open()
+    alloc t := Task(work, _Scope(none), none)
+    append(_behind, t)
+    append(_ready, t)
+    return t
+}
+
+# A value that is not there yet. One task gives it with `give`, or an error with `fail`; others wait for it with `result()`. The
+# first `give` or `fail` counts, and `done` says whether there was one.
+#
+#     alloc p := tasks.Promise()
+#     tasks.group(proc(g) {
+#         g.start(proc() { sleep_ms(5) p.give("tea") })
+#         return p.result()
+#     })                                         # "tea"
+class Promise {
+    alloc done := false
+    alloc _value := none
+    alloc _error := none
+    alloc _waiters := none
+
+    # Here it is. `true` if this one counts.
+    proc give(value): Bool {
+        if self.done { return false }
+        self._value := value
+        return self._is_here()
+    }
+
+    # There will be none: `result()` raises this error, a text as `except` gives it. `true` if this one counts.
+    #
+    #     alloc p := tasks.Promise()
+    #     p.fail("NetError: they have hung up")
+    #     p.result()                             # NetError
+    proc fail(error: String): Bool {
+        if str_find(error, ": ") < 1 { raise("ValueError", "tasks: an error looks like 'NetError: they have hung up'") }
+        if self.done { return false }
+        self._error := error
+        return self._is_here()
+    }
+
+    proc _is_here() {
+        self.done := true
+        if self._waiters != none {
+            for w in self._waiters { _wake(w) }
+            self._waiters := none
+        }
+        return true
+    }
+
+    # What was given. Waits until then.
+    proc result() {
+        if self.done == false {
+            if _now == none { return _wait_outside(proc() { return self.result() }) }
+            alloc me := _now
+            if self._waiters == none { self._waiters := [] }
+            append(self._waiters, me)
+            try {
+                loop self.done == false { co_wait(-1) }
+            } finally {
+                if self._waiters != none { self._waiters := [w for w in self._waiters if w._id != me._id] }
+            }
+        }
+        if self._error != none { _raise(self._error) }
+        return self._value
     }
 }
 
@@ -747,7 +910,11 @@ class Channel {
         self._items.put(item)
         self._tell_one()
         if item[1] < self._taken + self.room { return none }
-        if _now == none { _nobody_else() }
+        if _now == none { return _wait_outside(proc() { return self._wait_for_room(item) }) }
+        return self._wait_for_room(item)
+    }
+
+    proc _wait_for_room(item) {
         item[2] := _now
         try {
             loop item[1] >= self._taken + self.room { co_wait(-1) }
@@ -785,7 +952,7 @@ class Channel {
     proc _comes(): Bool {
         loop self._items.count() == 0 {
             if self.closed { return false }
-            if _now == none { _nobody_else() }
+            if _now == none { return _wait_outside(proc() { return self._comes() }) }
             alloc turn := [_now, true]
             self._receivers.put(turn)
             try {
@@ -839,8 +1006,6 @@ class Channel {
 
 alloc _asked := none           # the channel whose more() has just told the running task of a value
 
-proc _nobody_else() { raise("RuntimeError", "tasks: this would wait for ever, there is no other task") }
-
 # A row in which one stands at the end and leaves at the front.
 class _Row {
     alloc _first := 0
@@ -891,7 +1056,7 @@ class Lock {
             self._free -= 1
             return none
         }
-        if _now == none { _nobody_else() }
+        if _now == none { return _wait_outside(proc() { return self.take() }) }
         alloc turn := [_now, 0]
         self._row.put(turn)
         try {

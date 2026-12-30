@@ -41,7 +41,7 @@ tasks.group(proc(g) {
 emit order                      # [1, 15, 30]
 ```
 
-**[tasks.group]** Every task belongs to a group. `tasks.group(work)` returns what `work` returned, and not before `work` and all tasks of the group have ended.
+**[tasks.group]** Every task belongs to a group, but for those of `tasks.background`. `tasks.group(work)` returns what `work` returned, and not before `work` and all tasks of the group have ended.
 
 ```omg
 ;;;omg
@@ -63,6 +63,34 @@ tasks.group(proc(g) {
     g.start(proc() { sleep_ms(60000) })
     g.start(proc() { raise("TeaError", "the pot is empty") })
 })                              # TeaError
+```
+
+**[tasks.background]** `tasks.background(work)` gives a task that belongs to no group. It goes on while others wait, no matter which group or time limit it was begun in, and it does not keep the program from ending: then it ends where it stands, without `finally` and `defer`. Its error is raised by its `result()`; when nobody waits for that as it ends, it is said on standard error. While no task runs, `result()`, and what waits in channels, locks and promises, may be called outside of tasks as long as there is a task in the background.
+
+```omg
+;;;omg
+import "std/tasks" as tasks
+alloc n := 0
+alloc counter := tasks.background(proc() { loop true { n := n + 1 sleep_ms(1) } })
+tasks.group(proc(g) { sleep_ms(20) })
+alloc before := n
+tasks.group(proc(g) { sleep_ms(20) })
+emit n > before                 # true
+counter.cancel()
+emit tasks.background(proc() { sleep_ms(1) return "done" }).result()   # done
+```
+
+**[tasks.promise]** `tasks.Promise()` is a value that is not there yet. The first `give(value)` or `fail(error)` counts, and `result()` waits for it and gives that value or raises that error, to as many tasks as ask.
+
+```omg
+;;;omg
+import "std/tasks" as tasks
+alloc p := tasks.Promise()
+emit tasks.group(proc(g) {
+    g.start(proc() { sleep_ms(1) p.give("tea") })
+    return p.result()
+})                              # tea
+emit p.give("toast")            # false
 ```
 
 **[tasks.cancel]** To cancel a task raises a CancelledError in it where it waits, or where it waits next, and then in each further wait. What does not wait is not interrupted. `finally` and `defer` are carried out as with every error, and `tasks.shielded(ms, work)` lets them wait once more, so long.
@@ -110,7 +138,7 @@ proc deep(n) { return n == 0 ? 0 : 1 + deep(n - 1) }
 emit tasks.map([5000], deep)    # [5000]
 ```
 
-**[tasks.copies]** All tasks of a program run on one processor. Several are used by copies of the program, which have no variables together: `workers.map`, `workers.crew` and `workers.copies` of [`std/workers`](../std/workers.md). In a copy that `fork()` makes in a task, this task goes on and no other.
+**[tasks.copies]** All tasks of a program run on one processor. Several are used by copies of the program, which have no variables together: `workers.map`, `workers.crew` and `workers.copies` of [`std/workers`](../std/workers.md). In a copy that `fork()` makes in a task, this task goes on and no other. In no copy do those in the background go on, and their `result()` is a RuntimeError there.
 
 ```omg
 ;;;omg

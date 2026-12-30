@@ -29,9 +29,10 @@ to other processors with `std/workers`. Reading and writing files does not let o
 does a proc of a library in C (`std/ffi`) that waits.
 A line that is typed at a console of Windows holds them up as well, once it is begun.
 
-**Every task belongs to a group, and `group` returns when all its tasks have ended.** So none
+**A task belongs to a group, and `group` returns when all its tasks have ended.** So none
 is forgotten and no error is lost: the first one cancels the others, and when they have ended
-`group` raises it.
+`group` raises it. What has to go on beside all of them, such as the reading of a connection that
+many share, is for `background`.
 
 **Cancelling is an error**, a `CancelledError`, that is raised where the task waits. So
 `finally` and `defer` clean up as always. An `except` that names no kinds does not take it;
@@ -48,6 +49,11 @@ one that takes it by name should end soon, or raise it again.
 | [`group`](#group-1) | Does `work(g)`, which starts tasks with `g.start`, and returns what that returns, once all the tasks have ended. |
 | [`within`](#within) | Does `work()` and returns what that returns, if it takes at most so many milliseconds. |
 | [`shielded`](#shielded) | The same for what still has to be done after the task was cancelled, such as telling the other side: `work()` can wait once more, for so many milliseconds. |
+| [`background`](#background) | A task that belongs to no group and that nobody has to wait for: `work()` goes on beside all others, and a time limit or an end around this call is none for it. |
+| [`Promise`](#promise) | A value that is not there yet. |
+| [`Promise.give`](#promisegive) | Here it is. |
+| [`Promise.fail`](#promisefail) | There will be none: `result()` raises this error, a text as `except` gives it. |
+| [`Promise.result`](#promiseresult) | What was given. |
 | [`pause`](#pause) | Lets the others go on that can. |
 | [`current`](#current) | The task that runs, or `none` outside of tasks. |
 | [`until_interrupted`](#until_interrupted) | Waits until somebody wants the program to end: with Ctrl-C, or the system. |
@@ -174,6 +180,116 @@ try {
     tasks.shielded(500, proc() { tcp_write(connection, "bye") })
 }
 ```
+
+## background
+
+```omg
+tasks.background(work: Proc | Dict): Dict
+```
+
+A task that belongs to no group and that nobody has to wait for: `work()` goes on beside all others, and a time limit or
+an end around this call is none for it. Returns the task. `cancel()` ends it, and `result()` gives what it returned, or raises its error.
+An error for which nobody waits at that moment is said on standard error, so it is not lost either.
+
+It runs while others wait, as every task. So it stands still while a program that is in no task calculates, or waits
+with `sleep_ms` or `tcp_read`. When the program ends, it ends as well, where it stands. In a copy of the
+program (`fork`, `std/workers`) it is missing: `result()` is a RuntimeError there.
+
+```omg
+alloc n := 0
+alloc counter := tasks.background(proc() { loop true { n += 1 sleep_ms(1) } })
+tasks.group(proc(g) { sleep_ms(20) })
+n > 1                                      # true
+counter.cancel()
+```
+
+Use a group where you can. This is for what outlives the call that began it, such as the end of a connection that several tasks share.
+There one task has to read for all: if each read its own answer, one that is cancelled between question and answer would
+leave its answer to the next.
+
+```omg
+class Client {
+    proc init(socket) {
+        self.socket := socket
+        self.asked := []               # a promise for each question that was sent, in their order
+        self.turn := tasks.Lock()
+        self.reader := tasks.background(self._read)
+    }
+    # For any task, at any time. A time limit around it does no harm to the others.
+    proc ask(question) {
+        alloc answer := tasks.Promise()
+        self.turn.hold(proc() {
+            if self.reader.done { raise("NetError.Closed", "this connection is over") }
+            append(self.asked, answer)
+            # Nobody is to end this in the middle: the other side would get half a question.
+            tasks.shielded(5000, proc() { tcp_write(self.socket, question) })
+        })
+        return answer.result()
+    }
+    proc _read() {
+        defer { for answer in self.asked { answer.fail("NetError.Closed: this connection is over") } }
+        loop true {
+            alloc some := tcp_read(self.socket, 1)        # here each answer has one byte
+            if length(some) == 0 { break }
+            alloc answer := list_pop(self.asked, 0)
+            answer.give(bytes_to_string(some))
+        }
+    }
+    proc close() {
+        self.reader.cancel()
+        tcp_close(self.socket)
+    }
+}
+alloc c := Client(tcp_connect("127.0.0.1", 7000))
+emit tasks.map(["a", "b", "c"], c.ask)
+```
+
+## Promise
+
+```omg
+tasks.Promise()
+```
+
+A value that is not there yet. One task gives it with `give`, or an error with `fail`; others wait for it with `result()`. The
+first `give` or `fail` counts, and `done` says whether there was one.
+
+```omg
+alloc p := tasks.Promise()
+tasks.group(proc(g) {
+    g.start(proc() { sleep_ms(5) p.give("tea") })
+    return p.result()
+})                                         # "tea"
+```
+
+## Promise.give
+
+```omg
+give(value): Bool
+```
+
+Here it is. `true` if this one counts.
+
+## Promise.fail
+
+```omg
+fail(error: String): Bool
+```
+
+There will be none: `result()` raises this error, a text as `except` gives it. `true` if this one counts.
+
+```omg
+alloc p := tasks.Promise()
+p.fail("NetError: they have hung up")
+p.result()                             # NetError
+```
+
+## Promise.result
+
+```omg
+result()
+```
+
+What was given. Waits until then.
 
 ## pause
 

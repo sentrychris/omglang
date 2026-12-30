@@ -48,7 +48,7 @@ new builtins, and new options of old ones, can come to it.
 **The order.** `g.start` does not run the task; that happens when the one who started it waits. Tasks go on
 in the order in which they became ready. Which of two connections became ready first, when the system reports both at once, is open.
 
-**Every task belongs to a group, and a group ends when all its tasks have.** So none is forgotten, and no
+**A task belongs to a group, and a group ends when all its tasks have.** So none is forgotten, and no
 error is lost:
 
 - When the proc that was given to `group` returns, `group` waits for the tasks that still run, and then gives what
@@ -62,6 +62,13 @@ error is lost:
   end of a task, with the line where it stands.
 - A task that was cancelled before it began begins all the same and gets the error at its first wait. What it was given, such as a
   connection that it has to close, would be forgotten otherwise.
+
+**One way out of that: `tasks.background(work)`**, for what belongs to an object and not to a call. A client whose one connection many tasks share (Redis,
+PostgreSQL, HTTP/2) has to read in a task of its own: when each task reads its own answer, one that is cancelled in between leaves its answer to the next one, and 7,658 of
+7,769 answers went to somebody else in a trial. A library cannot have a group for that, as whoever opens a group waits for it. In Trio the caller hands in the
+group, which every library then asks for; Python has `create_task`, whose errors are lost and which must be kept somewhere so that it is not thrown away. Here such a task is kept by `std/tasks`, its error goes to
+those who wait for it or, when nobody does, to standard error, and it does not keep the program from ending. It goes on also after the group in which it was begun, and in
+a program that has no tasks otherwise whenever that waits for one. `tasks.Promise` is what such a client gives to whoever asks.
 
 **Cancelling is an error that is raised where the task waits**, of the kind `CancelledError`. `finally` runs.
 **An `except` without kinds does not take it**; one that names it does. Otherwise the 3,800 of them in this
