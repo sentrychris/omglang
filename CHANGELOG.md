@@ -283,9 +283,10 @@ larger changes are listed; the pull requests have the rest.
 checked, in all of the ways in which OMG runs a program. A program that was built with an older version
 has the fault inside: build it again with this one.
 
-It matters to programs that read JSON, or anything else that becomes a dict, from others and ask `is`: a dict could be
-taken for an object of a class, also by a parameter with that class for its type. It could not run code, add methods
-or damage memory. `bytes_to_value` with a list of classes was not concerned.
+It matters to programs that read JSON, or anything else that becomes a dict, from others and ask `is`: in 0.2.0 and
+0.3.0 a dict could be taken for an object of a class, also by a parameter with that class for its type, and whoever
+sent it chose its fields. It could not run code, add methods or damage memory. `value_to_bytes` / `bytes_to_value` with
+a list of classes were not touched, nor programs that never ask `is` about data from outside.
 
 For the language nothing else is new, but that very long programs can be built for 64-bit ARM. OMG OS and its programs in
 this version have everything that is named below, and more repairs of their security (K65).
