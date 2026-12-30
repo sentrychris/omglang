@@ -14,6 +14,7 @@ cd "$REPO_ROOT"
 CYC="tests/regression/cycle_memory.omg"
 CYC_WEBS="tests/regression/webs_of_values.omg"
 CYC_STANDING="tests/regression/standing_memory.omg"
+CYC_STANDING_WEBS="tests/regression/standing_webs.omg"
 CYC_W="$TMPDIR_TEST/cycles"
 mkdir -p "$CYC_W"
 
@@ -96,23 +97,7 @@ if [ "$(omg_default_target)" != c ]; then
     cp "$OMG_NATIVE" "$CYC_W/often/bin/"
     cp -r "${OMG_NATIVE%/*}/x64" "${OMG_NATIVE%/*}/std" "$CYC_W/often/bin/"
     cyc_core="$CYC_W/often/bin/x64/core.omg"
-    awk '
-        /^    if rt_cycles_due \{$/ {
-            print "    rt_chances := rt_chances + 1"
-            print "    if rt_chances % 7 == 0 {"
-            print "        rt_cycles_due := 1 + rt_chances // 7 % 3"
-            n++; next
-        }
-        # Every other page is old after its first search, however much of it is
-        # in use, and pages become old without a search as well.
-        /^    return spare < NODE_PAGE >> 3$/ { print "    return (page >> 14) & 1"; n++; next }
-        /^alloc AGE_OLD := 2$/ { print "alloc AGE_OLD := 1"; n++; next }
-        /^alloc NODE_FIRST := / { print "alloc NODE_FIRST := 40000"; n++; next }
-        /^    if rt_miscounted \{$/ { print; print "        os_die(\"a count is too small\\n\")"; next }
-        /^alloc rt_miscounted := 0$/ { print "alloc rt_chances := 0" }
-        { print }
-        END { exit n < 8 }
-    ' "${OMG_NATIVE%/*}/x64/core.omg" > "$cyc_core"
+    awk -f tests/memory/often.awk "${OMG_NATIVE%/*}/x64/core.omg" > "$cyc_core"
     assert_eq "the runtime has the places that this looks for" 0 $?
     cyc_omg="$CYC_W/often/bin/$(basename "$OMG_NATIVE")"
     cyc_built() {
@@ -124,6 +109,8 @@ if [ "$(omg_default_target)" != c ]; then
     cyc_agrees "machine code" "$(echo tests/conformance/*.omg)" cyc_built
     assert_eq "machine code: what coroutines hold" "$(printf '%s\n' $cyc_standing)"$'\n[]' \
         "$(cyc_built "$REPO_ROOT/$CYC_STANDING" 30 2>&1 | tr -d '\r')"
+    assert_eq "machine code: webs of lists and coroutines" "[13917, 45]" \
+        "$(cyc_built "$REPO_ROOT/$CYC_STANDING_WEBS" 7 40000 2>&1 | tr -d '\r')"
 fi
 
 if [ -n "$(omg_c_compiler)" ]; then

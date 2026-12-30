@@ -9,10 +9,10 @@ for file in core builtins linux windows; do
         BEGIN { split(names, all, " "); for (k in all) checked[all[k]] = 1 }
         /^proc / {
             name = $2; sub(/\(.*/, "", name)
-            page = name == "rt_node_page"
+            page = name == "rt_page_new" || name == "rt_page_back"
             if (name in checked) sub(/^proc /, "proc plain_")
         }
-        # The nodes of a new page were never in use.
+        # The nodes of a new page were never in use, and those put aside do not wait any more.
         page { gsub(/rt_node_free\(/, "plain_rt_node_free(") }
         { print }
     ' "$1/$file.omg" > "$1/$file.new"

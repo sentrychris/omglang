@@ -181,6 +181,7 @@ The suites find less than these. Use them after every change to the compiler or 
   compiler, so only `reference.omg`, an interpreter of its own, can show that the compiler is
   wrong. A change to what programs mean needs the same change there. After a new optimisation run
   `fuzz programs --loops 12 --ways built,c` and add a mistake to `mistakes.omg` that it has to find.
+- **How long programs stand still**: `bin/omg benchmarks/pauses.omg --against OTHER_OMG`.
 - **A runtime that watches its memory**: `tests/run.sh memory`. For the search for garbage make it
   search far more often and run whole suites with that `omg`. Tests that limit memory or say
   "leave no memory behind" fail with it and are no mistakes.

@@ -2,7 +2,7 @@
 
 **[memory.kept]** A List, Dict, String, Proc or object is there as long as something of the program holds it: a variable that can still be used, an item, a call that is under way. Then its memory is given back, also when values hold each other in a circle. When that happens is left open, and a program cannot see it.
 
-Tested with `tests/cycles.sh` and `tests/memory.sh`.
+Tested with `tests/cycles.sh` and `tests/memory.sh`. How long a program stands still for it is no part of the language; `benchmarks/pauses.omg` measures it.
 
 **[memory.nothing-runs]** Nothing of the program runs when a value is given back. What the system gave, a file or a connection, stays until it is closed or the program ends; [`defer`](05-statements.md) closes it in time.
 

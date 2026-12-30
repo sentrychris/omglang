@@ -130,16 +130,13 @@ alloc rt_big_bytes := 0
 alloc rt_big_limit := 8388608
 alloc rt_heap_bytes := 0
 alloc rt_heap_limit := 67108864
-alloc rt_cycles_due := 0       # 1: look at the next place where it may be done,
-                               # 2: at all nodes, not only at the young ones,
-                               # 3: at all if the young ones have not brought
-                               #    enough of the larger blocks
+alloc rt_cycles_due := 0       # what to do at the next place where it may be done:
+                               # some of DUE_YOUNG, DUE_ALL, DUE_GROWN and DUE_STEP
 
 proc rt_big_asked(size) {
     rt_big_bytes := rt_big_bytes + size
-    if rt_big_bytes > rt_big_limit {
-        rt_cycles_due := 3
-    }
+    if rt_big_bytes > rt_big_limit { rt_cycles_due := rt_cycles_due | DUE_GROWN }
+    if rt_step_kind != STEP_NONE { rt_step_owed(size) }
     return 0
 }
 
@@ -149,8 +146,8 @@ alloc LAST_ROOM := 65536
 alloc rt_last_room := 0
 
 proc rt_heap_init() {
-    rt_bins := os_alloc(4096 + LAST_ROOM)
-    rt_last_room := rt_bins + 4096
+    rt_bins := os_alloc(2 * BIN_PAGES + LAST_ROOM)
+    rt_last_room := rt_bins + 2 * BIN_PAGES
     return 0
 }
 
@@ -202,10 +199,10 @@ proc rt_carve(size) {
         rt_chunks := chunk
         rt_heap_bytes := rt_heap_bytes + want
         if rt_heap_bytes > rt_heap_limit {
-            rt_cycles_due := 2
-        } elif rt_cycles_due == 0 and want > HEAP_FIRST >> 4 {
+            rt_cycles_due := rt_cycles_due | DUE_ALL
+        } elif want > HEAP_FIRST >> 4 {
             # A few new nodes may hold all this. To look is cheap.
-            rt_cycles_due := 1
+            rt_cycles_due := rt_cycles_due | DUE_YOUNG
         }
         rt_heap_ptr := chunk + 16
         rt_heap_end := chunk + want - 16       # see rt_index_put
@@ -605,83 +602,88 @@ proc rt_take_apart(tag, v) {
 # holds them any more. They are looked for when much memory was asked for
 # since the last time, and only at places in the program where a list, a
 # dict, a closure or a cell is about to be made (rt_cycles_due): there no
-# proc of the runtime is in the middle of changing one.
+# proc of the runtime is in the middle of changing one, and every place that
+# holds a value has a count for it.
 #
 # What can hold others is a "node": lists, dicts, closures and cells. Nodes
 # live in pages of their own, one kind and size to a page, so that all of
 # them can be visited without a word more in any of them. A page starts
 # with [0] the next page [8] tag [12] its age [16] bytes per node [24] its
-# end, and the nodes come after that. A node that is free has -1 at [16],
-# where none in use has it, and the next free one at [0].
+# end, and for a search in steps [32] where its numbers are [40] 2 ** 32 by the bytes
+# per node [44] how many of its nodes may be free. The nodes come after that. One
+# that is free has -1 at [16], where none in use has it, the next free one at [0]
+# and the one before at [8], but for the first.
 #
-# rt_collect goes over the nodes three times:
+# Most values are soon gone or stay long. So there are two ways to search:
 #
-#   1. From the count of each node it takes away what other nodes hold.
-#      What is left is held from outside: by variables, by the stack, by
-#      the runtime itself. A node that holds no other is marked as a leaf:
-#      there is nothing to follow.
-#   2. From each node with something left it follows what that holds, marks
-#      all it comes to, and gives back the counts on the way.
-#   3. What has no mark is held only by others that have none. All of it is
-#      freed. What it held of the marked ones was not given back, so their
-#      counts are right.
+#   - The young pages in one go (rt_search_young), often. These are the ones that
+#     were taken into use since the last two searches, so there are never many.
+#   - All pages (rt_search_step), seldom, and in many small steps with the
+#     program going on in between. See there.
 #
-# Most values are soon gone or stay long. A page that two searches one after
-# the other leave nearly full is old from then on, and most searches pass over
-# the old pages: they take as long as there is that is new, and not as long as
-# there is. What old nodes hold of the young ones is then held from outside, as
-# if by a variable. All pages are searched when the old ones are twice as many
-# as after the last time (rt_old_due), or when memory has grown.
-# To see from its address whether a node is old, a page starts at a multiple of
-# its size. Those with closures of more than 1024 bytes are larger; they are
-# never old.
+# After its second search a page is old. When it is nearly full it stays as it is. When
+# there is room in it, its free nodes are taken out of the bin, and it waits for the
+# time when there are no others: then it is a young page again.
 #
-# When searches find little, the next ones are left out: one after the first, up
-# to seven after the third. The young pages become old then without a search
-# (rt_pages_age). So a program that only builds something up is not searched
+# When searches of the young find little, the next ones are left out: one after
+# the first, up to seven after the third. The young pages become old then without a
+# search (rt_pages_age). So a program that only builds something up is not searched
 # much for it.
 alloc NODE_PAGE := 16384
 alloc NODE_PAGES := 8          # so many at a time, and more in a large program
 alloc PAGE_TAG := 8
 alloc PAGE_AGE := 12
 alloc AGE_NEW := 0
-alloc AGE_FULL := 1            # a search has left it nearly full
+alloc AGE_SEEN := 1            # there was a search since it was taken into use
 alloc AGE_OLD := 2
-alloc AGE_EMPTY := 3           # only in rt_pages_emptied, and the next too
-alloc AGE_TAKEN := 4
 alloc PAGE_STEP := 16
 alloc PAGE_END := 24
-alloc PAGE_NODES := 32
+alloc PAGE_SIDE := 32
+alloc PAGE_INVERSE := 40
+alloc PAGE_ROOM := 44
+alloc PAGE_NODES := 48
 alloc NODE_FREE := 16
+alloc NODE_BEFORE := 8         # of a free node: the one before it in its bin,
+alloc PUT_ASIDE := -1          # or this, when it is in none
 alloc BIN_LIST := 1024         # places in rt_bins, after the size classes
 alloc BIN_DICT := 1032
 alloc BIN_CELL := 1040
 alloc BIN_SPARE := 1088        # by tag: free bytes that the last search left
 alloc BIN_CLOSURES := 2048     # by size class, as for rt_alloc
 alloc BIN_ENTRIES := 3072      # of dicts, in the sizes of rt_entries_room
-alloc NODE_FIRST := 2097152    # search after this much was asked for
-alloc OLD_FIRST := 4194304     # and all of them when so much is old
-alloc BIG_FIRST := 8388608     # or when its larger blocks have grown by this much,
+alloc BIN_PAGES := 4096        # so far behind a bin: old pages with nodes put aside
+alloc SMALL_CAPTURES := 123    # with more of them a closure has a page of its own
+alloc NODE_FIRST := 2097152    # search the young after this much was asked for,
+alloc OLD_FIRST := 4194304     # and all when so much is old,
+alloc BIG_FIRST := 8388608     # or when the larger blocks have grown by this much,
 alloc HEAP_FIRST := 67108864   # or all others
+alloc LARGE_NODE := 1000       # with more items a node counts as old
 alloc MARKED := 1152921504606846976    # 2 ** 60
 alloc LEAF := 576460752303423488       # 2 ** 59: holds no node
 alloc TOO_SMALL := 288230376151711744  # 2 ** 58: only set in a count below 0
-alloc FOREVER := 2305843009213693952   # static nodes have counts above this
+alloc FOREVER := 2305843009213693952   # a count above this never goes down to 0
 
-alloc rt_pages := 0            # the newest page. The young ones come first, then
-alloc rt_old_pages := 0        # the old ones: this is the first of them
-alloc rt_old_bytes := 0        # how many bytes they have,
+# What rt_cycles_due asks for.
+alloc DUE_YOUNG := 1           # a search of the young
+alloc DUE_ALL := 2             # one of all, in steps
+alloc DUE_GROWN := 4           # that too, if one of the young has not brought enough
+                               # of the larger blocks
+alloc DUE_STEP := 8            # the next step
+
+alloc rt_pages := 0            # the young pages
+alloc rt_old_pages := 0        # the old ones that are full
+alloc rt_old_bytes := 0        # how many bytes of all old ones are in use,
+alloc rt_old_room := 0         # how many are put aside,
 alloc rt_old_limit := OLD_FIRST        # and when to search them too
 alloc rt_old_most := 0         # with so many it is not put off any more
-alloc rt_whole := 1            # does this search go over all?
-alloc rt_whole_ms := 0         # when the last one was that did,
+alloc rt_whole_ms := 0         # when the last search of all was over,
 alloc rt_whole_poor := 0       # and 1 if it found little
 alloc rt_page_ptr := 0         # memory for pages, and its end
 alloc rt_page_end := 0
 alloc rt_empty_pages := 0      # those in which a search left no node
-alloc rt_node_spent := 0       # bytes of nodes asked for since the last search,
-alloc rt_node_limit := NODE_FIRST      # and when to do the next
-alloc rt_search_poor := 0      # how many of the last searches found little, up to 3,
+alloc rt_node_spent := 0       # bytes of nodes asked for since the last search
+alloc rt_node_limit := NODE_FIRST      # of the young, and when to do the next
+alloc rt_search_poor := 0      # how many of the last ones found little, up to 3,
 alloc rt_search_skip := 0      # and how many of the next to leave out for that
 alloc rt_miscounted := 0
 
@@ -691,6 +693,23 @@ proc rt_closure_bin(ncaps) {
         return rt_bins + BIN_CLOSURES + ((size + 15) >> 4) * 8
     }
     return rt_bins + BIN_CLOSURES + (64 + rt_log2_up(size)) * 8
+}
+
+# The bin for the nodes of a page.
+proc rt_page_bin(page) {
+    alloc tag := __peek32(page + PAGE_TAG)
+    if tag == T_LIST { return rt_bins + BIN_LIST }
+    if tag == T_DICT { return rt_bins + BIN_DICT }
+    if tag == T_CELL { return rt_bins + BIN_CELL }
+    alloc step := __peek64(page + PAGE_STEP)
+    if step <= 1024 { return rt_bins + BIN_CLOSURES + (step >> 4) * 8 }
+    return rt_bins + BIN_CLOSURES + (64 + rt_log2_up(step)) * 8
+}
+
+# The page of a node. `tag` is what it is.
+proc rt_page_of(tag, v) {
+    if tag == T_CLOSURE and __peek32(v + C_NCAPS) > SMALL_CAPTURES { return v - PAGE_NODES }
+    return v & (0 - NODE_PAGE)
 }
 
 # Memory for a node, from the free ones of its kind.
@@ -708,27 +727,72 @@ proc rt_node_first(bin, size, tag) {
 }
 
 proc rt_node_free(bin, v) {
+    alloc head := __peek64(bin)
     __poke64(v + NODE_FREE, -1)
-    __poke64(v, __peek64(bin))
+    __poke64(v + NODE_BEFORE, 0)
+    __poke64(v, head)
+    if head != 0 { __poke64(head + NODE_BEFORE, v) }
     __poke64(bin, v)
     return 0
 }
 
-# A new page of free nodes; returns the first.
+# Take a free node out of its bin.
+proc rt_node_aside(bin, v) {
+    alloc next := __peek64(v)
+    if __peek64(bin) == v {
+        __poke64(bin, next)
+    } else {
+        alloc before := __peek64(v + NODE_BEFORE)
+        __poke64(before, next)
+        if next != 0 { __poke64(next + NODE_BEFORE, before) }
+    }
+    __poke64(v + NODE_BEFORE, PUT_ASIDE)
+    return 0
+}
+
+# Free nodes for an empty bin: from a page that has some put aside, or a new one.
+# Returns the first.
 proc rt_node_page(bin, step, tag) {
     if rt_node_spent > rt_node_limit and rt_search_skip > 0 {
         rt_search_skip := rt_search_skip - 1
         rt_pages_age()
     }
-    alloc size := NODE_PAGE
-    if step > 1024 {
-        size := (PAGE_NODES + 4 * step + NODE_PAGE - 1) & (0 - NODE_PAGE)
+    alloc page := __peek64(bin + BIN_PAGES)
+    alloc room := 0
+    if page != 0 {
+        __poke64(bin + BIN_PAGES, __peek64(page))
+        room := rt_page_back(page, bin)
+        rt_old_bytes := rt_old_bytes - rt_page_size(page) + room
+        rt_old_room := rt_old_room - room
+        __poke32(page + PAGE_AGE, AGE_NEW)
+        __poke64(page, rt_pages)
+        rt_pages := page
+    } else {
+        page := rt_page_new(bin, step, tag)
+        room := rt_page_size(page)
     }
+    # No node of this kind is left, so what the last search left is used.
+    alloc spare := rt_bins + BIN_SPARE + tag * 8
+    rt_node_spent := rt_node_spent + rt_page_size(page) + __peek64(spare)
+    __poke64(spare, 0)
+    if rt_node_spent > rt_node_limit and rt_search_skip == 0 {
+        rt_cycles_due := rt_cycles_due | DUE_YOUNG
+    }
+    if rt_step_kind != STEP_NONE { rt_step_owed(room) }
+    return __peek64(bin)
+}
+
+proc rt_page_new(bin, step, tag) {
+    alloc size := NODE_PAGE
     alloc page := 0
-    if size == NODE_PAGE and rt_empty_pages != 0 {
+    if step > 1024 {
+        # rt_page_of() has to find it from the node, so there is only one.
+        size := PAGE_NODES + step
+        page := rt_alloc(size)
+    } elif rt_empty_pages != 0 {
         page := rt_empty_pages
         rt_empty_pages := __peek64(page)
-    } elif size == NODE_PAGE {
+    } else {
         if rt_page_ptr == rt_page_end {
             alloc pages := rt_heap_bytes < NODE_PAGE << 10 ? NODE_PAGES : NODE_PAGES << 3
             rt_page_ptr := (rt_carve((pages + 1) * NODE_PAGE) + NODE_PAGE - 1) & (0 - NODE_PAGE)
@@ -736,13 +800,12 @@ proc rt_node_page(bin, step, tag) {
         }
         page := rt_page_ptr
         rt_page_ptr := rt_page_ptr + size
-    } else {
-        page := os_alloc(size)
-        rt_big_asked(size)
     }
     __poke64(page, rt_pages)
-    __poke64(page + PAGE_TAG, tag)
+    __poke64(page + PAGE_TAG, tag)             # and its age
     __poke64(page + PAGE_STEP, step)
+    __poke64(page + PAGE_SIDE, 0)
+    __poke64(page + PAGE_INVERSE, 4294967296 // step + 1)
     rt_pages := page
     alloc v := page + PAGE_NODES
     alloc last := page + size - step
@@ -751,33 +814,100 @@ proc rt_node_page(bin, step, tag) {
         v := v + step
     }
     __poke64(page + PAGE_END, v)
-    # No node of this kind is left, so what the last search left is used.
-    alloc spare := rt_bins + BIN_SPARE + tag * 8
-    rt_node_spent := rt_node_spent + size + __peek64(spare)
-    __poke64(spare, 0)
-    if rt_node_spent > rt_node_limit and rt_cycles_due == 0 and rt_search_skip == 0 {
-        rt_cycles_due := 1
+    return page
+}
+
+proc rt_page_size(page) {
+    alloc step := __peek64(page + PAGE_STEP)
+    return step <= 1024 ? NODE_PAGE : step
+}
+
+# Its nodes that were put aside go back to their bin. Returns how many bytes these are.
+proc rt_page_back(page, bin) {
+    alloc step := __peek64(page + PAGE_STEP)
+    alloc end := __peek64(page + PAGE_END)
+    alloc room := 0
+    alloc v := page + PAGE_NODES
+    loop v < end {
+        if __peek64(v + NODE_FREE) == -1 and __peek64(v + NODE_BEFORE) == PUT_ASIDE {
+            rt_node_free(bin, v)
+            room := room + step
+        }
+        v := v + step
     }
-    return __peek64(bin)
+    return room
+}
+
+# All the free nodes of a page leave their bin.
+proc rt_page_aside(page) {
+    alloc bin := rt_page_bin(page)
+    alloc step := __peek64(page + PAGE_STEP)
+    alloc end := __peek64(page + PAGE_END)
+    alloc v := page + PAGE_NODES
+    loop v < end {
+        if __peek64(v + NODE_FREE) == -1 and __peek64(v + NODE_BEFORE) != PUT_ASIDE { rt_node_aside(bin, v) }
+        v := v + step
+    }
+    return bin
+}
+
+# Where a page goes that has become old: `room` bytes in it are free.
+proc rt_page_old(page, room) {
+    __poke32(page + PAGE_AGE, AGE_OLD)
+    rt_old_bytes := rt_old_bytes + rt_page_size(page) - room
+    if rt_page_is_full(page, room) {
+        __poke64(page, rt_old_pages)
+        rt_old_pages := page
+        return 0
+    }
+    alloc bin := rt_page_aside(page)
+    rt_old_room := rt_old_room + room
+    __poke64(page, __peek64(bin + BIN_PAGES))
+    __poke64(bin + BIN_PAGES, page)
+    return 0
+}
+
+# A page without a node can become one of any kind.
+proc rt_page_empty(page) {
+    rt_page_aside(page)
+    if __peek64(page + PAGE_STEP) > 1024 { return rt_free(page, PAGE_NODES + __peek64(page + PAGE_STEP)) }
+    __poke64(page, rt_empty_pages)
+    rt_empty_pages := page
+    return 0
+}
+
+# Is a page nearly full, when so many bytes are free?
+proc rt_page_is_full(page, room) {
+    return room < NODE_PAGE >> 3
+}
+
+# May a page without a node go to rt_empty_pages? tests/memory/checked.omg says
+# no when it still looks after what is free there.
+proc rt_page_may_go(page) {
+    return 1
+}
+
+# All the pages there are, for those who want to see them: they hang together in lists,
+# and this is the first page of list k, for k below PAGE_LISTS.
+alloc PAGE_LISTS := 387
+
+proc rt_page_list(k) {
+    if k == 0 { return rt_pages }
+    if k == 1 { return rt_old_pages }
+    if k == 2 { return rt_step_pages }
+    return __peek64(rt_bins + BIN_PAGES + BIN_LIST + (k - 3) * 8)
 }
 
 # The young pages are old from now on, without a search.
 proc rt_pages_age() {
-    alloc page := rt_pages
-    loop page != rt_old_pages {
-        if __peek64(page + PAGE_STEP) > 1024 {
-            # Never old: such a page would have to stay in front.
-            return 0
-        }
-        page := __peek64(page)
-    }
-    page := rt_pages
-    loop page != rt_old_pages {
+    loop rt_pages != 0 {
+        alloc page := rt_pages
+        rt_pages := __peek64(page)
         __poke32(page + PAGE_AGE, AGE_OLD)
-        rt_old_bytes := rt_old_bytes + NODE_PAGE
-        page := __peek64(page)
+        rt_old_bytes := rt_old_bytes + rt_page_size(page)
+        __poke64(page, rt_old_pages)
+        rt_old_pages := page
     }
-    rt_old_pages := rt_pages
     rt_node_spent := 0
     rt_node_limit := NODE_FIRST
     if rt_old_bytes > rt_old_limit { rt_old_due() }
@@ -788,69 +918,131 @@ proc rt_pages_age() {
 # the last of these found little, there must also have been ten times as much time
 # as it takes, so that a program that only grows does not spend much on them. A
 # node needs 60 to 100 ns and is about 64 bytes: that is 1 us for each of them.
-# But 8 times as much as the last one left is never without a search.
+# But 4 times as much as the last one left is never without a search.
 proc rt_old_due() {
     alloc passed := os_clock_ms() - rt_whole_ms
-    if rt_whole_poor and passed >= 0 and passed < rt_old_bytes >> 16 and rt_old_bytes < rt_old_most {
+    if rt_whole_poor and passed >= 0 and passed < rt_old_bytes >> 17 and rt_old_bytes < rt_old_most {
         rt_old_limit := rt_old_bytes + (rt_old_bytes >> 2)
     } else {
-        rt_cycles_due := 2
+        rt_cycles_due := rt_cycles_due | DUE_ALL
     }
     return 0
 }
 
-# Is a node in an old page? `tag` is what it is.
-proc rt_is_old(tag, v) {
-    if tag == T_CLOSURE and __peek32(v + C_NCAPS) > (1024 - C_CAPS) >> 3 { return 0 }
-    return __peek32((v & (0 - NODE_PAGE)) + PAGE_AGE) == AGE_OLD
+proc rt_collect() {
+    if rt_step_wait > 0 {
+        rt_step_wait := rt_step_wait - 1
+        return 0
+    }
+    alloc due := rt_cycles_due
+    rt_cycles_due := 0
+    if rt_miscounted { return 0 }
+    if rt_step_kind != STEP_NONE {
+        # One thing at a time.
+        if due & DUE_YOUNG { rt_search_young(1) } else { rt_search_step(rt_step_units()) }
+        if rt_step_kind != STEP_NONE {
+            rt_cycles_due := rt_cycles_due | DUE_STEP
+            rt_step_wait := STEP_EVERY
+        }
+        return 0
+    }
+    alloc big := rt_big_bytes
+    rt_search_young(due & DUE_YOUNG)
+    # Have the larger blocks grown because of values that are gone now? Then
+    # there is no need to look at the old ones.
+    if due & DUE_ALL or due & DUE_GROWN and rt_big_bytes > rt_big_limit - (BIG_FIRST >> 1) {
+        rt_step_first(big)
+    }
+    return 0
 }
 
-# Add `by` to the counts of the nodes that v holds, but for the old ones that are
-# passed over. Returns whether there are any.
-proc rt_node_recount(tag, v, by) {
-    alloc any := 0
-    alloc at := 0
-    alloc end := 0
-    alloc step := 16
+# --- The young ones, in one go --------------------------------------------------
+#
+# rt_search_young goes over the nodes of the young pages three times:
+#
+#   1. From the count of each node it takes away what other nodes hold.
+#      What is left is held from outside: by variables, by the stack, by
+#      the runtime itself, by old nodes. A node that holds no other is marked as a
+#      leaf: there is nothing to follow.
+#   2. From each node with something left it follows what that holds, marks
+#      all it comes to, and gives back the counts on the way.
+#   3. What has no mark is held only by others that have none. All of it is
+#      freed. What it held of the marked ones was not given back, so their
+#      counts are right.
+#
+# A node with many items is not looked into: a large table in a young page would make
+# each of these searches long. It counts as held from outside, and so does all that it
+# holds.
+
+proc rt_is_large(tag, v) {
+    if tag == T_LIST { return __peek64(v + L_LEN) > LARGE_NODE }
+    if tag == T_DICT { return __peek64(v + D_USED) > LARGE_NODE }
+    return 0
+}
+
+proc rt_is_old(tag, v) {
+    return __peek32(rt_page_of(tag, v) + PAGE_AGE) == AGE_OLD
+}
+
+# What a node holds: a row of values from rt_held_at to rt_held_end, rt_held_step
+# bytes apart. With 8 bytes they are cells and have no tag, or 0; else the tag
+# is behind the value.
+alloc rt_held_at := 0
+alloc rt_held_end := 0
+alloc rt_held_step := 0
+
+proc rt_held(tag, v) {
     if tag == T_LIST {
+        rt_held_at := __peek64(v + L_ITEMS)
+        rt_held_end := rt_held_at + __peek64(v + L_LEN) * 16
+        rt_held_step := 16
+    } elif tag == T_DICT {
+        rt_held_at := __peek64(v + D_ENTRIES) + 16
+        rt_held_end := rt_held_at + __peek64(v + D_USED) * 32
+        rt_held_step := 32
+    } elif tag == T_CELL {
+        rt_held_at := v + 8
+        rt_held_end := v + 24
+        rt_held_step := 16
+    } else {
+        rt_held_at := v + C_CAPS
+        rt_held_end := rt_held_at + __peek32(v + C_NCAPS) * 8
+        rt_held_step := 8
+    }
+    return 0
+}
+
+# Add `by` to the counts of the nodes that v holds, but for the old ones. Returns
+# whether there are any.
+proc rt_node_recount(tag, v, by) {
+    alloc at := v + 8
+    alloc end := v + 24
+    alloc step := 16
+    if tag == T_DICT {
+        at := __peek64(v + D_ENTRIES) + 16
+        end := at + __peek64(v + D_USED) * 32
+        step := 32
+    } elif tag == T_LIST {
         at := __peek64(v + L_ITEMS)
         end := at + __peek64(v + L_LEN) * 16
-    } elif tag == T_DICT {
-        at := __peek64(v + D_ENTRIES)
-        end := at + __peek64(v + D_USED) * 32
-        at := at + 16
-        step := 32
-    } elif tag == T_CELL {
-        at := v + 8
-        end := v + 24
-    } else {
+    } elif tag == T_CLOSURE {
         at := v + C_CAPS
         end := at + __peek32(v + C_NCAPS) * 8
-        loop at < end {
-            alloc cell := __peek64(at)
-            if cell != 0 and (rt_whole or rt_is_old(T_CELL, cell) == 0) {
-                any := 1
-                alloc n := __peek64(cell) + by
-                __poke64(cell, n)
-                if (n & TOO_SMALL) != 0 {
-                    rt_miscounted := 1
-                }
-            }
-            at := at + 8
-        }
-        return any
+        step := 8
     }
+    alloc any := 0
     loop at < end {
-        alloc t := __peek64(at + 8)
-        if t >= T_LIST and t <= T_CELL {
+        alloc t := step == 8 ? T_CELL - T_LIST : __peek64(at + 8) - T_LIST
+        if __ult(t, T_CELL - T_LIST + 1) {
             alloc o := __peek64(at)
-            alloc n := __peek64(o)
-            if n < FOREVER and (rt_whole or rt_is_old(t, o) == 0) {
-                any := 1
-                n := n + by
-                __poke64(o, n)
-                if (n & TOO_SMALL) != 0 {
-                    rt_miscounted := 1
+            if o != 0 {
+                alloc page := o & (0 - NODE_PAGE)
+                if t == T_CLOSURE - T_LIST { page := rt_page_of(T_CLOSURE, o) }
+                if __peek32(page + PAGE_AGE) != AGE_OLD {
+                    any := 1
+                    alloc n := __peek64(o) + by
+                    __poke64(o, n)
+                    if (n & TOO_SMALL) != 0 { rt_miscounted := 1 }
                 }
             }
         }
@@ -862,47 +1054,16 @@ proc rt_node_recount(tag, v, by) {
 # Give back what v holds, whose turn has come. Nodes without a mark get one
 # and are put at `top`, the end of those that wait. Returns the new end.
 proc rt_node_follow(tag, v, top) {
-    alloc at := 0
-    alloc end := 0
-    alloc step := 16
-    if tag == T_LIST {
-        at := __peek64(v + L_ITEMS)
-        end := at + __peek64(v + L_LEN) * 16
-    } elif tag == T_DICT {
-        at := __peek64(v + D_ENTRIES)
-        end := at + __peek64(v + D_USED) * 32
-        at := at + 16
-        step := 32
-    } elif tag == T_CELL {
-        at := v + 8
-        end := v + 24
-    } else {
-        at := v + C_CAPS
-        end := at + __peek32(v + C_NCAPS) * 8
-        loop at < end {
-            alloc cell := __peek64(at)
-            if cell != 0 and (rt_whole or rt_is_old(T_CELL, cell) == 0) {
-                alloc n := __peek64(cell) + 1
-                if n < MARKED {
-                    if (n & LEAF) == 0 {
-                        __poke64(top, cell | T_CELL)
-                        top := top + 8
-                    }
-                    n := n + MARKED
-                }
-                __poke64(cell, n)
-            }
-            at := at + 8
-        }
-        return top
-    }
+    rt_held(tag, v)
+    alloc at := rt_held_at
+    alloc end := rt_held_end
+    alloc step := rt_held_step
     loop at < end {
-        alloc t := __peek64(at + 8)
+        alloc t := step == 8 ? T_CELL : __peek64(at + 8)
         if t >= T_LIST and t <= T_CELL {
             alloc o := __peek64(at)
-            alloc n := __peek64(o)
-            if n < FOREVER and (rt_whole or rt_is_old(t, o) == 0) {
-                n := n + 1
+            if o != 0 and rt_is_old(t, o) == 0 {
+                alloc n := __peek64(o) + 1
                 if n < MARKED {
                     if (n & LEAF) == 0 {
                         __poke64(top, o | t)
@@ -918,82 +1079,55 @@ proc rt_node_follow(tag, v, top) {
     return top
 }
 
-# A node that is freed held this. Of the nodes only the old ones that the search
-# has passed over still have their count for it.
+# A node that is freed held this. Of the nodes only the old ones still have their
+# count for it. The others go as well; some are free already, and what is in them says
+# nothing about their size.
 proc rt_node_let_go(tag, v) {
-    if tag >= T_LIST and tag <= T_CELL and (rt_whole or rt_is_old(tag, v) == 0) {
-        return 0
+    if tag >= T_LIST and tag <= T_CELL {
+        if __peek64(v + NODE_FREE) == -1 or rt_is_old(tag, v) == 0 { return 0 }
     }
     return rt_drop(tag, v)
 }
 
-# Free what a node holds that only others like it hold. Returns where its memory
-# belongs.
+# Free what a node holds that only others like it hold.
 proc rt_node_empty(tag, v) {
-    if tag == T_LIST {
-        alloc items := __peek64(v + L_ITEMS)
-        alloc end := items + __peek64(v + L_LEN) * 16
-        alloc at := items
-        loop at < end {
-            alloc t := __peek64(at + 8)
-            if t >= T_STR { rt_node_let_go(t, __peek64(at)) }
-            at := at + 16
-        }
-        if __peek64(v + L_CAP) > 0 {
-            rt_free(items, __peek64(v + L_CAP) * 16)
-        }
-        return rt_bins + BIN_LIST
+    if tag == T_CLOSURE and __peek64(v + C_NPARAMS) == STANDING { __icall1(rt_co_drop, v) }
+    rt_held(tag, v)
+    alloc at := rt_held_at
+    alloc end := rt_held_end
+    alloc step := rt_held_step
+    loop at < end {
+        alloc t := step == 8 ? T_CELL : __peek64(at + 8)
+        if t >= T_STR and __peek64(at) != 0 { rt_node_let_go(t, __peek64(at)) }
+        if step == 32 and __peek64(at - 16) != 0 { rt_drop(T_STR, __peek64(at - 16)) }
+        at := at + step
     }
-    if tag == T_DICT {
-        alloc entries := __peek64(v + D_ENTRIES)
-        alloc end := entries + __peek64(v + D_USED) * 32
-        alloc at := entries
-        loop at < end {
-            if __peek64(at) != 0 {
-                rt_drop(T_STR, __peek64(at))
-            }
-            alloc t := __peek64(at + 24)
-            if t >= T_STR { rt_node_let_go(t, __peek64(at + 16)) }
-            at := at + 32
-        }
-        if __peek64(v + D_CAP) > 0 {
-            rt_entries_free(entries, __peek64(v + D_CAP))
-        }
+    if tag == T_LIST {
+        if __peek64(v + L_CAP) > 0 { rt_free(__peek64(v + L_ITEMS), __peek64(v + L_CAP) * 16) }
+    } elif tag == T_DICT {
+        if __peek64(v + D_CAP) > 0 { rt_entries_free(__peek64(v + D_ENTRIES), __peek64(v + D_CAP)) }
         if __peek64(v + D_INDEX) != 0 {
             rt_free(__peek64(v + D_INDEX), rt_index_size(__peek64(v + D_MASK)))
         }
-        return rt_bins + BIN_DICT
     }
-    if tag == T_CELL {
-        rt_node_let_go(__peek64(v + 16), __peek64(v + 8))
-        return rt_bins + BIN_CELL
-    }
-    if __peek64(v + C_NPARAMS) == STANDING { __icall1(rt_co_drop, v) }
-    if rt_whole == 0 {
-        alloc at := v + C_CAPS
-        alloc end := at + __peek32(v + C_NCAPS) * 8
-        loop at < end {
-            if __peek64(at) != 0 { rt_node_let_go(T_CELL, __peek64(at)) }
-            at := at + 8
-        }
-    }
-    return rt_closure_bin(__peek32(v + C_NCAPS))
+    return 0
 }
 
-# Take away the counts for everything that the nodes hold, and mark leaves.
-# Returns how many nodes are no leaves.
+# Take away the counts for everything that the young nodes hold, and mark leaves, and
+# the large ones, which are held from outside. Returns how many nodes there are to follow.
 proc rt_uncount_all() {
     alloc holders := 0
     alloc page := rt_pages
-    alloc stop := rt_whole ? 0 : rt_old_pages
-    loop page != stop {
+    loop page != 0 {
         alloc tag := __peek32(page + PAGE_TAG)
         alloc step := __peek64(page + PAGE_STEP)
         alloc end := __peek64(page + PAGE_END)
         alloc v := page + PAGE_NODES
         loop v < end {
             if __peek64(v + NODE_FREE) != -1 {
-                if rt_node_recount(tag, v, -1) {
+                if rt_is_large(tag, v) {
+                    __poke64(v, __peek64(v) + MARKED)
+                } elif rt_node_recount(tag, v, -1) {
                     holders := holders + 1
                 } else {
                     __poke64(v, __peek64(v) + LEAF)
@@ -1009,15 +1143,16 @@ proc rt_uncount_all() {
 # Undo that.
 proc rt_count_all() {
     alloc page := rt_pages
-    alloc stop := rt_whole ? 0 : rt_old_pages
-    loop page != stop {
+    loop page != 0 {
         alloc tag := __peek32(page + PAGE_TAG)
         alloc step := __peek64(page + PAGE_STEP)
         alloc end := __peek64(page + PAGE_END)
         alloc v := page + PAGE_NODES
         loop v < end {
             if __peek64(v + NODE_FREE) != -1 {
-                if rt_node_recount(tag, v, 1) == 0 {
+                if rt_is_large(tag, v) {
+                    __poke64(v, __peek64(v) - MARKED)
+                } elif rt_node_recount(tag, v, 1) == 0 {
                     __poke64(v, __peek64(v) - LEAF)
                 }
             }
@@ -1028,89 +1163,23 @@ proc rt_count_all() {
     return 0
 }
 
-# Pages without a node can become pages of any kind. Those of their nodes that
-# were free before this search have to come out of the bins; how many these are is
-# at PAGE_END.
-proc rt_pages_emptied(first) {
-    alloc page := first
-    loop page != 0 {
-        __poke32(page + PAGE_AGE, __peek64(page + PAGE_END) == 0 ? AGE_NEW : AGE_EMPTY)
-        page := __peek64(page)
-    }
-    loop first != 0 {
-        page := first
-        first := __peek64(page)
-        if __peek32(page + PAGE_AGE) == AGE_EMPTY {
-            rt_bin_without_emptied(page)
-        }
-        __poke64(page, rt_empty_pages)
-        rt_empty_pages := page
-    }
+# Something holds a node and has no count for it. Then nothing can be told from the
+# counts: never look again.
+proc rt_search_no_more() {
+    rt_miscounted := 1
+    rt_node_limit := FOREVER
+    rt_old_limit := FOREVER
+    rt_big_limit := FOREVER
+    rt_heap_limit := FOREVER
     return 0
 }
 
-# Take the nodes of `page`, and of the emptied pages after it that are like it,
-# out of their bin. A page is only made when its bin is empty, so all that come
-# before these nodes were freed later than the first of the pages was made.
-proc rt_bin_without_emptied(page) {
-    alloc tag := __peek32(page + PAGE_TAG)
-    alloc step := __peek64(page + PAGE_STEP)
-    alloc bin := rt_bins + BIN_CLOSURES + (step >> 4) * 8
-    if tag == T_LIST {
-        bin := rt_bins + BIN_LIST
-    } elif tag == T_DICT {
-        bin := rt_bins + BIN_DICT
-    } elif tag == T_CELL {
-        bin := rt_bins + BIN_CELL
-    }
-    alloc nodes := 0
-    loop page != 0 {
-        if __peek32(page + PAGE_AGE) == AGE_EMPTY and __peek32(page + PAGE_TAG) == tag and __peek64(page + PAGE_STEP) == step {
-            __poke32(page + PAGE_AGE, AGE_TAKEN)
-            nodes := nodes + __peek64(page + PAGE_END)
-        }
-        page := __peek64(page)
-    }
-    alloc v := __peek64(bin)
-    loop nodes > 0 and v != 0 {
-        if __peek32((v & (0 - NODE_PAGE)) + PAGE_AGE) == AGE_TAKEN {
-            __poke64(bin, __peek64(v))
-            nodes := nodes - 1
-        } else {
-            bin := v
-        }
-        v := __peek64(v)
-    }
-    return 0
-}
-
-# Does this search leave a page nearly full, when so many bytes are free?
-proc rt_page_is_full(page, spare) {
-    return spare < NODE_PAGE >> 3
-}
-
-# May a page without a node go to rt_empty_pages? tests/memory/checked.omg says
-# no when it still looks after what is free there.
-proc rt_page_may_go() {
-    return 1
-}
-
-proc rt_collect() {
-    rt_whole := rt_cycles_due == 2 or rt_old_pages == 0
-    alloc grown := rt_cycles_due == 3
-    alloc usual := rt_cycles_due == 1
-    rt_cycles_due := 0
-    alloc big := rt_big_bytes
+# `usual`: it is done because of the nodes that were asked for.
+proc rt_search_young(usual) {
     alloc holders := rt_uncount_all()
     if rt_miscounted {
-        # Something holds a node and has no count for it. Then nothing can
-        # be told from the counts: put them back, and never look again.
         rt_count_all()
-        rt_node_limit := FOREVER
-        rt_old_limit := FOREVER
-        rt_big_limit := FOREVER
-        rt_heap_limit := FOREVER
-        return 0
+        return rt_search_no_more()
     }
     alloc room := (holders * 8 + 4095) & -4096
     if room > 0 and not os_has_room(room) {
@@ -1123,8 +1192,7 @@ proc rt_collect() {
         bottom := os_alloc(room)
     }
     alloc page := rt_pages
-    alloc stop := rt_whole ? 0 : rt_old_pages
-    loop page != stop {
+    loop page != 0 {
         alloc tag := __peek32(page + PAGE_TAG)
         alloc step := __peek64(page + PAGE_STEP)
         alloc end := __peek64(page + PAGE_END)
@@ -1151,114 +1219,88 @@ proc rt_collect() {
     if room > 0 {
         os_free(bottom, room)
     }
-    alloc kept := 0
-    alloc freed := 0
-    alloc young_bytes := 0
     alloc k := T_LIST
     loop k <= T_CELL {
         __poke64(rt_bins + BIN_SPARE + k * 8, 0)
         k := k + 1
     }
-    if rt_whole == 0 {
-        # An old node that goes with one of the young takes others with it. They
-        # have to be as they are otherwise.
-        page := rt_pages
-        loop page != stop {
-            alloc step := __peek64(page + PAGE_STEP)
-            alloc end := __peek64(page + PAGE_END)
-            alloc v := page + PAGE_NODES
-            loop v < end {
-                alloc n := __peek64(v)
-                if n >= MARKED and __peek64(v + NODE_FREE) != -1 { __poke64(v, n & (LEAF - 1)) }
-                v := v + step
-            }
-            page := __peek64(page)
-        }
-    }
-    # The pages that stay young, the last of them, and those that are old. What a
-    # page is told now is only said in it when all is done.
-    alloc young := 0
-    alloc last := 0
-    alloc old := stop
-    alloc empty := 0
-    alloc old_bytes := rt_whole ? 0 : rt_old_bytes
+    # An old node that goes with one of the young takes others with it. They
+    # have to be as they are otherwise.
     page := rt_pages
-    loop page != stop {
+    loop page != 0 {
+        alloc step := __peek64(page + PAGE_STEP)
+        alloc end := __peek64(page + PAGE_END)
+        alloc v := page + PAGE_NODES
+        loop v < end {
+            alloc n := __peek64(v)
+            if n >= MARKED and __peek64(v + NODE_FREE) != -1 { __poke64(v, n & (LEAF - 1)) }
+            v := v + step
+        }
+        page := __peek64(page)
+    }
+    # Where a page belongs is only said in it when all is done: before that it has to
+    # be seen that the nodes in it were young.
+    alloc kept := 0
+    alloc freed := 0
+    alloc young := 0
+    alloc old := 0
+    alloc empty := 0
+    page := rt_pages
+    loop page != 0 {
         alloc tag := __peek32(page + PAGE_TAG)
         alloc step := __peek64(page + PAGE_STEP)
         alloc end := __peek64(page + PAGE_END)
         alloc next := __peek64(page)
+        alloc bin := rt_page_bin(page)
         alloc v := page + PAGE_NODES
         alloc spare := 0
-        alloc used := 0
+        alloc gone := 0
         loop v < end {
             if __peek64(v + NODE_FREE) == -1 {
                 spare := spare + step
-            } elif __peek64(v) & (LEAF - 1) != 0 {
-                used := used + step
+            } elif __peek64(v) & (LEAF - 1) == 0 {
+                rt_node_empty(tag, v)
+                rt_node_free(bin, v)
+                gone := gone + step
             }
             v := v + step
         }
+        spare := spare + gone
+        freed := freed + gone
+        alloc used := end - page - PAGE_NODES - spare
         kept := kept + used
-        freed := freed + (end - page - PAGE_NODES - spare - used)
-        v := page + PAGE_NODES
-        if used == 0 and step <= 1024 and rt_page_may_go() {
-            loop v < end {
-                if __peek64(v + NODE_FREE) != -1 { rt_node_empty(tag, v) }
-                v := v + step
-            }
-            __poke64(page + PAGE_END, spare // step)
+        if used == 0 and rt_page_may_go(page) {
             __poke64(page, empty)
             empty := page
-            page := next
-            continue
-        }
-        spare := end - page - PAGE_NODES - used
-        loop v < end {
-            if __peek64(v + NODE_FREE) != -1 {
-                alloc n := __peek64(v) & (LEAF - 1)
-                if n != 0 {
-                    __poke64(v, n)
-                } else {
-                    alloc bin := rt_node_empty(tag, v)
-                    rt_node_free(bin, v)
-                }
-            }
-            v := v + step
-        }
-        alloc cell := rt_bins + BIN_SPARE + tag * 8
-        __poke64(cell, __peek64(cell) + spare)
-        alloc age := step <= 1024 and rt_page_is_full(page, spare) ? __peek32(page + PAGE_AGE) + 1 : AGE_NEW
-        if age >= AGE_OLD {
+        } elif __peek32(page + PAGE_AGE) + 1 >= AGE_OLD {
             __poke64(page, old)
+            __poke32(page + PAGE_ROOM, spare)
             old := page
-            old_bytes := old_bytes + NODE_PAGE
         } else {
-            if last == 0 { last := page }
+            alloc cell := rt_bins + BIN_SPARE + tag * 8
+            __poke64(cell, __peek64(cell) + spare)
             __poke64(page, young)
-            __poke32(page + PAGE_AGE, age)
             young := page
-            young_bytes := young_bytes + end - page
         }
         page := next
     }
-    page := old
-    loop page != stop {
-        __poke32(page + PAGE_AGE, AGE_OLD)
+    rt_pages := young
+    page := young
+    loop page != 0 {
+        __poke32(page + PAGE_AGE, AGE_SEEN)
         page := __peek64(page)
     }
-    rt_pages := old
-    if last != 0 {
-        __poke64(last, old)
-        rt_pages := young
+    loop old != 0 {
+        page := old
+        old := __peek64(page)
+        rt_page_old(page, __peek32(page + PAGE_ROOM))
     }
-    rt_old_pages := old
-    rt_old_bytes := old_bytes
-    if empty != 0 {
-        rt_pages_emptied(empty)
+    loop empty != 0 {
+        page := empty
+        empty := __peek64(page)
+        rt_page_empty(page)
     }
-    # The next search comes when as much again was asked for as is young now.
-    alloc poor := freed * 8 <= kept
+    alloc poor := freed <= kept
     if poor == 0 and usual {
         rt_search_poor := 0
         rt_search_skip := 0
@@ -1267,34 +1309,1045 @@ proc rt_collect() {
         rt_search_skip := (1 << rt_search_poor) - 1
     }
     rt_node_spent := 0
-    rt_node_limit := young_bytes
-    if rt_node_limit < NODE_FIRST {
-        rt_node_limit := NODE_FIRST
+    rt_node_limit := NODE_FIRST
+    if rt_old_bytes > rt_old_limit { rt_old_due() }
+    return 0
+}
+
+# --- All of them, in steps ------------------------------------------------------
+#
+# Between two steps the program goes on. It knows nothing of a search, so what the
+# steps have read of a value may be wrong a moment later. But what nobody can reach
+# any more does not change, and nobody can reach it later either. So the steps make
+# a guess that has all in it that was garbage when they began, and maybe other nodes.
+# Whether it is right is found out for each ring of nodes that hold each other by
+# itself, from the counts, in one go and just before it is freed (rt_ring_test).
+# Only that has to be right for nothing to be freed that is in use.
+#
+#   STEP_GATHER  All old pages, and the young ones too, come into one list. Each node
+#                in them gets a number of 32 bits beside its page, its side.
+#   STEP_COUNT   To the side of each node its count is added, and 1 taken away for each
+#                node that holds it. SIDE_LEAF is added when it holds no other.
+#   STEP_FOLLOW  What is not 0 now is held from outside. All that can be reached from
+#                there gets SIDE_LIVE.
+#   STEP_SIZE    How many are 0 still? These are the guess. Those that are leaves are
+#                garbage as well, but they can be in no ring, and go with those that
+#                hold them.
+#   STEP_LIST    They get numbers, which are in their sides from then on.
+#   STEP_GROUPS  From each of them, all that can be reached is tested together, if it is not
+#                much. Most garbage goes here.
+#   STEP_RINGS   Tarjan's algorithm finds the rings among the rest: sets of nodes in which
+#                each can be reached from each other one. Each is tested, and freed if
+#                it is one that nobody holds. What hangs on it goes with it, as always when
+#                a count goes down to 0.
+#   STEP_FREE    A ring that was held by others of the guess is tested once more, when
+#                those are gone. Tarjan's algorithm finds a ring after all that it holds,
+#                so they were written down from the end.
+#   STEP_TIDY    The pages go where they belong.
+#
+# A node that is made in the meantime can be in one of these pages, at a place that was
+# free. It is taken for one that is in use, or for what was there before; the test sees
+# to it.
+alloc STEP_NONE := 0
+alloc STEP_GATHER := 1
+alloc STEP_COUNT := 2
+alloc STEP_FOLLOW := 3
+alloc STEP_GROUPS := 4
+alloc STEP_SIZE := 5
+alloc STEP_LIST := 6
+alloc STEP_RINGS := 7
+alloc STEP_FREE := 8
+alloc STEP_TIDY := 9
+
+alloc SIDE_LEAF := 2147483648          # 2 ** 31
+alloc SIDE_COUNT := 2147483647         # the other bits
+alloc SIDE_LIVE := 2147483647
+alloc SIDE_NEW := 1073741824           # for a place that is free: not 0
+alloc SIDE_PIECE := 1048576            # the sides are in blocks of this size
+alloc STEP_ITEMS := 1000               # so many items of a node at a time
+alloc STACK_PIECE := 65536
+
+# How much is done in a step is counted in units, one for each node and each node that
+# it holds. One takes 10 to 15 ns, and a node needs 6 to 10 in all. A step comes each
+# time that the program has made so many nodes, so about twelve are searched for each
+# one that is made: the longer a search takes, the more garbage there is that it has
+# not seen. When larger blocks are asked for it comes sooner.
+alloc STEP_EVERY := 300
+alloc STEP_UNITS := 30000
+alloc STEP_MOST := 60000
+
+alloc rt_step_kind := STEP_NONE
+alloc rt_step_left := 0        # units
+alloc rt_step_wait := 0        # how many nodes are made before the next step
+alloc rt_step_due := 0         # bytes that were asked for since the last one
+alloc rt_step_pages := 0       # the pages that are searched,
+alloc rt_step_last_page := 0   # and the last of them
+alloc rt_step_page := 0        # the one whose turn it is,
+alloc rt_step_node := 0        # the node in it, or its number,
+alloc rt_step_item := 0        # and how many of its items are done
+alloc rt_step_any := 0         # did it hold a node?
+alloc rt_step_now := 0         # the node that is followed, with its tag
+alloc rt_step_bin := 0
+alloc rt_step_big := 0         # rt_big_bytes at the beginning
+alloc rt_step_live := 0        # bytes of nodes that were in use then,
+alloc rt_step_dead := 0        # and of those that were not
+alloc rt_side_pieces := 0
+alloc rt_side_ptr := 0
+alloc rt_side_end := 0
+alloc rt_stack := 0            # the nodes that wait: [0] the piece before this one
+alloc rt_stack_top := 0
+
+# So many bytes were asked for.
+proc rt_step_owed(bytes) {
+    rt_step_due := rt_step_due + bytes
+    if rt_step_due > NODE_PAGE * 2 { rt_step_wait := 0 }
+    return 0
+}
+
+proc rt_step_units() {
+    alloc units := (rt_step_due >> 3) * 15
+    rt_step_due := 0
+    if units < STEP_UNITS { return STEP_UNITS }
+    return units > STEP_MOST ? STEP_MOST : units
+}
+
+# The first step comes right after a search of the young. `big` is rt_big_bytes before it.
+proc rt_step_first(big) {
+    if rt_miscounted { return 0 }
+    rt_old_limit := FOREVER
+    rt_heap_limit := FOREVER
+    rt_big_limit := FOREVER
+    rt_pages_age()
+    if rt_sides == 0 {
+        rt_sides := rt_alloc(STEP_ITEMS * 16)
+        rt_group := rt_alloc(TOGETHER_MOST * 16)
     }
-    if rt_whole {
-        rt_whole_ms := os_clock_ms()
-        rt_whole_poor := poor
-        rt_old_most := (old_bytes < OLD_FIRST ? OLD_FIRST : old_bytes) * 8
-        rt_old_limit := old_bytes * 2
-        if rt_old_limit < OLD_FIRST {
-            rt_old_limit := OLD_FIRST
+    rt_step_big := big
+    rt_step_live := 0
+    rt_step_dead := 0
+    rt_step_pages := 0
+    rt_step_bin := rt_bins + BIN_PAGES
+    rt_step_kind := STEP_GATHER
+    rt_step_due := 0
+    rt_step_wait := 0
+    rt_cycles_due := DUE_STEP
+    return 0
+}
+
+proc rt_search_step(units) {
+    rt_step_left := units
+    loop rt_step_left > 0 and rt_step_kind != STEP_NONE {
+        if rt_step_kind == STEP_GATHER {
+            rt_step_gather()
+        } elif rt_step_kind == STEP_COUNT {
+            rt_step_count()
+        } elif rt_step_kind == STEP_FOLLOW {
+            rt_step_follow()
+        } elif rt_step_kind == STEP_SIZE {
+            rt_step_size()
+        } elif rt_step_kind == STEP_LIST {
+            rt_step_list()
+        } elif rt_step_kind == STEP_GROUPS {
+            rt_step_groups()
+        } elif rt_step_kind == STEP_RINGS {
+            rt_step_rings()
+        } elif rt_step_kind == STEP_FREE {
+            rt_step_free()
+        } else {
+            rt_step_tidy()
         }
-    } elif old_bytes > rt_old_limit {
-        rt_old_due()
     }
-    if rt_whole == 0 {
-        # Have the larger blocks grown because of values that are gone now? Then
-        # there is no need to look at the old ones.
-        if grown and rt_big_bytes > rt_big_limit - (BIG_FIRST >> 1) {
-            rt_cycles_due := 2
+    return 0
+}
+
+# On with the next kind, from the first page.
+proc rt_step_next(kind) {
+    rt_step_kind := rt_miscounted ? STEP_TIDY : kind
+    rt_step_page := rt_step_pages
+    rt_step_node := 0
+    rt_step_item := 0
+    return 0
+}
+
+proc rt_page_length(page) {
+    return (__peek64(page + PAGE_END) - page - PAGE_NODES) // __peek64(page + PAGE_STEP)
+}
+
+proc rt_step_gather() {
+    loop rt_step_left > 0 {
+        alloc page := rt_old_pages
+        if page != 0 {
+            rt_old_pages := __peek64(page)
+            rt_step_left := rt_step_left - 4
+        } else {
+            loop rt_step_bin < rt_bins + 2 * BIN_PAGES and __peek64(rt_step_bin) == 0 { rt_step_bin := rt_step_bin + 8 }
+            if rt_step_bin == rt_bins + 2 * BIN_PAGES {
+                rt_old_bytes := 0              # rt_page_old() counts them again
+                rt_old_room := 0
+                return rt_step_next(STEP_COUNT)
+            }
+            page := __peek64(rt_step_bin)
+            __poke64(rt_step_bin, __peek64(page))
+            rt_page_back(page, rt_step_bin - BIN_PAGES)
+            rt_step_left := rt_step_left - rt_page_length(page)
         }
+        alloc size := (rt_page_length(page) * 4 + 15) & -16
+        if rt_side_ptr + size > rt_side_end and not os_has_room(SIDE_PIECE) {
+            # No memory for this either. The program goes on without a search.
+            __poke64(page + PAGE_SIDE, 0)
+            __poke32(page + PAGE_ROOM, 0)
+            __poke64(page, rt_step_pages)
+            rt_step_pages := page
+            rt_step_live := rt_old_bytes
+            return rt_step_next(STEP_TIDY)
+        }
+        if rt_side_ptr + size > rt_side_end {
+            alloc piece := os_alloc(SIDE_PIECE)
+            __poke64(piece, rt_side_pieces)
+            rt_side_pieces := piece
+            rt_side_ptr := piece + 16
+            rt_side_end := piece + SIDE_PIECE
+        }
+        __poke64(page + PAGE_SIDE, rt_side_ptr)
+        rt_side_ptr := rt_side_ptr + size
+        __poke32(page + PAGE_ROOM, 0)
+        # Those of lists come last: most lists belong to an object, and go with it
+        # when STEP_GROUPS has come to that.
+        if __peek32(page + PAGE_TAG) != T_LIST or rt_step_pages == 0 {
+            if rt_step_pages == 0 { rt_step_last_page := page }
+            __poke64(page, rt_step_pages)
+            rt_step_pages := page
+        } else {
+            __poke64(page, 0)
+            __poke64(rt_step_last_page, page)
+            rt_step_last_page := page
+        }
+    }
+    return 0
+}
+
+# Which node of its page is it?
+proc rt_page_number(page, v) {
+    return (v - page - PAGE_NODES) * __peek32(page + PAGE_INVERSE) >> 32
+}
+
+# What v holds of the nodes that are searched: [where its side is, the node and its tag] from
+# rt_sides on, for rt_sides_most items of v at most, from the one whose number is
+# rt_step_item. Returns the end. rt_sides_more is 1 if there are more items after them.
+alloc rt_sides := 0
+alloc rt_sides_most := STEP_ITEMS
+alloc rt_sides_more := 0
+
+proc rt_sides_of(tag, v) {
+    alloc at := v + 8
+    alloc end := v + 24
+    alloc step := 16
+    if tag == T_DICT {
+        at := __peek64(v + D_ENTRIES) + 16
+        end := at + __peek64(v + D_USED) * 32
+        step := 32
+    } elif tag == T_LIST {
+        at := __peek64(v + L_ITEMS)
+        end := at + __peek64(v + L_LEN) * 16
+    } elif tag == T_CLOSURE {
+        at := v + C_CAPS
+        end := at + __peek32(v + C_NCAPS) * 8
+        step := 8
+    }
+    rt_sides_more := 0
+    if end - at > rt_sides_most * 8 {
+        at := at + rt_step_item * step
+        if end - at > rt_sides_most * step {
+            end := at + rt_sides_most * step
+            rt_step_item := rt_step_item + rt_sides_most
+            rt_sides_more := 1
+        }
+    }
+    rt_step_left := rt_step_left - 2 - (end - at >> 5)
+    alloc to := rt_sides
+    loop at < end {
+        # With 8 bytes they are cells and have no tag, or 0.
+        alloc t := step == 8 ? T_CELL - T_LIST : __peek64(at + 8) - T_LIST
+        if __ult(t, T_CELL - T_LIST + 1) {
+            alloc o := __peek64(at)
+            if o != 0 {
+                alloc page := o & (0 - NODE_PAGE)
+                if t == T_CLOSURE - T_LIST { page := rt_page_of(T_CLOSURE, o) }
+                alloc sides := __peek64(page + PAGE_SIDE)
+                if sides != 0 {
+                    __poke64(to, sides + ((o - page - PAGE_NODES) * __peek32(page + PAGE_INVERSE) >> 32) * 4)
+                    __poke64(to + 8, o + t + T_LIST)
+                    to := to + 16
+                }
+            }
+        }
+        at := at + step
+    }
+    return to
+}
+
+proc rt_step_count() {
+    loop rt_step_page != 0 {
+        alloc page := rt_step_page
+        alloc tag := __peek32(page + PAGE_TAG)
+        alloc step := __peek64(page + PAGE_STEP)
+        alloc end := __peek64(page + PAGE_END)
+        alloc v := rt_step_node == 0 ? page + PAGE_NODES : rt_step_node
+        loop v < end {
+            if rt_step_left <= 0 {
+                rt_step_node := v
+                return 0
+            }
+            alloc side := __peek64(page + PAGE_SIDE) + rt_page_number(page, v) * 4
+            alloc more := 0
+            if __peek64(v + NODE_FREE) == -1 {
+                __poke32(side, __peek32(side) + SIDE_NEW)
+                __poke32(page + PAGE_ROOM, __peek32(page + PAGE_ROOM) + 1)
+                rt_step_left := rt_step_left - 1
+            } else {
+                if rt_step_item == 0 {
+                    __poke32(side, __peek32(side) + __peek64(v))
+                    rt_step_any := 0
+                }
+                alloc end_of_row := rt_sides_of(tag, v)
+                more := rt_sides_more
+                alloc at := rt_sides
+                if at < end_of_row { rt_step_any := 1 }
+                loop at < end_of_row {
+                    alloc its := __peek64(at)
+                    __poke32(its, __peek32(its) - 1)
+                    at := at + 16
+                }
+                if more == 0 and rt_step_any == 0 { __poke32(side, __peek32(side) + SIDE_LEAF) }
+            }
+            if more == 0 {
+                rt_step_item := 0
+                v := v + step
+            }
+        }
+        rt_step_page := __peek64(page)
+        rt_step_node := 0
+    }
+    return rt_step_next(STEP_FOLLOW)
+}
+
+proc rt_step_push(what) {
+    if rt_stack == 0 or rt_stack_top == rt_stack + STACK_PIECE {
+        alloc piece := rt_alloc(STACK_PIECE)
+        __poke64(piece, rt_stack)
+        rt_stack := piece
+        rt_stack_top := piece + 8
+    }
+    __poke64(rt_stack_top, what)
+    rt_stack_top := rt_stack_top + 8
+    return 0
+}
+
+# The last one that was put there, or 0.
+proc rt_step_pop() {
+    if rt_stack == 0 { return 0 }
+    rt_stack_top := rt_stack_top - 8
+    alloc what := __peek64(rt_stack_top)
+    if rt_stack_top == rt_stack + 8 {
+        alloc piece := rt_stack
+        rt_stack := __peek64(piece)
+        rt_stack_top := rt_stack + STACK_PIECE
+        rt_free(piece, STACK_PIECE)
+    }
+    return what
+}
+
+proc rt_step_follow() {
+    loop rt_step_left > 0 {
+        if rt_step_now == 0 { rt_step_now := rt_step_pop() }
+        if rt_step_now == 0 { rt_step_now := rt_step_root() }
+        if rt_step_now == 0 {
+            if rt_step_page == 0 { return rt_step_next(STEP_GROUPS) }
+            continue
+        }
+        alloc v := rt_step_now & -16
+        alloc more := 0
+        if __peek64(v + NODE_FREE) != -1 {
+            alloc end := rt_sides_of(rt_step_now & 15, v)
+            more := rt_sides_more
+            alloc at := rt_sides
+            loop at < end {
+                alloc side := __peek64(at)
+                alloc n := __peek32(side)
+                if n == 0 {
+                    __poke32(side, SIDE_LIVE)
+                    rt_step_push(__peek64(at + 8))
+                } elif n == SIDE_LEAF {
+                    __poke32(side, SIDE_LEAF + SIDE_LIVE)
+                }
+                at := at + 16
+            }
+        }
+        if more == 0 {
+            rt_step_now := 0
+            rt_step_item := 0
+        }
+    }
+    return 0
+}
+
+# The next node of the page that is held from outside and holds others, or 0 if there
+# is none; then it is the next page's turn.
+proc rt_step_root() {
+    alloc page := rt_step_page
+    if page == 0 { return 0 }
+    alloc sides := __peek64(page + PAGE_SIDE)
+    alloc n := rt_page_length(page)
+    alloc i := rt_step_node
+    rt_step_left := rt_step_left - 1
+    loop i < n {
+        alloc side := __peek32(sides + i * 4)
+        i := i + 1
+        if side != 0 and side < SIDE_LIVE {
+            __poke32(sides + (i - 1) * 4, SIDE_LIVE)
+            rt_step_node := i
+            return page + PAGE_NODES + (i - 1) * __peek64(page + PAGE_STEP) | __peek32(page + PAGE_TAG)
+        }
+    }
+    rt_step_left := rt_step_left - (n >> 3)
+    rt_step_page := __peek64(page)
+    rt_step_node := 0
+    return 0
+}
+
+# Most rings are small, and most garbage hangs on one that is. So first each node with 0
+# is taken together with all others that can be reached from it, TOGETHER_MOST nodes at
+# most, and these are read and tested in one go: if the count of each is what it has from
+# the others, all of them are garbage. In their sides is 1 more than that as long as they
+# are looked at.
+alloc SIDE_LEFT := 1073741824          # they were not, or are too many: for the next steps
+alloc SIDE_GONE := 2147483646          # they are freed
+alloc TOGETHER_MOST := 1000
+alloc TOGETHER_UNITS := 8000
+alloc rt_group := 0            # [where its side is, the node and its tag] of each
+
+proc rt_step_groups() {
+    loop rt_step_page != 0 {
+        if rt_step_left <= 0 { return 0 }
+        alloc page := rt_step_page
+        alloc sides := __peek64(page + PAGE_SIDE)
+        alloc end := sides + rt_page_length(page) * 4
+        alloc side := sides + rt_step_node * 4
+        loop side < end {
+            if __peek32(side) == 0 {
+                rt_step_node := side - sides >> 2
+                if rt_step_left <= 0 { return 0 }
+                __poke64(rt_group, side)
+                __poke64(rt_group + 8, page + PAGE_NODES + rt_step_node * __peek64(page + PAGE_STEP) + __peek32(page + PAGE_TAG))
+                rt_group_test()
+            }
+            side := side + 4
+        }
+        rt_step_left := rt_step_left - (end - sides >> 5) - 1
+        rt_step_page := __peek64(page)
+        rt_step_node := 0
+    }
+    return rt_step_next(STEP_SIZE)
+}
+
+# The first one is written down.
+proc rt_group_test() {
+    alloc end := rt_group + 16
+    alloc most := rt_group + TOGETHER_MOST * 16
+    alloc least := rt_step_left - TOGETHER_UNITS
+    alloc at := rt_group
+    __poke32(__peek64(at), 1)
+    loop at < end {
+        alloc v := __peek64(at + 8)
+        alloc tag := v & 15
+        v := v - tag
+        if __peek64(v + NODE_FREE) == -1 { return rt_group_left(end) }
+        alloc row_end := rt_sides_of(tag, v)
+        if rt_sides_more or rt_step_left < least {
+            rt_step_item := 0
+            return rt_group_left(end)
+        }
+        alloc row := rt_sides
+        loop row < row_end {
+            alloc side := __peek64(row)
+            alloc n := __peek32(side)
+            if n == 0 {
+                if end == most { return rt_group_left(end) }
+                __poke32(side, 2)
+                __poke64(end, side)
+                __poke64(end + 8, __peek64(row + 8))
+                end := end + 16
+            } elif n < SIDE_LEFT {
+                __poke32(side, n + 1)
+            }
+            row := row + 16
+        }
+        at := at + 16
+    }
+    at := rt_group
+    loop at < end {
+        alloc more := __peek64(__peek64(at + 8) & -16) + 1 - __peek32(__peek64(at))
+        if more != 0 {
+            if more < 0 { rt_search_no_more() }
+            return rt_group_left(end)
+        }
+        at := at + 16
+    }
+    # What is let go of while they are emptied never comes down to one of them.
+    at := rt_group
+    loop at < end {
+        __poke32(__peek64(at), SIDE_GONE)
+        rt_node_hold(__peek64(at + 8))
+        at := at + 16
+    }
+    at := rt_group
+    loop at < end {
+        alloc v := __peek64(at + 8)
+        rt_node_clear(v & 15, v & -16)
+        at := at + 16
+    }
+    at := rt_group
+    loop at < end {
+        rt_node_gone(__peek64(at + 8))
+        at := at + 16
+    }
+    return 0
+}
+
+proc rt_group_left(end) {
+    alloc at := rt_group
+    loop at < end {
+        __poke32(__peek64(at), SIDE_LEFT)
+        at := at + 16
+    }
+    return 0
+}
+
+# The nodes of the guess have numbers from 0. Each has 16 bytes in rt_guess: [0] the
+# node and its tag [8] when it was visited, or the ring that is tested [12] Tarjan's
+# "lowlink", or how often others of its group or ring hold it.
+alloc rt_guess := 0
+alloc GUESS_ORDER := 8
+alloc GUESS_LOW := 12
+alloc rt_guess_rings := 0      # 32 bits: from the front the nodes that are not in a ring
+                               # yet, from the end the rings. RING_FIRST: here one begins
+alloc rt_guess_path := 0       # from the root: [a node of the guess, the item to go on with]
+alloc rt_guess_room := 0       # for so many
+alloc rt_guess_n := 0
+alloc RING_FIRST := 2147483648
+alloc GUESS_DONE := 4294967295         # this, or any number from RING_FIRST on: it is no longer open
+
+proc rt_step_size() {
+    loop rt_step_page != 0 {
+        if rt_step_left <= 0 { return 0 }
+        alloc page := rt_step_page
+        alloc side := __peek64(page + PAGE_SIDE)
+        alloc n := rt_page_length(page)
+        alloc end := side + n * 4
+        alloc zeros := 0
+        loop side < end {
+            alloc said := __peek32(side)
+            if said == SIDE_LEFT {
+                rt_guess_room := rt_guess_room + 1
+                zeros := zeros + 1
+            } elif said == SIDE_GONE or said == SIDE_LEAF {
+                zeros := zeros + 1
+            }
+            side := side + 4
+        }
+        rt_step_dead := rt_step_dead + zeros * __peek64(page + PAGE_STEP)
+        zeros := zeros + __peek32(page + PAGE_ROOM)
+        __poke32(page + PAGE_ROOM, zeros)
+        rt_step_live := rt_step_live + (n - zeros) * __peek64(page + PAGE_STEP)
+        rt_step_left := rt_step_left - (n >> 3) - 1
+        rt_step_page := __peek64(page)
+    }
+    # Without memory for them they stay until the next search.
+    if rt_guess_room == 0 or not os_has_room(rt_guess_bytes(16) * 3) { return rt_step_next(STEP_TIDY) }
+    rt_guess := os_alloc(rt_guess_bytes(16))
+    rt_guess_rings := os_alloc(rt_guess_bytes(4))
+    rt_guess_path := os_alloc(rt_guess_bytes(16))
+    return rt_step_next(STEP_LIST)
+}
+
+proc rt_guess_bytes(size) {
+    return (rt_guess_room * size + 4095) & -4096
+}
+
+proc rt_step_list() {
+    loop rt_step_page != 0 {
+        if rt_step_left <= 0 { return 0 }
+        alloc page := rt_step_page
+        alloc tag := __peek32(page + PAGE_TAG)
+        alloc step := __peek64(page + PAGE_STEP)
+        alloc side := __peek64(page + PAGE_SIDE)
+        alloc v := page + PAGE_NODES
+        alloc end := __peek64(page + PAGE_END)
+        alloc before := rt_guess_n
+        loop v < end {
+            if __peek32(side) == SIDE_LEFT and __peek64(v + NODE_FREE) != -1 {
+                __poke32(side, rt_guess_n)
+                __poke64(rt_guess + rt_guess_n * 16, v | tag)
+                rt_guess_n := rt_guess_n + 1
+            }
+            side := side + 4
+            v := v + step
+        }
+        rt_step_left := rt_step_left - (rt_guess_n - before) - 32
+        rt_step_page := __peek64(page)
+    }
+    rt_ring_next := rt_guess
+    rt_ring_marks := 0
+    rt_ring_open := 0
+    rt_ring_path := 0
+    rt_ring_from := rt_guess_room
+    rt_ring_top := 0
+    rt_ring_state := RING_NONE
+    return rt_step_next(STEP_RINGS)
+}
+
+# Where a node is in rt_guess, or 0.
+proc rt_guess_at(side, node) {
+    alloc i := __peek32(side)
+    if i >= rt_guess_n { return 0 }
+    alloc g := rt_guess + i * 16
+    return __peek64(g) == node ? g : 0
+}
+
+# Keep a node until it is empty.
+proc rt_node_hold(what) {
+    alloc v := what & -16
+    __poke64(v, __peek64(v) + 1)
+    return 0
+}
+
+# Free one that is empty, and that nobody else holds.
+proc rt_node_gone(what) {
+    alloc tag := what & 15
+    alloc bin := rt_bins + BIN_DICT
+    if tag == T_LIST { bin := rt_bins + BIN_LIST }
+    if tag == T_CELL { bin := rt_bins + BIN_CELL }
+    if tag == T_CLOSURE { bin := rt_closure_bin(__peek32(what - tag + C_NCAPS)) }
+    return rt_node_free(bin, what - tag)
+}
+
+alloc rt_ring_next := 0        # where the next root is, or after it
+alloc rt_ring_marks := 0       # how many were visited
+alloc rt_ring_open := 0        # how many are in no ring yet
+alloc rt_ring_path := 0        # how long the path is
+alloc rt_ring_from := 0        # where the rings begin in rt_guess_rings
+alloc rt_ring_top := 0         # the first node of the ring that is written down now
+
+proc rt_ring_visit(g) {
+    rt_ring_marks := rt_ring_marks + 1
+    __poke32(g + GUESS_ORDER, rt_ring_marks)
+    __poke32(g + GUESS_LOW, rt_ring_marks)
+    __poke32(rt_guess_rings + rt_ring_open * 4, g - rt_guess >> 4)
+    rt_ring_open := rt_ring_open + 1
+    __poke64(rt_guess_path + rt_ring_path * 16, g)
+    __poke64(rt_guess_path + rt_ring_path * 16 + 8, 0)
+    rt_ring_path := rt_ring_path + 1
+    rt_step_left := rt_step_left - 2
+    return 0
+}
+
+alloc RING_ITEMS := 50         # so many items at a time here
+alloc HOLDS_ITSELF := 1        # in the first word of a place on the path
+
+proc rt_step_rings() {
+    loop rt_step_left > 0 {
+        if rt_ring_state != RING_NONE {
+            rt_ring_go()
+            # What is gone need not be written down.
+            if rt_ring_state == RING_GONE {
+                rt_ring_state := RING_NONE
+                rt_ring_from := rt_ring_b
+            }
+        } elif rt_ring_top != 0 {
+            # The nodes after it that are in no ring yet are in this one.
+            rt_ring_open := rt_ring_open - 1
+            rt_ring_from := rt_ring_from - 1
+            alloc i := __peek32(rt_guess_rings + rt_ring_open * 4)
+            alloc g := rt_guess + i * 16
+            __poke32(g + GUESS_ORDER, GUESS_DONE)
+            rt_step_left := rt_step_left - 1
+            if g != rt_ring_top {
+                __poke32(rt_guess_rings + rt_ring_from * 4, i)
+            } else {
+                __poke32(rt_guess_rings + rt_ring_from * 4, i | RING_FIRST)
+                rt_ring_top := 0
+                # If the path goes on, a node on it holds the ring.
+                if rt_ring_path == 0 { rt_ring_first(rt_ring_from) }
+            }
+        } elif rt_ring_path == 0 {
+            alloc g := rt_ring_next
+            alloc end := rt_guess + rt_guess_n * 16
+            loop g < end and __peek32(g + GUESS_ORDER) != 0 { g := g + 16 }
+            rt_step_left := rt_step_left - (g - rt_ring_next >> 7)
+            rt_ring_next := g
+            if g == end {
+                rt_ring_b := rt_ring_from
+                return rt_step_next(STEP_FREE)
+            }
+            rt_ring_visit(g)
+        } else {
+            rt_ring_look()
+        }
+    }
+    return 0
+}
+
+# Go on with the node at the end of the path: to the first that it holds and that was
+# not visited yet, or back.
+proc rt_ring_look() {
+    alloc place := rt_guess_path + rt_ring_path * 16 - 16
+    alloc g := __peek64(place) & -16
+    alloc v := __peek64(g)
+    alloc low := __peek32(g + GUESS_LOW)
+    alloc more := 0
+    if __peek64((v & -16) + NODE_FREE) != -1 {
+        rt_step_item := __peek64(place + 8)
+        alloc first := rt_step_item
+        rt_sides_most := RING_ITEMS
+        alloc end := rt_sides_of(v & 15, v & -16)
+        rt_sides_most := STEP_ITEMS
+        more := rt_sides_more
+        alloc at := rt_sides
+        loop at < end {
+            alloc to := rt_guess_at(__peek64(at), __peek64(at + 8))
+            if to != 0 {
+                alloc order := __peek32(to + GUESS_ORDER)
+                if order == 0 {
+                    # The same items are read again after it.
+                    __poke32(g + GUESS_LOW, low)
+                    __poke64(place + 8, first)
+                    return rt_ring_visit(to)
+                }
+                if order < low { low := order }
+                if to == g { __poke64(place, g | HOLDS_ITSELF) }
+            }
+            at := at + 16
+        }
+        __poke64(place + 8, rt_step_item)
+    }
+    __poke32(g + GUESS_LOW, low)
+    if more { return 0 }
+    rt_ring_path := rt_ring_path - 1
+    if low != __peek32(g + GUESS_ORDER) {
+        # It is in the ring of one before it.
+        alloc before := __peek64(place - 16) & -16
+        if low < __peek32(before + GUESS_LOW) { __poke32(before + GUESS_LOW, low) }
         return 0
     }
+    if __peek32(rt_guess_rings + rt_ring_open * 4 - 4) == g - rt_guess >> 4 and __peek64(place) == g {
+        # Alone. It goes when the ring goes that holds it.
+        rt_ring_open := rt_ring_open - 1
+        __poke32(g + GUESS_ORDER, GUESS_DONE)
+        return 0
+    }
+    rt_ring_top := g
+    return 0
+}
+
+# The ring that is tested and freed: rt_guess_rings from rt_ring_a to rt_ring_b.
+alloc rt_ring_a := 0
+alloc rt_ring_b := 0
+alloc rt_ring_at := 0          # the node whose turn it is
+alloc rt_ring_pass := 0
+alloc rt_ring_state := 0
+alloc RING_NONE := 0
+alloc RING_TRY := 1            # a large one is tested in steps first. That proves
+                               # nothing, but if it fails there is no need to wait for
+alloc RING_TEST := 2           # the real test, in one go
+alloc RING_EMPTY := 3          # it is garbage. We hold its nodes, and empty them,
+alloc RING_DROP := 4           # and let go of them
+alloc RING_GONE := 5
+alloc RING_SMALL := 1000       # nodes
+
+proc rt_ring_to(state) {
+    rt_ring_state := state
+    rt_ring_pass := 0
+    rt_ring_at := rt_ring_a
+    rt_step_item := 0
+    return 0
+}
+
+# The ring that begins at a has its turn.
+proc rt_ring_first(a) {
+    alloc b := a + 1
+    loop b < rt_guess_room and __peek32(rt_guess_rings + b * 4) < RING_FIRST { b := b + 1 }
+    rt_ring_a := a
+    rt_ring_b := b
+    return rt_ring_to(rt_ring_is_large() ? RING_TRY : RING_TEST)
+}
+
+proc rt_step_free() {
+    loop rt_step_left > 0 {
+        if rt_ring_state != RING_NONE and rt_ring_state != RING_GONE {
+            rt_ring_go()
+        } elif rt_ring_b == rt_guess_room {
+            return rt_step_next(STEP_TIDY)
+        } else {
+            rt_ring_first(rt_ring_b)
+        }
+    }
+    return 0
+}
+
+proc rt_ring_go() {
+    if rt_ring_state == RING_TRY {
+        alloc said := rt_ring_test(1)
+        if said == RING_LATER { return 0 }
+        return rt_ring_to(said == RING_FREE ? RING_TEST : RING_NONE)
+    }
+    if rt_ring_state == RING_TEST {
+        if rt_ring_test(0) != RING_FREE { return rt_ring_to(RING_NONE) }
+        alloc k := rt_ring_a
+        loop k < rt_ring_b {
+            rt_node_hold(__peek64(rt_ring_node(k)))
+            k := k + 1
+        }
+        return rt_ring_to(RING_EMPTY)
+    }
+    loop rt_step_left > 0 and rt_ring_at < rt_ring_b {
+        alloc node := __peek64(rt_ring_node(rt_ring_at))
+        alloc v := node & -16
+        rt_step_left := rt_step_left - 4
+        rt_ring_at := rt_ring_at + 1
+        if rt_ring_state == RING_EMPTY {
+            rt_node_clear(node & 15, v)
+        } else {
+            rt_node_gone(node)
+        }
+    }
+    if rt_ring_at < rt_ring_b { return 0 }
+    return rt_ring_to(rt_ring_state == RING_EMPTY ? RING_DROP : RING_GONE)
+}
+
+proc rt_ring_is_large() {
+    if rt_ring_b - rt_ring_a > RING_SMALL { return 1 }
+    alloc k := rt_ring_a
+    loop k < rt_ring_b {
+        alloc v := __peek64(rt_ring_node(k))
+        if __peek64((v & -16) + NODE_FREE) != -1 and rt_is_large(v & 15, v & -16) { return 1 }
+        k := k + 1
+    }
+    return 0
+}
+
+# Where node k of rt_guess_rings is in rt_guess.
+proc rt_ring_node(k) {
+    return rt_guess + (__peek32(rt_guess_rings + k * 4) & (RING_FIRST - 1)) * 16
+}
+
+# Is the ring garbage? It is if the count of each of its nodes is as large as the
+# number of times that nodes of the ring hold it: then nobody else does. All that this
+# looks at has to be read in one go; with `steps` it is not, and the answer is only
+# a guess.
+alloc RING_LATER := 0
+alloc RING_FREE := 1
+alloc RING_HELD := 2
+
+proc rt_ring_test(steps) {
+    alloc mark := rt_ring_a + RING_FIRST       # above all that rt_ring_visit() gives
+    loop rt_ring_pass < 3 {
+        loop rt_ring_at < rt_ring_b {
+            if steps and rt_step_left <= 0 { return RING_LATER }
+            alloc g := rt_ring_node(rt_ring_at)
+            alloc node := __peek64(g)
+            alloc v := node & -16
+            alloc more := 0
+            if rt_ring_pass == 0 {
+                if __peek64(v + NODE_FREE) == -1 { return RING_HELD }
+                __poke32(g + GUESS_ORDER, mark)
+                __poke32(g + GUESS_LOW, 0)
+                rt_step_left := rt_step_left - 1
+            } elif rt_ring_pass == 1 {
+                if __peek64(v + NODE_FREE) == -1 { return RING_HELD }
+                alloc at := rt_sides
+                alloc end := rt_sides_of(node & 15, v)
+                more := rt_sides_more
+                loop at < end {
+                    alloc to := rt_guess_at(__peek64(at), __peek64(at + 8))
+                    if to != 0 and __peek32(to + GUESS_ORDER) == mark {
+                        __poke32(to + GUESS_LOW, __peek32(to + GUESS_LOW) + 1)
+                    }
+                    at := at + 16
+                }
+            } else {
+                alloc held := __peek32(g + GUESS_LOW)
+                if __peek64(v) != held {
+                    if __peek64(v) < held and steps == 0 { rt_search_no_more() }
+                    return RING_HELD
+                }
+                rt_step_left := rt_step_left - 1
+            }
+            if more == 0 {
+                rt_step_item := 0
+                rt_ring_at := rt_ring_at + 1
+            }
+        }
+        rt_ring_at := rt_ring_a
+        rt_ring_pass := rt_ring_pass + 1
+    }
+    return RING_FREE
+}
+
+# Let go of all that a node holds, so that it is empty. No proc of the program runs
+# here, so nobody sees it half empty.
+proc rt_node_clear(tag, v) {
+    if tag == T_CLOSURE and __peek64(v + C_NPARAMS) == STANDING {
+        __icall1(rt_co_drop, v)
+        __poke64(v + C_NPARAMS, 0)
+    }
+    if tag == T_LIST {
+        alloc items := __peek64(v + L_ITEMS)
+        alloc it := items
+        alloc end := items + __peek64(v + L_LEN) * 16
+        rt_step_left := rt_step_left - (end - it >> 6)
+        loop it < end {
+            alloc t := __peek64(it + 8)
+            if t >= T_STR { rt_drop_held(t, __peek64(it)) }
+            it := it + 16
+        }
+        alloc cap := __peek64(v + L_CAP)
+        if cap > 0 { rt_free(items, cap * 16) }
+        __poke64(v + L_LEN, 0)
+        __poke64(v + L_CAP, 0)
+        __poke64(v + L_ITEMS, 0)
+        return 0
+    }
+    if tag == T_DICT {
+        alloc entries := __peek64(v + D_ENTRIES)
+        alloc e := entries
+        alloc end := entries + __peek64(v + D_USED) * 32
+        rt_step_left := rt_step_left - (end - e >> 6)
+        loop e < end {
+            if __peek64(e) != 0 { rt_drop_held(T_STR, __peek64(e)) }
+            alloc t := __peek64(e + 24)
+            if t >= T_STR { rt_drop_held(t, __peek64(e + 16)) }
+            e := e + 32
+        }
+        alloc cap := __peek64(v + D_CAP)
+        alloc index := __peek64(v + D_INDEX)
+        if cap > 0 { rt_entries_free(entries, cap) }
+        if index != 0 { rt_free(index, rt_index_size(__peek64(v + D_MASK))) }
+        __poke64(v + D_LEN, 0)
+        __poke64(v + D_CAP, 0)
+        __poke64(v + D_ENTRIES, 0)
+        __poke64(v + D_INDEX, 0)
+        __poke64(v + D_MASK, 0)
+        __poke64(v + D_USED, 0)
+        return 0
+    }
+    if tag == T_CELL {
+        alloc t := __peek64(v + 16)
+        __poke64(v + 16, T_NONE)
+        return rt_drop(t, __peek64(v + 8))
+    }
+    alloc n := __peek32(v + C_NCAPS)
+    alloc i := 0
+    loop i < n {
+        alloc cell := __peek64(v + C_CAPS + i * 8)
+        __poke64(v + C_CAPS + i * 8, 0)
+        if cell != 0 { rt_drop_held(T_CELL, cell) }
+        i := i + 1
+    }
+    return 0
+}
+
+# Give back one of the lists of the guess. To hand memory back takes the system
+# a while too.
+proc rt_guess_free(at, size) {
+    os_free(__peek64(at), rt_guess_bytes(size))
+    __poke64(at, 0)
+    rt_step_left := rt_step_left - (rt_guess_bytes(size) >> 8)
+    return 0
+}
+
+proc rt_step_tidy() {
+    loop rt_step_left > 0 {
+        alloc page := rt_step_pages
+        if rt_guess != 0 {
+            rt_guess_free(__addr(rt_guess), 16)
+        } elif rt_guess_rings != 0 {
+            rt_guess_free(__addr(rt_guess_rings), 4)
+        } elif rt_guess_path != 0 {
+            rt_guess_free(__addr(rt_guess_path), 16)
+        } elif page != 0 {
+            rt_step_pages := __peek64(page)
+            rt_step_tidy_page(page)
+        } elif rt_side_pieces != 0 {
+            alloc piece := rt_side_pieces
+            rt_side_pieces := __peek64(piece)
+            os_free(piece, SIDE_PIECE)
+            rt_step_left := rt_step_left - (SIDE_PIECE >> 8)
+        } else {
+            return rt_step_last()
+        }
+    }
+    return 0
+}
+
+proc rt_step_tidy_page(page) {
+    alloc step := __peek64(page + PAGE_STEP)
+    alloc n := rt_page_length(page)
+    # At least as many are in use.
+    alloc free := __peek32(page + PAGE_ROOM)
+    __poke64(page + PAGE_SIDE, 0)
+    if rt_page_is_full(page, free * step) == 0 {
+        free := 0
+        alloc v := page + PAGE_NODES
+        alloc end := __peek64(page + PAGE_END)
+        loop v < end {
+            if __peek64(v + NODE_FREE) == -1 { free := free + 1 }
+            v := v + step
+        }
+        rt_step_left := rt_step_left - n
+        if free == n and rt_page_may_go(page) { return rt_page_empty(page) }
+    }
+    rt_step_left := rt_step_left - 4
+    return rt_page_old(page, free * step)
+}
+
+# When does the next one come?
+proc rt_step_last() {
+    rt_step_kind := STEP_NONE
+    rt_side_ptr := 0
+    rt_side_end := 0
+    rt_guess_room := 0
+    rt_guess_n := 0
+    if rt_miscounted { return 0 }
+    alloc live := rt_step_live
+    alloc poor := rt_step_dead * 16 <= live
+    rt_whole_ms := os_clock_ms()
+    rt_whole_poor := poor
+    rt_old_most := (live < OLD_FIRST ? OLD_FIRST : live) * 4
+    # As long as there is room in the pages there is nothing to gain. But what is made while
+    # the next search goes on needs some of it.
+    alloc all := rt_old_bytes + rt_old_room
+    rt_old_limit := all - (all >> 3)
+    alloc more := live < OLD_FIRST ? OLD_FIRST : live
+    if rt_old_limit < live + more { rt_old_limit := live + more }
     # But a few nodes can hold much memory, as the buttons of a window hold
     # its picture. So whether there was time or not there is also one when
     # there is twice as much memory as now.
+    alloc big := rt_step_big
     rt_big_limit := rt_big_bytes + rt_grow_by(rt_big_bytes, (big - rt_big_bytes) * 8 <= big, BIG_FIRST)
     rt_heap_limit := rt_heap_bytes + rt_grow_by(rt_heap_bytes, poor, HEAP_FIRST)
+    return 0
+}
+
+# What a search has taken from the system goes back to it (rt_give_back).
+proc rt_step_give_back() {
+    loop rt_side_pieces != 0 {
+        alloc piece := rt_side_pieces
+        rt_side_pieces := __peek64(piece)
+        os_free(piece, SIDE_PIECE)
+    }
+    if rt_guess != 0 { rt_guess_free(__addr(rt_guess), 16) }
+    if rt_guess_rings != 0 { rt_guess_free(__addr(rt_guess_rings), 4) }
+    if rt_guess_path != 0 { rt_guess_free(__addr(rt_guess_path), 16) }
     return 0
 }
 

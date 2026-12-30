@@ -547,7 +547,13 @@ bytes, for one of the targets with machine code (`MACHINES` in omg.omg).
   Heap objects are reference counted. Lists, dicts, closures and cells
   are "nodes" with pages of their own, so that `rt_collect` can find the
   ones that only hold each other. Most searches pass over old pages
-  (`PAGE_AGE`): what a node in an old page holds counts as held from outside.
+  (`PAGE_AGE`): what a node in an old page holds counts as held from outside. The
+  search of all pages goes in steps of about a millisecond with the program running in between
+  (`rt_search_step`, [ADR 110](../adr/0110-the-search-goes-in-small-steps.md)): its steps only guess what is
+  garbage, and each set of the guess is tested exactly right before it is freed.
+  The free nodes of a kind are a list that is linked both ways (`rt_node_free`): code that
+  is written by hand keeps `[16] = -1`, `[8]` = the one before, `[0]` = the next.
+  The C runtime does the same with one table of addresses (`omg_nodes`).
 - A virtual operand stack keeps most values out of memory; Int
   arithmetic and comparisons are in line with a deferred call to the
   runtime as fallback; `return f(...)` replaces the frame.
