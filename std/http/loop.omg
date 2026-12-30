@@ -35,11 +35,12 @@ alloc LINGER_MS := 500
 alloc LINGER_BYTES := 1_048_576
 alloc AT_ONCE := 16       # so many requests are read before their handlers run
 alloc MOST_WAITING := 262_144  # who writes an answer in pieces waits when so many bytes are still to go
-alloc FIRST_MS := 500          # for a first request, once the server is about to stop
+alloc FIRST_MS := 500          # for one more request on each connection, once the server is about to stop
 
 alloc OPTIONS := {
     host: "127.0.0.1",
     port: 8080,
+    listener: none,
     tls: none,                          # what tls.server() gives
     compress: none,                     # {gzip: gzip, zstd: zstd}: the modules that pack
     hosts: none,                        # the names this server goes by; none: any
@@ -204,6 +205,7 @@ class Loop {
         self.running := false
         self.draining := false
         self.drain_deadline := 0
+        self.left := false              # has it begun to stop because somebody has closed the listening socket?
         self.last_look := false         # is there somebody to look at before the server stops?
         self.accept_after := 0          # no accepting before this time (after it failed)
         self.interrupts := 0
@@ -1096,9 +1098,10 @@ class Loop {
 
     proc start() {
         if self.listener != none { return true }
-        self.listener := tcp_listen(self.o.host, self.o.port)
+        alloc given := self.o.listener
+        self.listener := given == none ? tcp_listen(self.o.host, self.o.port) : (type_of(given) == 2 ? given : given.handle)
         tcp_nonblocking(self.listener, true)
-        if self.o.port == 0 {
+        if self.o.port == 0 or given != none {
             alloc own := tcp_local(self.listener)
             alloc at := length(own) - 1
             loop own[at] != ":" { at -= 1 }
@@ -1106,6 +1109,7 @@ class Loop {
         }
         self.running := true
         self.draining := false
+        self.left := false
         self.clock()
         return true
     }
@@ -1132,6 +1136,7 @@ class Loop {
             }
             alloc h := false
             try { h := tcp_accept(self.listener) } except e {
+                if text.starts_with(e, "ValueError") { return self._leave() }
                 # Out of descriptors, most likely. Leave the rest in the system's queue and try again
                 # shortly.
                 self.trouble(f"cannot accept a connection: {e}")
@@ -1193,6 +1198,12 @@ class Loop {
     # in is a request in flight too, also when nobody has read it yet, or a new version of a
     # program would cost some of its visitors an answer: the next turn looks for those.
     proc drain(within_ms: Int) {
+        if self.left {
+            # The program says now what the server has found out by itself.
+            self.left := false
+            self.drain_deadline := self.now + within_ms
+            return true
+        }
         if self.draining { return false }
         if self.listener != none {
             # Whom the system has let in already does not know that nobody would come.
@@ -1217,18 +1228,22 @@ class Loop {
         return true
     }
 
-    # Close the connections that have nothing to ask. One that has never asked anything may be
-    # about to, and gets a moment.
+    # Connections that have nothing to ask get a moment more: the next request can be on its way, and only
+    # with the answer to it does the client hear that it is the last one.
     proc _close_idle() {
         self.last_look := false
-        for c in self._all() {
-            if c.state != HEAD or c.started != 0 { continue }
-            if c.served > 0 {
-                self.close(c)
-            } elif c.deadline > self.now + FIRST_MS {
-                c.deadline := self.now + FIRST_MS
-            }
+        for _, c in self.conns {
+            if c.state == HEAD and c.started == 0 and c.deadline > self.now + FIRST_MS { c.deadline := self.now + FIRST_MS }
         }
+    }
+
+    # Somebody has closed the listening socket: `workers.copies` does so when others are to do the work from
+    # now on. What has come in is answered.
+    proc _leave() {
+        self.listener := none
+        self.drain(self.o.shutdown_timeout_ms)
+        self.left := true
+        return none
     }
 
     proc _stop_listening() {
@@ -1300,7 +1315,7 @@ class Loop {
             alloc asked := interrupted()
             if asked > self.interrupts {
                 self.interrupts := asked
-                if self.draining {
+                if self.draining and not self.left {
                     self.note("stopping now")
                     self.halt()
                     return false
@@ -1347,8 +1362,13 @@ class Loop {
             append(reads, self.bell[0])
             self.asleep := wait != 0
         }
-        alloc got := tcp_poll(reads, writes, wait)
-        self.asleep := false
+        alloc got := none
+        try { got := tcp_poll(reads, writes, wait) } except _: ValueError {
+            # One of them is closed, and that can only be the one that is not ours alone.
+            if self.listener == none { raise() }
+            self._leave()
+            return true
+        } finally { self.asleep := false }
         now := self.clock()
 
         alloc knocks := false
