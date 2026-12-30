@@ -59,11 +59,14 @@
 #
 # In a program with tasks (std/tasks, the handlers of std/http) all of them can use one
 # open database. A transaction belongs to the task that began it with transaction(), and what the
-# others want waits until it has ended, so nobody writes into the transaction of somebody
+# others want to write waits until it has ended, so nobody writes into the transaction of somebody
 # else, nor sees what is undone later. So a transaction should be short: one that
-# waits for another computer lets everybody wait. While another program is writing,
-# only the task that wants to write too waits, and the others go on. SQLite itself
+# waits for another computer lets everybody wait who wants to write. While another program is
+# writing, only the task that wants to write too waits, and the others go on. SQLite itself
 # does not wait: a long SELECT holds up all tasks for as long as it takes.
+#
+# Servers should open with the option `wal`. Then reading waits for nobody: neither for a transaction
+# of another task, whose changes it does not see before the end, nor for other programs.
 #
 # Not there: procs of OMG that SQL can call. The library's call for it has more
 # arguments than ffi_call can pass.
@@ -79,8 +82,9 @@ alloc _CALLS := [
     "column_int64", "column_double", "column_text", "column_blob", "column_bytes",
     "backup_init", "backup_step", "backup_finish"
 ]
-alloc _NEW_CALLS := ["changes64", "error_offset", "txn_state"]
+alloc _NEW_CALLS := ["changes64", "error_offset", "txn_state", "db_filename"]
 
+import "std/str" as str
 import "std/tasks" as tasks
 
 alloc _databases := 0                   # so many were opened
@@ -96,6 +100,13 @@ alloc _KEEP := 50
 
 # A longer text is not kept.
 alloc _KEEP_LENGTH := 20000
+
+# So many connections for reading stay open when nobody uses them.
+alloc _SPARE := 4
+
+# So much each() reads in advance in a task: rows, and bytes of their texts.
+alloc _AHEAD := 1000
+alloc _AHEAD_BYTES := 1000000
 
 alloc _PIECE := 67108864                # ffi_read gives no more at once
 alloc _LARGEST := 2147483647            # of an int in C
@@ -320,6 +331,12 @@ class Database {
         self._turns := 0           # so many transactions are open, one in the other
         self._line := []           # what waits for its turn: {level, takes, told, has}
         self._told := 0            # so many of them may go on and have not yet
+        self._library := has_key(options, "library") ? options.library : none
+        self._readers := []        # its connections for reading, see _source
+        self._free := []           # those of them that nobody uses
+        self._alike := true        # another connection reads the same as this one
+        self._asked := {}          # the statements of _ask
+        self._reads := false       # it is itself such a connection for reading
 
         _check_copy(_file_of(path))
         # 1 only reads, 2 writes too, 4 makes the file. 0x8000: no locks between
@@ -390,8 +407,7 @@ class Database {
     #
     # All rows are in memory at once. each() has one after the other.
     proc query(sql: String, values: List | Dict := []): [Dict] {
-        alloc it := _take(self, sql)
-        try { return _all(self, it, values, false) } finally { _give(self, it) }
+        return _read(self, sql, values, 0)
     }
 
     # As query(), but each row is a list with the values in the order of the
@@ -401,8 +417,7 @@ class Database {
     #     db.rows("SELECT 1 AS id, 2 AS id")    # [[1, 2]]
     #     db.close()
     proc rows(sql: String, values: List | Dict := []): [List] {
-        alloc it := _take(self, sql)
-        try { return _all(self, it, values, true) } finally { _give(self, it) }
+        return _read(self, sql, values, 1)
     }
 
     # The first row, or none when there is none.
@@ -411,8 +426,7 @@ class Database {
     #     db.one("SELECT 1 AS a WHERE ? > 5", [3]) == none    # true
     #     db.close()
     proc one(sql: String, values: List | Dict := []): Dict? {
-        alloc it := _take(self, sql)
-        try { return _first(self, it, values, false) } finally { _give(self, it) }
+        return _read(self, sql, values, 2)
     }
 
     # The first column of the first row, or none when there is no row.
@@ -421,8 +435,7 @@ class Database {
     #     db.value("SELECT count(*) FROM sqlite_master")    # 0
     #     db.close()
     proc value(sql: String, values: List | Dict := []) {
-        alloc it := _take(self, sql)
-        try { return _first(self, it, values, true) } finally { _give(self, it) }
+        return _read(self, sql, values, 3)
     }
 
     # Call `work` with one row after the other, each a dict as from query(). Only
@@ -431,11 +444,11 @@ class Database {
     # `work` can use the database, but what it changes in the same table may or may
     # not be seen by the rows that follow.
     #
-    # Until the last row the file stays open for reading. That matters when `work` waits, for
-    # a slow visitor of a server for example: without `wal` no other program can write as long,
-    # and with it this program cannot, once another one has written (DatabaseError.Busy).
-    # Open the file once more for such a long list, or read a part at a time with
-    # "WHERE id > ? ORDER BY id LIMIT 1000".
+    # `work` can also wait, for a slow visitor of a server for example. With the option `wal`
+    # that is in nobody's way: the rows are those from when it began, and the file beside the database
+    # ("shop.db-wal") grows until it has ended. Without `wal` no other program can write as long, unless
+    # there are fewer than 1000 rows: so many are read in advance in a task. Then read a part at a time,
+    # with "WHERE id > ? ORDER BY id LIMIT 1000".
     #
     #     alloc db := sqlite.open(":memory:")
     #     alloc sum := 0
@@ -443,6 +456,7 @@ class Database {
     #     sum    # 3
     #     db.close()
     proc each(sql: String, values: List | Dict, work: Proc | Dict) {
+        if _each_apart(self, sql, values, work) { return none }
         alloc it := _take(self, sql)
         try { _each(self, it, values, work) } finally { _give(self, it) }
         return none
@@ -483,6 +497,7 @@ class Database {
 
     proc _script(sql) {
         _ready(self)
+        _settings(self, sql)
         alloc text := _text_for(sql, "script")
         alloc calls := self._calls
         alloc before := ffi_call(calls.get_autocommit, "i32:ptr", [self._at])
@@ -564,7 +579,7 @@ class Database {
     # In a program with tasks (std/tasks, the handlers of std/http) the transaction belongs to the
     # task that called this, and to those of groups that `work` opens. What other
     # tasks want from this database waits until it has ended, at most timeout_ms: then it
-    # is a DatabaseError.Busy. So do not wait for other computers or people in it. When
+    # is a DatabaseError.Busy. Only with `wal` they can read meanwhile. So do not wait for other computers or people in it. When
     # the task is cancelled in `work`, everything is undone, as after an error.
     proc transaction(work: Proc | Dict, kind: String := "immediate") {
         if not kind in ["immediate", "deferred", "exclusive"] { raise("ValueError", f"sqlite.transaction: there is no kind '{kind}'") }
@@ -713,6 +728,9 @@ class Database {
         self._old := {}
         if self._copied or getpid() != self._pid { return none }
         for one in self._line { one.told.send(true) }
+        for one in self._readers { one.close() }
+        self._readers := []
+        self._free := []
         dict_delete(_opened, "" + at)
         loop true {
             alloc statement := ffi_call(calls.next_stmt, "ptr:ptr,ptr", [at, 0])
@@ -753,32 +771,39 @@ class Statement {
         return it
     }
 
+    proc _read(values, how) {
+        alloc db := self._db
+        if db._turns > 0 and self._it.at != 0 and not self._it.closed {
+            alloc from := _source(db, self.sql, false)
+            if from != none { return _read_from(db, from, self.sql, values, how) }
+        }
+        alloc it := self._take()
+        try { return _answer(db, it, values, how) } finally { _give(db, it) }
+    }
+
     # All rows, each a dict. See Database.query.
     proc query(values: List | Dict := []): [Dict] {
-        alloc it := self._take()
-        try { return _all(self._db, it, values, false) } finally { _give(self._db, it) }
+        return self._read(values, 0)
     }
 
     # All rows, each a list. See Database.rows.
     proc rows(values: List | Dict := []): [List] {
-        alloc it := self._take()
-        try { return _all(self._db, it, values, true) } finally { _give(self._db, it) }
+        return self._read(values, 1)
     }
 
     # The first row, or none. See Database.one.
     proc one(values: List | Dict := []): Dict? {
-        alloc it := self._take()
-        try { return _first(self._db, it, values, false) } finally { _give(self._db, it) }
+        return self._read(values, 2)
     }
 
     # The first column of the first row, or none. See Database.value.
     proc value(values: List | Dict := []) {
-        alloc it := self._take()
-        try { return _first(self._db, it, values, true) } finally { _give(self._db, it) }
+        return self._read(values, 3)
     }
 
     # Call `work` with one row after the other. See Database.each.
     proc each(values: List | Dict, work: Proc | Dict) {
+        if self._it.at != 0 and not self._it.closed and _each_apart(self._db, self.sql, values, work) { return none }
         alloc it := self._take()
         try { _each(self._db, it, values, work) } finally { _give(self._db, it) }
         return none
@@ -949,6 +974,135 @@ proc _open_for(db) {
     if db._lost != none { raise("DatabaseError", "sqlite: the transaction is over, " + db._lost) }
 }
 
+# --- Connections for reading ------------------------------------------------------
+#
+# In WAL mode a connection sees the file as it was when its statement began, holds up nobody, and
+# nobody holds it up. So each() gets one for itself, because it can take long: this program could
+# not write as long, once another program has written. And who wants to read while another task is in a
+# transaction gets one and does not wait. They stay open for the next one.
+
+# What a text asks the connection itself for.
+alloc _OF_ITS_OWN := ["last_insert_rowid", "changes", "pragma_"]
+
+# A connection for this statement, or none when it has to use the one of the database.
+# `long`: it is for each().
+proc _source(db, sql, long) {
+    # What is not in order, _ready says.
+    if db._at == 0 or db._copied or not db._alike or db._lost != none or getpid() != db._pid { return none }
+    # In a transaction of its own it has to see what was written there.
+    if tasks.value_of(db._name, 0) > 0 { return none }
+    alloc calls := db._calls
+    if db._turns == 0 and (not long or ffi_call(calls.get_autocommit, "i32:ptr", [db._at]) == 0) { return none }
+    alloc free := length(db._free)
+    # What such a connection has read before, it can read again.
+    if (free == 0 or not has_key(db._free[free - 1]._new, sql)) and not _only_reads(sql) { return none }
+    alloc before := db.last_error
+    try {
+        # More than one: with ATTACH, or with tables that only this connection has (TEMP).
+        if length(_ask(db, "PRAGMA database_list")) != 1 { return none }
+        # The journal stays as it is while this one has the file open: _settings.
+        if free > 0 { return list_pop(db._free) }
+        if _ask(db, "PRAGMA journal_mode") != ["wal"] { return none }
+        # The name from the root, as SQLite found the file. Somebody can have put another one there.
+        alloc path := calls.db_filename == 0 ? none : ffi_call(calls.db_filename, "str:ptr,str", [db._at, "main"])
+        if path == none or _file_of(path) != _opened["" + db._at].file { return none }
+        alloc options := {read_only: true, timeout_ms: db._timeout}
+        if db._library != none { options.library := db._library }
+        alloc one := Database(path, options)
+        one._reads := true
+        append(db._readers, one)
+        return one
+    } except _: DatabaseError | FileError | SystemError {
+        # Such as too many open files.
+        db.last_error := before
+        return none
+    }
+}
+
+# Does a statement only read, and nothing but the file?
+proc _only_reads(sql) {
+    alloc word := _first_word(sql)
+    if not word in ["select", "values", "with"] { return false }
+    alloc text := str.to_lower(sql)
+    for its in _OF_ITS_OWN { if str_find(text, its) >= 0 { return false } }
+    if word == "with" { for its in ["insert", "update", "delete", "replace"] { if str_find(text, its) >= 0 { return false } } }
+    return true
+}
+
+# The connection is free again.
+proc _back(db, from) {
+    if from.last_error != none {
+        db.last_error := from.last_error
+        from.last_error := none
+    }
+    if from._at == 0 { return none }                      # the database was closed meanwhile
+    if db._alike and length(db._free) < _SPARE { append(db._free, from) } else { _let_go(db, [from]) }
+}
+
+proc _let_go(db, readers) {
+    for one in readers { one.close() }
+    db._readers := [one for one in db._readers if one._at != 0]
+    return none
+}
+
+# The first column of each row. For questions that lock nothing.
+proc _ask(db, sql) {
+    if not has_key(db._asked, sql) { db._asked[sql] := _prepare(db, sql) }
+    alloc at := db._asked[sql].at
+    alloc out := []
+    loop ffi_call(db._calls.step, "i32:ptr", [at]) == _ROW { append(out, _cell(db, [at, 0])) }
+    ffi_call(db._calls.reset, "i32:ptr", [at])
+    return out
+}
+
+# Is it a PRAGMA? Some change what this connection reads, which others would not know, and the journal
+# can only be changed when nobody else has the file open.
+proc _settings(db, sql) {
+    if str_find(sql, "PRAGMA") < 0 and str_find(str.to_lower(sql), "pragma") < 0 { return false }
+    alloc text := str.to_lower(sql)
+    for its in ["case_sensitive_like", "column_names", "locking_mode"] { if str_find(text, its) >= 0 { db._alike := false } }
+    if not db._alike or str_find(text, "journal_mode") >= 0 {
+        alloc free := db._free
+        db._free := []
+        _let_go(db, free)
+    }
+    return true
+}
+
+proc _answer(db, it, values, how) {
+    return how < 2 ? _all(db, it, values, how == 1) : _first(db, it, values, how == 3)
+}
+
+# `how`: 0 is query(), 1 rows(), 2 one(), 3 value().
+proc _read(db, sql, values, how) {
+    if db._turns > 0 {
+        alloc from := _source(db, sql, false)
+        if from != none { return _read_from(db, from, sql, values, how) }
+    }
+    alloc it := _take(db, sql)
+    try { return _answer(db, it, values, how) } finally { _give(db, it) }
+}
+
+proc _read_from(db, from, sql, values, how) {
+    try {
+        alloc it := _take(from, sql)
+        try { return _answer(from, it, values, how) } finally { _give(from, it) }
+    } finally { _back(db, from) }
+}
+
+# each() with a connection of its own. false when there can be none.
+proc _each_apart(db, sql, values, work) {
+    alloc from := _source(db, sql, true)
+    if from == none { return false }
+    try {
+        alloc it := _take(from, sql)
+        try { _each(from, it, values, work) } finally { _give(from, it) }
+    } finally { _back(db, from) }
+    return true
+}
+
+# --- Ready to run -----------------------------------------------------------------
+
 # The statement for a text, ready to run. Those that were used are kept. New ones
 # go to _new. When that is full it takes the place of _old, and what was not used
 # since the last time goes away.
@@ -963,7 +1117,8 @@ proc _take(db, sql) {
         _keep(db, it)
     }
     if it == none or it.busy {
-        alloc another := it != none or length(sql) > _KEEP_LENGTH
+        # A PRAGMA has to pass _settings each time.
+        alloc another := it != none or length(sql) > _KEEP_LENGTH or _settings(db, sql)
         it := _prepare(db, sql)
         if another { it.closed := true } else { _keep(db, it) }
     }
@@ -1077,7 +1232,10 @@ proc _wanted(calls, at, count) {
 }
 
 # Is it an INSERT, UPDATE or DELETE? Only asked about one that writes.
-proc _changes_rows(sql) {
+proc _changes_rows(sql) { return _first_word(sql) in ["insert", "update", "delete", "replace", "with"] }
+
+# The first word of a statement in small letters, 8 of them at most.
+proc _first_word(sql) {
     alloc b: Bytes := string_bytes(sql)
     alloc n := length(b)
     alloc i := 0
@@ -1097,7 +1255,7 @@ proc _changes_rows(sql) {
         word += chr(b[i] | 32)
         i += 1
     }
-    return word in ["insert", "update", "delete", "replace", "with"]
+    return word
 }
 
 # --- Values in ----------------------------------------------------------------
@@ -1305,6 +1463,20 @@ proc _each(db, it, values, work) {
     _bind(db, it, values)
     alloc more := _begin(db, it)
     if more { _name_columns(db, it) }
+    if tasks.current() != none and not db._reads and tasks.value_of(db._name, 0) == 0 {
+        # `work` may wait, and until the last row the file is locked for those that write. Two programs
+        # and a task that wants to write can then wait for each other. So a list that is not long is read before.
+        alloc rows := []
+        alloc size := 0
+        loop more and length(rows) < _AHEAD and size < _AHEAD_BYTES {
+            alloc row := _row(db, it, false)
+            append(rows, row)
+            for _, v in row { if type_of(v) == 4 or type_of(v) == 5 { size += length(v) } }
+            more := _step(db, it)
+        }
+        for row in rows { work(row) }
+        if more { _ready(db) }
+    }
     loop more {
         work(_row(db, it, false))
         # When `work` has waited, another task can be in a transaction now. What that writes is
