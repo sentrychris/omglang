@@ -1,0 +1,77 @@
+;;;omg
+# Sends the bills that wait in the shop's database, several at once, and none twice: letters DATABASE HOST PORT CA
+# A letter is marked before it goes out. One that was marked when the program was killed, or whose connection broke after it was
+# handed over, may have arrived: it is left for a person to look at.
+import "std/csv" as csv
+import "std/decimal" as decimal
+import "std/errors" as errors
+import "std/log" as log
+import "std/mail" as mail
+import "std/smtp" as smtp
+import "std/sqlite" as sqlite
+import "std/tasks" as tasks
+import "std/template" as template
+
+alloc AT_ONCE := 4
+alloc PAGE := template.compile("<h1>Bill {{ id }}</h1><p>Dear {{ person }},</p><table>{% for l in lines %}<tr><td>{{ l.name }}</td><td>{{ l.price }} €</td></tr>{% endfor %}</table><p>Total: <b>{{ total }} €</b></p>")
+
+alloc [_, file, host, port, ca] := args
+log.setup({level: "warn", format: "json"})
+alloc db := sqlite.open(file, {wal: true})
+alloc left := db.run("UPDATE letters SET state = 'unsure', said = 'the program ended meanwhile' WHERE state = 'sending'")
+if left > 0 { log.warn("letters that may have been sent", {count: left}) }
+
+proc next_letter(): Dict? {
+    return db.transaction(proc() {
+        alloc one := db.one("SELECT * FROM letters WHERE state = 'waiting' AND due_ms <= ? ORDER BY due_ms LIMIT 1", [time_ms()])
+        if one != none { db.run("UPDATE letters SET state = 'sending', tries = tries + 1 WHERE id = ?", [one.id]) }
+        return one
+    })
+}
+proc settle(id: Int, state: String, said: String, wait_ms: Int := 0) {
+    db.run("UPDATE letters SET state = ?, said = ?, due_ms = ? WHERE id = ?", [state, said, time_ms() + wait_ms, id])
+}
+proc written(l: Dict): Dict {
+    alloc lines := db.query("SELECT name, cents FROM lines WHERE letter = ? ORDER BY name", [l.id])
+    alloc prices := [decimal.of(x.cents).divide(100, 2) for x in lines]
+    alloc rows := [{name: x.name, price: prices[i].fixed(2)} for i, x in lines]
+    alloc total := decimal.of(0)
+    for p in prices { total += p }
+    return {
+        id: f"bill-{l.id}@shop.example",
+        from: "Ada's shop <shop@shop.example>",
+        to: {name: l.person, address: l.address},
+        subject: f"Your bill №{l.id}",
+        text: f"Dear {l.person},\n\nyour bill of {total.fixed(2)} € is attached.\n",
+        html: PAGE.render({id: l.id, person: l.person, lines: rows, total: total.fixed(2)}),
+        files: [{name: f"bill {l.id}.csv", data: csv.stringify_dicts(rows)}],
+    }
+}
+
+proc work() {
+    alloc session := none
+    loop interrupted() == 0 {
+        alloc l := next_letter()
+        if l == none {
+            if db.value("SELECT count(*) FROM letters WHERE state = 'waiting'") == 0 { break }
+            sleep_ms(50)
+            continue
+        }
+        alloc given := false
+        try {
+            if session == none { session := smtp.connect(host, {port: int(port), secure: "tls", ca: ca, user: "shop", password: "secret", timeout_ms: 3000}) }
+            given := true
+            settle(l.id, "sent", session.send(written(l)).said)
+            continue
+        } except e: MailError.Refused { settle(l.id, "refused", e) }
+        except e: MailError.Unsure { settle(l.id, "unsure", e) session := none }
+        except e: MailError.Later | NetError {
+            # Nobody got it.
+            if l.tries >= 12 { settle(l.id, "given up", e) } else { settle(l.id, "waiting", e, 20 << (l.tries < 6 ? l.tries : 6)) }
+            if errors.is_kind(e, "NetError") or not given { session := none }
+        }
+    }
+    if session != none { session.close() }
+}
+tasks.group(proc(g) { for _ in 0..AT_ONCE { g.start(work) } })
+db.close()
