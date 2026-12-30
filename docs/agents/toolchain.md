@@ -357,7 +357,8 @@ Layout and conventions (see them with `bin/omg --disasm f.omg`):
   parentheses) it exists once its `proc` statement has run. A nested proc's function-table name is
   `__mod_N__name`, stripped by the runtimes when binding. Anonymous
   inline `proc(...) { ... }` expressions compile to `MAKE_FUNC` with a
-  generated `__anon_N` name followed by `LOAD`.
+  generated `__anon_N` name followed by `LOAD`. Errors call it `<proc>`
+  (`display_name` in backend.omg, `vm_display_name` in vm.omg).
 - `import`: the module's code is inlined, then PUSH_STR/LOAD pairs,
   BUILD_DICT, BUILTIN freeze, STORE_LOCAL alias. When the module was inlined in a
   block, which may not have run, MAKE_FUNC of its procs stands in front.
