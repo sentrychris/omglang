@@ -109,6 +109,11 @@ Over to a coroutine and back: 66 to 87 ns (Lua 89, Go's `iter.Pull` 111, a gener
 task that waits takes 7 KB, and 15 with a connection and what the server keeps for it. A program without tasks
 gets one comparison in each builtin that waits.
 
+**What belongs to a part of the work** goes with `tasks.with_value(key, value, work)`: `tasks.value_of(key)` gives
+it in `work` and in the tasks of all groups that are opened there, and nowhere else. The number of a request
+stands in all that is logged for it, and a database knows whose transaction it is in. It is no variable that
+tasks change: an inner value hides the outer one until that `work` has ended.
+
 ## Why not something else
 
 - **`async` and `await`.** All of `std/` would exist twice, or only for tasks. It is easier to build in
