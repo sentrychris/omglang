@@ -71,11 +71,31 @@ this kind. In the pages a module has the name of its file: `str.trim` is `trim` 
 | [`std/csv`](csv.md) | Tables as text, as spreadsheets save and open them (CSV, RFC 4180). |
 | [`std/toml`](toml.md) | Settings that people write by hand (TOML 1.0). |
 | [`std/ini`](ini.md) | Settings in lines with `name = value` below `[section]`, as many programs have them. |
-| [`std/url`](url.md) | Addresses of the web, taken apart and put together. |
 | [`std/crypto`](crypto.md) | Checksums, and proof that a message is from somebody who knows a secret. |
 | [`std/html`](html.md) | HTML, read as a browser reads it. |
 | [`std/xml`](xml.md) | XML, read and written: feeds, maps of sites, drawings, answers of older services, and the files inside of documents. |
 | [`std/template`](template.md) | Texts with places to fill in, for web pages, mails and configuration files. |
+
+## Data made smaller
+
+| Module | What it is for |
+| --- | --- |
+| [`std/gzip`](gzip.md) | Files made smaller as gzip does it (RFC 1952), which every system and every web server understands. |
+| [`std/zstd`](zstd.md) | Files made smaller as zstd does it (Zstandard, RFC 8878): newer than gzip, and faster for the same size, above all where they are unpacked. |
+| [`std/zlib`](zlib.md) | Making bytes smaller, with a sum behind them (RFC 1950), as PNG and PDF files and Git have it. |
+| [`std/deflate`](deflate.md) | Making bytes smaller without a sum behind them (RFC 1951), as zip files and WebSockets have it. |
+
+## The network
+
+| Module | What it is for |
+| --- | --- |
+| [`std/fetch`](fetch.md) | Asking web servers for something, and sending them something (HTTP and HTTPS). |
+| [`std/http`](http.md) | A web server: pages, files and services for other programs. |
+| [`std/websocket`](websocket.md) | Connections over which both sides send messages at any time, as web pages have them (WebSockets, RFC 6455). |
+| [`std/mail`](mail.md) | Mails, written and read (RFC 5322 and MIME). |
+| [`std/tls`](tls.md) | Connections that nobody on the way can read or change (TLS 1.3 and 1.2). |
+| [`std/net`](net.md) | Connections to other programs, on this computer and on others (TCP). |
+| [`std/url`](url.md) | Addresses of the web, taken apart and put together. |
 
 ## Databases
 

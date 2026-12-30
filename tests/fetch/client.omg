@@ -1,0 +1,212 @@
+;;;omg
+
+# std/fetch without a network, for tests/fetch.sh. The connections in here are lists of bytes: a
+# server that says what the test wrote down, at most so many bytes at a time, and keeps what
+# it was asked. Also in JavaScript, where a Client with `connect` is the only one that works.
+#
+# It is not in tests/conformance/ because the C compiler takes minutes for all of std/fetch.
+# std_fetch.omg there has the parts that read what servers send.
+
+import "../../std/fetch.omg" as fetch
+import "../../std/files.omg" as files
+import "../../std/str.omg" as str
+import "../../std/url.omg" as url
+import "std/json" as json
+
+proc kind_of(run) {
+    try { return run() } except err { return err[0:str_find(err, ":")] }
+}
+
+class Fake {
+    proc init(answers, step) {
+        self.answers := answers         # one for each request
+        self.step := step
+        self.b := to_bytes([])
+        self.at := 0
+        self.asked := []
+        self.closed := 0
+        self.timeout_ms := none
+        self.deadline := none
+    }
+    proc read(most) {
+        if length(self.b) == 0 and length(self.answers) > 0 { self.b := string_bytes(list_pop(self.answers, 0)) }
+        alloc from := self.at
+        self.at := from + (most < self.step ? most : self.step)
+        alloc out := self.b[from:self.at]
+        if self.at >= length(self.b) {
+            self.b := to_bytes([])
+            self.at := 0
+        }
+        return out
+    }
+    proc write(data) {
+        append(self.asked, bytes_to_string(to_bytes(data)))
+        return none
+    }
+    proc close() {
+        self.closed += 1
+        return none
+    }
+}
+
+# A client whose connections are these fakes, one after the other. `places` says where it went.
+alloc places := []
+proc client(fakes, options := {}) {
+    alloc at := [0]
+    return fetch.Client({connect: proc(host, port) {
+        append(places, f"{host}:{port}")
+        at[0] := at[0] + 1
+        return fakes[at[0] - 1]
+    }, **options})
+}
+
+# What a server was asked, with "|" for the ends of lines.
+proc lines(text) { return str.replace_all(text, "\r\n", "|") }
+
+# The answer to one GET, given one byte at a time.
+proc answer(text, options := {}) { return client([Fake([text], 1)]).get("http://a.org/", options) }
+proc refused(text) { return kind_of(proc() { return [answer(text).status, "was taken"] }) }
+
+emit "-- what is asked"
+alloc f := Fake(["HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi", "HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n"], 100)
+alloc c := client([f], {headers: {"X-All": "1", "X-Not": "2"}})
+alloc r := c.get("HTTP://Example.ORG:80/a b/../c%20d?q=\"1\"#part", {query: {n: 1, l: ["x y", "&"], no: none}, headers: {"x-not": none}})
+emit json.stringify([r.status, r.reason, r.ok, r.text(), r.url])
+emit json.stringify(lines(f.asked[0]))
+r := c.post("http://example.org/new", {json: {a: [1, none]}, user: "Ada", password: "x:y", headers: {cookie: "a=1"}})
+emit json.stringify([r.status, r.reason, r.bytes(), length(places)])
+emit json.stringify(lines(f.asked[1]))
+
+f := Fake(["HTTP/1.1 200 OK\r\n\r\n", ""], 100)
+alloc pieces := ["abc", "", "never"]
+client([f]).put("http://[::1]:8080", {body: proc() { return list_pop(pieces, 0) }, headers: {"Content-Type": "text/plain"}})
+emit json.stringify([places[length(places) - 1], [lines(text) for text in f.asked]])
+f := Fake(["HTTP/1.1 200 OK\r\n\r\n"], 100)
+client([f]).post("http://a.org", {form: {name: "Ä b", n: 2}})
+emit str_find(f.asked[0], "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: 19\r\n\r\nname=%C3%84%20b&n=2") > 0
+
+emit "-- answers"
+r := answer("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: x\r\n\r\nHTTP/1.1 200\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2, 3\r\nX-Long:  one\r\n  two \r\nTransfer-Encoding: Chunked\r\n\r\n3;x=\"y\"\r\nabc\r\n00A\r\n0123456789\r\n0\r\nX-Sum: 1\r\n\r\n")
+emit json.stringify([r.status, r.reason, r.text(), r.headers["set-cookie"], r.headers["x-long"], has_key(r.headers, "link"), has_key(r.headers, "x-sum")])
+emit json.stringify([value for [name, value] in r.header_list if name == "set-cookie"])
+emit json.stringify([answer("HTTP/1.0 200 OK\n\nto the end").text(), answer("HTTP/1.1 204 No\r\nContent-Length: 5\r\n\r\n").bytes(), answer("HTTP/1.1 404 Not here\r\nContent-Length: 1, 1\r\nContent-Length: 1\r\n\r\nxyz").text()])
+emit json.stringify(client([Fake(["HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n"], 9)]).head("http://a.org/").headers)
+
+emit "-- text"
+proc text_as(kind, bytes) {
+    alloc f := Fake([], 100)
+    f.b := string_bytes(f"HTTP/1.1 200 OK\r\n{kind}Content-Length: {length(bytes)}\r\n\r\n") + to_bytes(bytes)
+    return client([f]).get("http://a.org/")
+}
+emit text_as("Content-Type: text/plain; charset=\"UTF-8\"\r\n", [0xEF, 0xBB, 0xBF, 0xC3, 0xA4, 0xE2, 0x82, 0xFF, 65]).text()
+emit json.stringify([text_as("Content-Type: text/plain;charset=iso-8859-1\r\n", [0xE4, 0x80]).text(), text_as("", [0xE4, 65]).text(), text_as("", [0xC3, 0xA4]).text()])
+emit json.stringify([kind_of(proc() { return text_as("Content-Type: text/plain;charset=klingon\r\n", [65]).text() }), kind_of(proc() { return text_as("", [123]).json() }), text_as("", [91, 49, 93]).json()])
+# "hello hello hello hello" as gzip, as zlib, and as a bare stream.
+alloc bare := [203, 72, 205, 201, 201, 87, 200, 64, 39, 1]
+emit json.stringify([text_as("Content-Encoding: gzip\r\n", [31, 139, 8, 0, 0, 0, 0, 0, 2, 255, *bare, 227, 81, 61, 141, 23, 0, 0, 0]).text(),
+    text_as("Content-Encoding: deflate\r\n", [120, 156, *bare, 104, 3, 8, 177]).text(), text_as("Content-Encoding: deflate\r\n", bare).text()])
+emit json.stringify([kind_of(proc() { return text_as("Content-Encoding: gzip\r\n", [31, 139, 8, 0, 0, 0, 0, 0, 2, 255, *bare, 227, 81, 61, 140, 23, 0, 0, 0]).text() }),
+    kind_of(proc() { return text_as("Content-Encoding: gzip\r\n", [31, 139, 8, 0, 0, 0, 0, 0, 2, 255, *bare]).text() }),
+    kind_of(proc() { return text_as("Content-Encoding: br\r\n", [1]).text() })])
+
+emit "-- answers that are none"
+alloc ok := "HTTP/1.1 200 OK\r\n"
+for text in ["", "HTTP/1.1 20", "HTTP/1.1 200 OK\r\nA: b\r\n", ok + "Content-Length: 3\r\n\r\nab", ok + "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n", ok + "Transfer-Encoding: chunked\r\n\r\n5\r\nabc"] { emit refused(text) }
+for text in ["SSH-2.0-x\r\n", "HTTP/2 200 OK\r\n\r\n", "HTTP/1.1 099 No\r\n\r\n", "HTTP/1.1 101 Other\r\n\r\n",
+    ok + "Content-Length: 3\r\nContent-Length: 4\r\n\r\nabcd", ok + "Content-Length: 3, 4\r\n\r\nabcd", ok + "Content-Length: -1\r\n\r\n", ok + "Content-Length: +1\r\n\r\na", ok + "Content-Length: 99999999999999999999\r\n\r\n", ok + "Content-Length:\r\n\r\n",
+    ok + "Content-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", ok + "Transfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n", ok + "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+    ok + "A: b\0c\r\n\r\n", ok + "A: b\rc\r\n\r\n", ok + "A : b\r\n\r\n", ok + " A: b\r\n\r\n", ok + "no header\r\n\r\n", ok + ": x\r\n\r\n"] { emit refused(text) }
+for size in ["-1", "0x1", "g", "", "ffffffffffffffffff", "10000000000000000", "1 1", "+1"] { emit refused(ok + f"Transfer-Encoding: chunked\r\n\r\n{size}\r\na\r\n0\r\n\r\n") }
+emit json.stringify([refused(ok + "Transfer-Encoding: chunked\r\n\r\n1\r\nab\r\n0\r\n\r\n"), refused(list_join(list_repeat("HTTP/1.1 100 On\r\n\r\n", 30), "") + ok + "\r\n")])
+proc refused_fast(text) { return kind_of(proc() { return client([Fake([text], 5000)]).get("http://a.org/").status }) }
+emit json.stringify([refused_fast(ok + "A: " + list_join(list_repeat("0123456789", 30000), "") + "\r\n\r\n"), refused_fast(ok + list_join(list_repeat("A: b\r\n", 1100), "") + "\r\n")])
+emit json.stringify([kind_of(proc() { return answer(ok + "Content-Length: 5\r\n\r\nabcde", {most: 4}) }), answer(ok + "Content-Length: 5\r\n\r\nabcde", {most: 5}).text(), kind_of(proc() { return answer(ok + "\r\nabcde", {most: 4}) })])
+
+emit "-- from one place to another"
+proc moved(status, where) { return f"HTTP/1.1 {status} Moved\r\nLocation: {where}\r\nContent-Length: 0\r\n\r\n" }
+alloc done := ok + "Content-Length: 0\r\n\r\n"
+proc first(f) { return [text[:str_find(text, "\r\n")] for text in f.asked] }
+f := Fake([moved(302, "../x?y"), moved(301, "?z"), moved(303, "//a.org/q"), moved(307, "http://a.org:80/end#it"), done], 100)
+r := client([f]).get("http://a.org/b/c/d", {user: "u"})
+emit json.stringify([r.url, first(f), length([1 for text in f.asked if str_find(text, "Authorization: Basic dTo=\r\n") > 0])])
+f := Fake([moved(303, "/a"), done], 100)
+client([f]).put("http://a.org/", {body: "abc"})
+emit json.stringify(first(f))
+f := Fake([moved(302, "/a"), done], 100)
+client([f]).post("http://a.org/", {body: "abc"})
+emit json.stringify([first(f), str_find(f.asked[1], "Content") < 0])
+f := Fake([moved(308, "/a"), done], 100)
+client([f]).post("http://a.org/", {body: "abc"})
+emit json.stringify([first(f), lines(f.asked[1][-5:])])
+f := Fake([moved(302, "http://b.org/")], 100)
+alloc other := Fake([done], 100)
+client([f, other]).get("http://a.org/", {user: "u", headers: {cookie: "a=1", "X-Mine": "1"}})
+emit json.stringify([str_find(f.asked[0], "Authorization") > 0, str_find(f.asked[0], "cookie: a=1") > 0, str_find(other.asked[0], "Authorization") < 0, str_find(other.asked[0], "cookie") < 0, str_find(other.asked[0], "X-Mine: 1") > 0])
+emit json.stringify([client([Fake([moved(302, "/a")], 100)]).get("http://a.org/", {redirects: 0}).status,
+    kind_of(proc() { return client([Fake(list_repeat(moved(302, "/a"), 20), 100)]).get("http://a.org/") }),
+    kind_of(proc() { return client([Fake([moved(302, "file:///etc/passwd")], 100)]).get("http://a.org/") }),
+    kind_of(proc() { return client([Fake([moved(302, "http:///")], 100)]).get("http://a.org/") })])
+
+emit "-- connections"
+f := Fake([done, ok + "Content-Length: 1\r\nConnection: close\r\n\r\na", "never"], 100)
+other := Fake([done], 100)
+c := client([f, other])
+c.get("http://a.org/1")
+c.get("http://a.org/2")
+c.get("http://a.org/3")
+emit json.stringify([first(f), f.closed, first(other), other.closed])
+c.close()
+emit other.closed
+# The server has ended a connection that waited: once more, but not for a POST.
+f := Fake([done], 100)
+other := Fake([done, ""], 100)
+c := client([f, other])
+c.get("http://a.org/1")
+c.get("http://a.org/2")
+emit json.stringify([first(f), first(other), kind_of(proc() { return c.post("http://a.org/3") }), first(other)])
+# Read by pieces, and let go before the end.
+f := Fake([ok + "Content-Length: 10\r\n\r\nabcdefghij"], 4)
+r := client([f]).open("GET", "http://a.org/")
+emit json.stringify([r.read(3), r.read(), f.closed])
+r.close()
+emit json.stringify([kind_of(proc() { return r.read() }), f.closed])
+
+emit "-- cookies, a base, a proxy"
+f := Fake(["HTTP/1.1 200 OK\r\nSet-Cookie: a=1; Path=/\r\nSet-Cookie: b=2; Path=/v1; HttpOnly\r\nSet-Cookie: c=3; Secure\r\nSet-Cookie: d=4; Domain=b.org\r\nContent-Length: 0\r\n\r\n", done, done], 100)
+other := Fake([done], 100)
+c := client([f, other], {base: "http://a.org/v1/", cookies: true, headers: {authorization: "Bearer k"}})
+c.get("users")
+c.get("users/2?x")
+c.get("/")
+c.get("http://b.org/")
+emit json.stringify(first(f))
+emit json.stringify([lines(text[str_find(text, "Cookie: "):])[:16] for text in f.asked[1:]])
+emit json.stringify([str_find(f.asked[0], "authorization: Bearer k") > 0, str_find(other.asked[0], "authorization") < 0, str_find(other.asked[0], "Cookie") < 0])
+f := Fake([done], 100)
+client([f], {proxy: "http://me:secret@proxy.org:3128"}).get("http://a.org/x")
+emit json.stringify([places[length(places) - 1], first(f), str_find(f.asked[0], "Proxy-Authorization: Basic bWU6c2VjcmV0\r\n") > 0])
+f := Fake(["HTTP/1.1 407 No\r\nContent-Length: 0\r\n\r\n"], 100)
+emit json.stringify([kind_of(proc() { return client([f], {proxy: "http://proxy.org"}).get("https://a.org/x") }), places[length(places) - 1], first(f), f.closed])
+
+emit "-- mistakes in the call"
+for address in ["", "a.org", "ftp://a.org/", "http://", "http://a b/", "http://a.org/\r\nX: y", "http://a.org:99999/", "http://127.1/", "http://2130706433/", "http://a..b/", "http://a.org\\@b.org/", "http://%61.org/", "file:///etc/passwd"] {
+    emit kind_of(proc() { return client([]).get(address) })
+}
+for options in [{nonsense: 1}, {headers: {"a b": 1}}, {headers: {a: "b\r\nc: d"}}, {headers: {"Transfer-Encoding": "x"}}, {headers: {a: {}}}, {body: 1}, {body: "", json: 1}, {timeout_ms: 0}, {most: "1"}, {redirects: -1}, {user: "a:b"}, {proxy: "socks5://a.org"}, {headers: {"content-length": 3}, body: "ab"}] {
+    emit kind_of(proc() { return client([]).post("http://a.org/", options) })
+}
+emit json.stringify([kind_of(proc() { return client([]).request("G T", "http://a.org/") }), kind_of(proc() { return client([]).request("CONNECT", "http://a.org/") }), kind_of(proc() { return fetch.Client({body: "x"}) })])
+# What an error says: the method and the address, and no password.
+try { client([Fake([""], 1)]).get("http://me:secret@a.org/x") } except e { emit json.stringify([str_find(e, "NetError.Closed: GET http://a.org/x: "), str_find(e, "secret")]) }
+try { client([]).get("http://me:secret@a b/x") } except e { emit str_find(e, "secret") }
+
+emit "-- a file"
+alloc dir := args[1]
+files.save(dir + "/f", "old")
+client([Fake([ok + "Content-Length: 6\r\n\r\nabcdef"], 4)]).save("http://a.org/", dir + "/f")
+emit json.stringify([read_file(dir + "/f"), read_dir(dir)])
+emit json.stringify([kind_of(proc() { return client([Fake([ok + "Content-Length: 9\r\n\r\nabcdef"], 4)]).save("http://a.org/", dir + "/f") }),
+    kind_of(proc() { return client([Fake(["HTTP/1.1 404 No\r\nContent-Length: 2\r\n\r\nno"], 4)]).save("http://a.org/", dir + "/f") })])
+emit json.stringify([read_file(dir + "/f"), read_dir(dir)])
+
+emit client([Fake([ok + "\r\n"], 100)]).get("http://BÜCHER.example/ä?ö").url

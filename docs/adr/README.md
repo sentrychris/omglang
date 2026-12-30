@@ -80,6 +80,7 @@ replaced it.
 | [81](0081-packages-for-everybody.md) | Packages for everybody: Git repositories, and a list that needs no server | accepted; built, tested; the list is not set up |
 | [82](0082-the-same-omg-on-every-system.md) | The same OMG on every system, and one line that installs it | accepted; built, tested; windows on macOS and Windows on ARM are open |
 | [83](0083-what-stays.md) | What stays from version to version, and how something goes away | accepted; what holds from 1.0 on is a proposal |
+| [79](0079-the-network-in-the-library.md) | HTTP, TLS, WebSockets and compression are in the standard library | accepted |
 | [85](0085-defer.md) | `defer` does something when the block ends, whichever way | accepted; built, tested |
 | [90](0090-a-place-is-a-line-and-a-column.md) | A place is a line and a column in one number, and each instruction has the place of what fails in it | accepted; built |
 | [91](0091-one-language-server.md) | One language server for every editor; VS Code carries it as JavaScript | accepted; built, tested in VS Code and Neovim |
@@ -101,6 +102,7 @@ replaced it.
 | [113](0113-yaml-as-its-standard-says.md) | YAML is read as version 1.2 of its standard says, and never guessed | accepted; built, tested |
 | [114](0114-an-object-says-what-is-written-for-it.md) | An object says itself what is written for it, with `to_data()` | accepted; built, tested |
 | [118](0118-a-uuid-is-a-text.md) | A UUID is a text | accepted; built, tested |
+| [119](0119-a-mail-is-a-dict.md) | A mail is a dict, and a text in it is one person | accepted; built, tested |
 | [121](0121-texts-that-are-not-utf-8.md) | Texts that are not UTF-8 are read by std/charset, and nothing is guessed unasked | accepted; built, tested |
 
 To add one, copy the headings of a page here: *Context*, *Decision*,

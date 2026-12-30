@@ -1,0 +1,499 @@
+;;;omg
+
+# std/tls/engine.omg: what both sides of TLS have in common: records, alerts, keys that change,
+# and the bytes that go in and out. client.omg and server.omg have the handshakes.
+#
+# An engine knows no network. feed() takes what came from it, take() gives what has to go
+# there. In between read() gives the plain bytes that came, and write() takes those to send.
+#
+# Whatever goes wrong is a NetError.Tls. `why` then has the sentence and what is filled into it,
+# for programs that show it in another language. An engine that has failed once fails always.
+
+import "words.omg" as words
+import "aead.omg" as aead
+
+alloc MOST_RECORD := 0x4000               # plain bytes in a record
+# So many records may come in a row that bring nothing to whoever reads: empty ones, tickets,
+# new keys. Without an end to them somebody could keep the program here for ever.
+alloc MOST_IN_VAIN := 500
+# After so many records a key for AES is used up (RFC 8446, 5.5), long before the numbers are.
+alloc MOST_FOR_KEY := 1 << 24
+
+alloc CHANGE := 20
+alloc ALERT := 21
+alloc HANDSHAKE := 22
+alloc DATA := 23
+
+alloc _NOTHING := to_bytes([])
+alloc _ONE := to_bytes([1])
+
+# What the other side says when it does not want to go on (RFC 8446, 6.2).
+alloc _ALERTS := {
+    "10": "unexpected message", "20": "bad record", "22": "a record that is too long", "47": "illegal parameter", "50": "decode error",
+    "51": "decrypt error", "109": "missing extension", "110": "an extension that was not asked for"
+}
+proc alert_text(code: Int): String {
+    if code in [40, 70, 71, 86] { return "we have no version or cipher in common that it takes for safe" }
+    if code in [42, 43, 44, 45, 46, 48] { return "it does not accept our certificate" }
+    if code == 116 { return "it wants a certificate from its visitors" }
+    if code == 49 { return "it does not let us in" }
+    if code == 80 { return "something went wrong there" }
+    if code == 112 { return "it does not know this name" }
+    if code == 120 { return "we have no protocol in common" }
+    return has_key(_ALERTS, f"{code}") ? f"{_ALERTS[f"{code}"]} ({code})" : f"alert {code}"
+}
+
+proc filled(sentence: String, parts: List): String {
+    alloc out := sentence
+    for i, part in parts {
+        alloc mark := "{" + (i + 1) + "}"
+        alloc at := str_find(out, mark)
+        if at >= 0 { out := out[:at] + part + out[at + length(mark):] }
+    }
+    return out
+}
+
+class Engine {
+    alloc ready := false            # the handshake is done
+    alloc ended := false            # the other side has said good-bye
+    alloc info := {version: "", cipher: "", protocol: none, certificate: none, resumed: false}
+    alloc why := none               # after an error: [sentence, part, ...]
+    alloc refused := 0              # the number of the alert when the other side did not want to go on
+    alloc hung_up := false          # the connection ended before it was secure
+    alloc tell := none              # a proc that gets a line about each message, for finding faults
+
+    alloc version := 0              # 13 or 12, once that is known
+    alloc _error := ""
+    alloc _said_bye := false
+    alloc _in := to_bytes([])       # what came and is not a whole record yet begins at _at
+    alloc _at := 0
+    alloc _out := []                # records to send
+    alloc _plain := []              # plain bytes that came, in pieces
+    alloc _plain_at := 0
+    alloc _said := to_bytes([])     # messages of a handshake that came, from _said_at
+    alloc _said_at := 0
+    alloc _saying := []             # messages that go into the next record
+    alloc _saying_size := 0
+    alloc _rd := none               # the keys for what comes, and for what goes
+    alloc _wr := none
+    alloc _rd_next := none          # in TLS 1.2: from the next "change cipher" on
+    alloc _wr_secret := none        # in TLS 1.3 what the next keys are made from
+    alloc _rd_secret := none
+    alloc _suite := none
+    alloc _vain := 0
+    alloc _first := 3               # the version in the head of the first record
+    alloc _most_message := 0x10000
+    alloc _retried := false         # the first hello was not enough, and there is a second one
+
+    # `peer` is what the other side is called in an error: "server" or "client". `name` stands in
+    # front of the text, if there is one.
+    proc _start(peer: String, name: String) {
+        self._peer := peer
+        self._name := name
+    }
+
+    # What stands in front of the text of an error, such as the address of a client.
+    proc name(text: String) { self._name := text }
+
+    # --- from the network and to it ----------------------------------------------------------
+
+    # What came from the network, in pieces of any size.
+    proc feed(b: Bytes) {
+        self._check()
+        # Nobody listens after a good-bye.
+        if self.ended or length(b) == 0 { return none }
+        if self._at == length(self._in) { self._in := b } else { self._in := self._in[self._at:] + b }
+        self._at := 0
+        loop not self.ended and self._record() { }
+        if self.ended or self._at == length(self._in) {
+            self._in := _NOTHING
+            self._at := 0
+        }
+        return none
+    }
+
+    # What has to go to the network now, or no bytes at all. After an error there can be
+    # something as well: it tells the other side what was wrong.
+    proc take(): Bytes {
+        if self._saying_size > 0 { self._flush() }
+        if length(self._out) == 0 { return _NOTHING }
+        alloc out := words.joined(self._out)
+        self._out := []
+        return out
+    }
+
+    # The network has ended. That is an error if the other side has not said good-bye before:
+    # somebody else may have cut the connection, and something is missing.
+    proc end() {
+        self._check()
+        if self.ended { return none }
+        if not self.ready { self._hangs_up() }
+        self._fail(-1, "the server ended the connection without a good-bye, so something may be missing", [])
+    }
+
+    proc _hangs_up() {
+        self.hung_up := true
+        self._fail(-1, "the server closed the connection before it was secure", [])
+    }
+
+    # --- plain bytes ---------------------------------------------------------------------------
+
+    # How many plain bytes are ready.
+    proc waiting(): Int {
+        alloc n := -self._plain_at
+        for b in self._plain { n += length(b) }
+        return n
+    }
+
+    # Plain bytes that came, at most `most`, and none when there are none now.
+    proc read(most: Int := 65536): Bytes {
+        if length(self._plain) == 0 {
+            self._check()
+            return _NOTHING
+        }
+        alloc b: Bytes := self._plain[0]
+        alloc from := self._plain_at
+        if length(b) - from > most {
+            self._plain_at := from + most
+            return b[from:from + most]
+        }
+        list_pop(self._plain, 0)
+        self._plain_at := 0
+        return from == 0 ? b : b[from:]
+    }
+
+    # Plain bytes to send, which come out of take() as records.
+    proc write(data: List | String) {
+        self._check()
+        if not self.ready { raise("ValueError", "tls: the handshake is not done yet") }
+        if self._said_bye { raise("NetError.Closed", self._name + "nothing can be sent after the good-bye") }
+        alloc b: Bytes := to_bytes(data)
+        alloc n := length(b)
+        alloc at := 0
+        loop at < n {
+            alloc count := n - at > MOST_RECORD ? MOST_RECORD : n - at
+            if self._wr.seq >= MOST_FOR_KEY and self.version == 13 { self._new_write_key(0) }
+            self._put(DATA, b, at, count)
+            at += count
+        }
+        return none
+    }
+
+    # Say good-bye: nothing more comes from here.
+    proc finish() {
+        if self._said_bye or self._error != "" { return none }
+        self._put(ALERT, to_bytes([1, 0]), 0, 2)
+        self._said_bye := true
+        return none
+    }
+
+    # --- when something is wrong ---------------------------------------------------------------
+
+    proc _check() { if self._error != "" { raise("NetError.Tls", self._error) } }
+
+    # Tell the other side with alert `code` (below 0: nothing) and give up. The sentences are written
+    # for a client; in a server the other side is the client.
+    proc _fail(code: Int, sentence: String, parts: List) {
+        if self._peer != "server" {
+            alloc at := 0
+            loop true {
+                at := str_find(sentence, "the server", at)
+                if at < 0 { break }
+                sentence := sentence[:at] + "the " + self._peer + sentence[at + 10:]
+                at += 4
+            }
+        }
+        self.why := [sentence, *parts]
+        self._error := self._name + filled(sentence, parts)
+        self._last(code)
+        raise("NetError.Tls", self._error)
+    }
+
+    proc _last(code: Int) {
+        self._saying := []
+        self._saying_size := 0
+        if code >= 0 and not self._said_bye { self._put(ALERT, to_bytes([2, code]), 0, 2) }
+        self._said_bye := true
+        return self._forget()
+    }
+
+    # The other side does what the rules do not allow: `what`, for those who know them.
+    proc _broken(code: Int, what: String) { self._fail(code, "the server does not keep to the rules of TLS ({1})", [what]) }
+
+    proc _forged() { self._fail(20, "what came from the server was damaged or forged on the way", []) }
+
+    # Is the certificate `leaf` that of whoever signed `signed`?
+    proc _prove(leaf, scheme: Int, signed: Bytes, signature: Bytes) {
+        if not words.fits(leaf.kind, scheme, self.version) { self._fail(47, "the server signed in a way that is not accepted here", []) }
+        if not leaf.verify(scheme, signed, signature, self.version == 12) { self._fail(51, "the server could not prove that the certificate is its own", []) }
+    }
+
+    # 42 is "bad certificate". What exactly is wrong with it is for the person here.
+    proc _no_trust(rules, e: String) {
+        self._last(42)
+        alloc text := e[14:]
+        self.why := has_key(rules, "why") and rules.why != none ? rules.why : [text]
+        self._error := text[:length(self._name)] == self._name ? text : self._name + text
+        raise("NetError.Tls", self._error)
+    }
+
+    # What only the handshake needs is let go.
+    proc _forget() { return none }
+
+    proc _in_vain() {
+        self._vain += 1
+        if self._vain > MOST_IN_VAIN { self._broken(10, "messages without anything in them, and no end of those") }
+    }
+
+    # --- records that come -----------------------------------------------------------------------
+
+    # Takes the next record if all of it is here.
+    proc _record(): Bool {
+        alloc b: Bytes := self._in
+        alloc p: Int := self._at
+        alloc have := length(b) - p
+        if have < 1 { return false }
+        alloc kind := b[p]
+        # What is no TLS is known by its first bytes: waiting for the rest would take for ever.
+        if kind < CHANGE or kind > DATA or have > 1 and b[p + 1] != 3 { self._fail(10, "the server answered with something that is not TLS", []) }
+        if have < 5 { return false }
+        alloc size := (b[p + 3] << 8) | b[p + 4]
+        alloc rd := self._rd
+        if size > MOST_RECORD + (rd == none ? 0 : 256) { self._broken(22, "a record that is too long") }
+        if have < 5 + size { return false }
+        self._at := p + 5 + size
+        self._in_vain()
+        p += 5
+        if rd == none {
+            self._got(kind, b[p:p + size])
+            return true
+        }
+        if self.version == 13 and kind != DATA {
+            # Until the handshake is done there is one more thing in the clear, the dummy
+            # "change cipher" that old boxes on the way like to see. All else was put there by
+            # somebody on the way: a good-bye, say, to make a file that is cut short look whole.
+            if not self.ready and kind == ALERT and size == 2 and rd.seq == 0 { self._got(kind, b[p:p + size]) }
+            if kind != CHANGE or size != 1 or b[p] != 1 or self.ready { self._forged() }
+            return true
+        }
+        alloc plain := none
+        if self.version == 13 {
+            if size < 17 { self._forged() }
+            plain := aead.open_in(rd.c, words.nonce(rd.iv, rd.seq), b[p - 5:p], b, p, size - 16)
+            if plain == none { self._forged() }
+            alloc n := length(plain)
+            loop n > 0 and plain[n - 1] == 0 { n -= 1 }
+            if n == 0 { self._broken(10, "an empty record") }
+            if n > MOST_RECORD + 1 { self._broken(22, "a record that is too long") }
+            kind := plain[n - 1]
+            if kind == CHANGE { self._broken(10, "a change of cipher that is sealed") }
+            list_truncate(plain, n - 1)
+        } else {
+            alloc extra := rd.c.kind == "chacha" ? 16 : 24
+            if size < extra { self._forged() }
+            alloc count := size - extra
+            alloc about := bytes_repeat(3, 13)
+            words.put64(about, 0, rd.seq)
+            about[8] := kind
+            about[11] := count >> 8
+            about[12] := count & 0xFF
+            plain := extra == 16 ? aead.open_in(rd.c, words.nonce(rd.iv, rd.seq), about, b, p, count) :
+            aead.open_in(rd.c, rd.iv + b[p:p + 8], about, b, p + 8, count)
+            if plain == none { self._forged() }
+        }
+        rd.seq += 1
+        self._got(kind, plain)
+        return true
+    }
+
+    # A record of this kind, opened if it was sealed.
+    proc _got(kind: Int, b: Bytes) {
+        # The pieces of a message come one after the other.
+        if (kind == DATA or kind == CHANGE and self.version == 12) and length(self._said) > self._said_at {
+            self._broken(10, "something else in the middle of a message")
+        }
+        match kind {
+            case 20 {
+                if length(b) != 1 or b[0] != 1 { self._broken(10, "a change of cipher that is none") }
+                if self.version == 12 {
+                    if self._rd_next == none { self._broken(10, "a change of cipher at the wrong time") }
+                    self._rd := self._rd_next
+                    self._rd_next := none
+                    self._changed()
+                } elif self.ready or self.version == 0 and not self._retried { self._broken(10, "a change of cipher at the wrong time") }
+            }
+            case 21 { self._alert(b) }
+            case 22 {
+                if length(b) == 0 { self._broken(10, "an empty record") }
+                self._said := self._said_at == length(self._said) ? b : self._said[self._said_at:] + b
+                self._said_at := 0
+                loop self._message() { }
+                if self._said_at == length(self._said) {
+                    self._said := _NOTHING
+                    self._said_at := 0
+                }
+            }
+            else {
+                if not self.ready { self._broken(10, "data before the handshake was done") }
+                if length(b) > 0 {
+                    self._vain := 0
+                    append(self._plain, b)
+                }
+            }
+        }
+    }
+
+    proc _alert(b: Bytes) {
+        if length(b) != 2 { self._broken(50, "an alert that is cut short") }
+        # 90 only says that a person has given up, and a good-bye follows.
+        if b[1] == 90 { return none }
+        if b[1] == 0 {
+            if not self.ready { self._hangs_up() }
+            self.ended := true
+            return none
+        }
+        # The other side does not listen any more.
+        self.refused := b[1]
+        self._said_bye := true
+        self._fail(-1, "the server refused: {1}", [alert_text(b[1])])
+    }
+
+    # The next message of a handshake, if all of it is here.
+    proc _message(): Bool {
+        alloc b: Bytes := self._said
+        alloc p: Int := self._said_at
+        alloc have := length(b) - p
+        if have < 4 { return false }
+        alloc size := (b[p + 1] << 16) | (b[p + 2] << 8) | b[p + 3]
+        if size > self._most_message { self._broken(47, "a message that is too long") }
+        if have < 4 + size { return false }
+        self._said_at := p + 4 + size
+        # A handshake has an end of its own: so many messages, none of them too long.
+        if not self.ready { self._vain := 0 }
+        alloc kind := b[p]
+        alloc raw := b[p:p + 4 + size]
+        if self.tell != none { self._tell(f"got message {kind}, {size} bytes") }
+        try {
+            if self.ready { self._later(kind, raw[4:]) } else { self._now(kind, raw[4:], raw) }
+        } except e: TlsShort { self._broken(50, e[10:]) }
+        return true
+    }
+
+    proc _tell(text: String) {
+        alloc tell := self.tell
+        return tell(text)
+    }
+
+    # The keys for what comes are others from here on. Nothing may be left of what came
+    # before: it was in the clear, or sealed with the old ones, and would pass for something else.
+    proc _new_read_keys(keys) {
+        if self._said_at != length(self._said) { self._broken(10, "more messages than belong here") }
+        self._rd := keys
+        return none
+    }
+
+    # --- after the handshake -------------------------------------------------------------------
+
+    proc _later(kind: Int, body: Bytes) {
+        self._in_vain()
+        if self.version == 13 and kind == 24 {
+            if length(body) != 1 or body[0] > 1 { self._broken(47, "a change of keys that is none") }
+            self._rd_secret := words.expand_label(self._suite.hash, self._rd_secret, "traffic upd", _NOTHING, length(self._rd_secret))
+            self._new_read_keys(words.traffic(self._suite, self._rd_secret))
+            if body[0] == 1 and not self._said_bye { self._new_write_key(0) }
+            return none
+        }
+        if self.version == 13 and kind == 4 and self._peer == "server" { return self._ticket(body) }
+        # To start over is what TLS 1.3 has left out, for good reasons: we do not.
+        if self.version == 12 and kind == 0 and self._peer == "server" { return none }
+        if self.version == 12 and kind == 1 and self._peer == "client" { self._broken(100, "it wants to start over") }
+        self._broken(10, f"message {kind} after the handshake")
+    }
+
+    proc _ticket(body: Bytes) { return none }
+
+    # New keys for what goes. With `both` 1 the other side is asked to do the same.
+    proc _new_write_key(both: Int) {
+        self._put(HANDSHAKE, to_bytes([24, 0, 0, 1, both]), 0, 5)
+        self._wr_secret := words.expand_label(self._suite.hash, self._wr_secret, "traffic upd", _NOTHING, length(self._wr_secret))
+        self._wr := words.traffic(self._suite, self._wr_secret)
+        return none
+    }
+
+    # --- records that go ------------------------------------------------------------------------
+
+    # A message of the handshake. Those that follow each other go in one record.
+    proc _say(kind: Int, body: Bytes) {
+        if self.tell != none { self._tell(f"send message {kind}, {length(body)} bytes") }
+        alloc raw := to_bytes([kind]) + words.vec24(body)
+        self._script.add(raw)
+        append(self._saying, raw)
+        self._saying_size += length(raw)
+        return none
+    }
+
+    proc _flush() {
+        alloc b := words.joined(self._saying)
+        self._saying := []
+        self._saying_size := 0
+        alloc at := 0
+        loop at < length(b) {
+            alloc count := length(b) - at > MOST_RECORD ? MOST_RECORD : length(b) - at
+            self._put(HANDSHAKE, b, at, count)
+            at += count
+        }
+        return none
+    }
+
+    # What goes from here on is sealed with these keys.
+    proc _new_write_keys(keys) {
+        if self._saying_size > 0 { self._flush() }
+        self._wr := keys
+        return none
+    }
+
+    proc _change() {
+        if self._saying_size > 0 { self._flush() }
+        return self._put(CHANGE, _ONE, 0, 1)
+    }
+
+    # One record with `count` bytes of b.
+    proc _put(kind: Int, b: Bytes, from: Int, count: Int) {
+        alloc wr := self._wr
+        alloc clear := wr == none or kind == CHANGE and self.version == 13
+        alloc before := clear ? 0 : self.version == 12 and wr.c.kind != "chacha" ? 8 : 0
+        alloc inner := count + (not clear and self.version == 13 ? 1 : 0)
+        alloc size := before + inner + (clear ? 0 : 16)
+        alloc out := bytes_repeat(3, 5 + size)
+        out[0] := not clear and self.version == 13 ? DATA : kind
+        if self._first != 3 {
+            out[2] := self._first
+            self._first := 3
+        }
+        out[3] := size >> 8
+        out[4] := size & 0xFF
+        alloc at := 5 + before
+        bytes_copy(b, from, out, at, count)
+        if not clear {
+            if self.version == 13 {
+                out[at + count] := kind
+                aead.seal_in(wr.c, words.nonce(wr.iv, wr.seq), out[:5], out, at, inner)
+            } else {
+                alloc about := bytes_repeat(3, 13)
+                words.put64(about, 0, wr.seq)
+                about[8] := kind
+                about[11] := count >> 8
+                about[12] := count & 0xFF
+                if before == 8 {
+                    words.put64(out, 5, wr.seq)
+                    aead.seal_in(wr.c, wr.iv + out[5:13], about, out, at, count)
+                } else {
+                    aead.seal_in(wr.c, words.nonce(wr.iv, wr.seq), about, out, at, count)
+                }
+            }
+            wr.seq += 1
+        }
+        append(self._out, out)
+        return none
+    }
+}

@@ -28,8 +28,9 @@ What is missing, in this order:
    about sites, not the JavaScript engine.
 2. On Windows a page is not locked in: its process has all rights of the user. On Linux, OMG OS and
    macOS it has none ([49](../adr/0049-pages-without-rights.md)).
-3. The arithmetic of TLS takes a time that
-   [depends on its secrets](../11-browser.md#what-takes-a-time-that-depends-on-secrets).
+3. AES and X25519 take a time, or visit places in memory, that
+   [depend on their secrets](../11-browser.md#what-takes-a-time-that-depends-on-secrets). The other curves and RSA
+   do not any more.
 4. Passwords are not stored, and nothing warns of a site that imitates another.
 
 ## What came last, and how far it was checked

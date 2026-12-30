@@ -1,0 +1,231 @@
+;;;omg
+# The client of tests/websocket.sh:
+#
+#     client autobahn ADDRESS        all cases of Autobahn's "fuzzingserver", which writes the report
+#     client answers PLACE           what tests/websocket/server.py does at PLACE, a HOST:PORT
+#     client visits PLACE            what tests/websocket/echo.omg says to the good and the bad
+#     client back PLACE              messages of all kinds there and back
+#     client secure PLACE FOLDER     the same through TLS, with the certificates in FOLDER
+#     client known PLACE FOLDER      at a server that wants a certificate of its visitors
+#     client chat PLACE              two who talk at examples/chat.omg
+#     client silence PLACE           says nothing, before the WebSocket is open and then
+#     client speed ADDRESS           messages in a second, there and back, at a server that echoes
+
+import "std/json" as json
+import "std/net" as net
+import "std/websocket" as websocket
+import "std/str" as str
+
+alloc place := args[2]
+alloc small := length(args) > 3 and args[3] == "small"         # for the interpreter: no large messages
+
+proc said(e) { return str.replace_all(e, place, "HOST") }
+
+proc autobahn(address) {
+    alloc w := websocket.connect(address + "/getCaseCount")
+    alloc count := int(w.receive())
+    w.close()
+    for i in 1..count + 1 {
+        try {
+            w := websocket.connect(f"{address}/runCase?case={i}&agent=omg")
+            loop true {
+                alloc m := w.receive()
+                if m == none { break }
+                w.send(m)
+            }
+        } except _: NetError { }
+    }
+    websocket.connect(address + "/updateReports?agent=omg").close()
+    emit f"{count} cases"
+}
+
+# All that comes from there, and how it ends.
+proc all(path, options := {}, first := none, ms := 5000) {
+    alloc out := []
+    try {
+        alloc w := websocket.connect(f"ws://{place}{path}", options)
+        if w.protocol != none { append(out, "protocol " + w.protocol) }
+        try {
+            if first != none { w.send(first) }
+            loop true {
+                alloc m := w.receive(ms)
+                if m == none { break }
+                append(out, m)
+            }
+        } except e: NetError { append(out, said(e)) }
+        append(out, w.code)
+        if w.reason != "" { append(out, w.reason) }
+    } except e: NetError { append(out, said(e)) }
+    return list_join([f"{x}" for x in out], " | ")
+}
+
+# Sends texts and bytes of many sizes and wants them back.
+proc back(path, options := {}, scheme := "ws") {
+    alloc w := websocket.connect(f"{scheme}://{place}{path}", options)
+    alloc line := "one line that comes again and again, ünd nöt all of it is ASCII 😀\n"
+    alloc wrong := 0
+    for n in [0, 1, 2, 125, 126, 127, 1000, 65_535, 65_536, 200_000] {
+        if small and n > 1000 { continue }
+        alloc text := list_join(list_repeat(line, n // length(line) + 1), "")[:n]
+        for m in [text, string_bytes(text), random_bytes(n)] {
+            w.send(m)
+            alloc got := w.receive(10_000)
+            if got != m or type_of(got) != type_of(m) { wrong += 1 }
+        }
+    }
+    # A text in pieces, from a proc.
+    alloc n := 0
+    w.send(proc() {
+        n += 1
+        return n > 100 ? "" : line
+    })
+    if w.receive() != list_join(list_repeat(line, 100), "") { wrong += 1 }
+    w.close(4000, "enough")
+    return f"{path}: {wrong} wrong, {w.code} {w.reason}"
+}
+
+proc answers() {
+    emit back("/")
+    emit back("/keep")
+    emit back("/small")
+    emit back("/keep", {compressed: false})
+    emit all("/keep", {protocols: ["news", "chat"], headers: {"X-A": 1}}, "how?", 300)
+    emit all("/keep", {}, "how?" + list_join(list_repeat("a", 300), ""), 300)
+    emit all("/keep", {compressed: false}, "how?" + list_join(list_repeat("a", 300), ""), 300)
+    emit all("/headers", {origin: "https://example.org", user: "me", password: "secret", headers: {"X-A": "1"}, compressed: false})
+    emit all("/headers")
+    for path in ["/page", "/moved", "/nothing", "/key", "/other", "/forced", "/early", "/cut", "/rude", "/pings"] { emit f"{path}: {all(path, {}, none, 500)}" }
+    emit all("/", {protocols: ["news"]})
+    emit all("/late", {timeout_ms: 300})
+    # It answers nothing, not even to pings.
+    alloc from := clock_ms()
+    emit all("/silent", {ping_ms: 300, timeout_ms: 300})
+    alloc took := clock_ms() - from
+    emit took >= 550 and took < 2500
+    # Nothing for a while, and then a message after all.
+    alloc w := websocket.connect(f"ws://{place}/", {ping_ms: 50})
+    try { w.receive(400) } except e: NetError { emit said(e) }
+    w.send("still there")
+    emit w.receive()
+    w.ping()
+    w.close()
+    w.close()
+    emit json.stringify([w.code, w.receive()])
+    try { w.send("x") } except e: NetError { emit said(e) }
+    w := websocket.connect(f"ws://{place}/slow")
+    w.send("in many pieces")
+    emit w.receive()
+    w.close()
+    for wrong in [
+        proc() { return websocket.connect("http://example.org/") }, proc() { return websocket.connect("example.org") }, proc() { return websocket.connect(f"ws://{place}/", {pings: 1}) },
+        proc() { return websocket.connect(f"ws://{place}/", {headers: {"Sec-WebSocket-Key": "x"}}) }, proc() { return websocket.connect(f"ws://{place}/", {headers: {a: "x\r\nb: c"}}) }
+    ] { try { wrong() } except e { emit said(e) } }
+}
+
+# Sends something raw and gives the first line of the answer, or how it ends.
+proc raw(text, most := 400) {
+    alloc c := net.connect(str.split(place, ":")[0], int(str.split(place, ":")[1]))
+    c.timeout_ms := 5000
+    try {
+        c.write(text)
+        alloc b := to_bytes([])
+        loop length(b) < most {
+            alloc more := c.read()
+            if length(more) == 0 { break }
+            b := b + more
+        }
+        alloc s := bytes_to_string(b)
+        alloc end := str_find(s, "\r\n\r\n")
+        return end < 0 ? s : f"{s[:str_find(s, "\r\n")]} | {str.trim(s[end + 4:])}"
+    } except e: NetError { return e[:str_find(e, ":")] } finally { c.close() }
+}
+
+proc visits() {
+    alloc start := f"GET /x HTTP/1.1\r\nHost: {place}\r\n"
+    alloc more := "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+    emit raw(start + "\r\n")
+    emit raw(start + more + "Origin: https://evil.org\r\n\r\n")
+    emit raw("POST /x HTTP/1.1\r\n" + more + "\r\n")
+    emit raw("hello\r\n\r\n")
+    emit raw(start + "X: " + list_join(list_repeat("x", 100_000), "") + "\r\n\r\n")
+    emit back("/")
+    emit all("/", {origin: "http://" + place, protocols: []}, "close me")
+    emit all("/", {origin: "https://" + place + ".evil.org"})
+    emit all("/", {compressed: false, headers: {"User-Agent": "me"}}, "who am i", 300)
+    alloc w := websocket.connect(f"ws://{place}/large")
+    alloc m := w.receive()
+    emit json.stringify([length(m), m[:8], m[length(m) - 9:]])
+    w.close()
+    # Many at once.
+    alloc crowd := [websocket.connect(f"ws://{place}/{i}") for i in 0..50]
+    for w in crowd { w.send("who am i") }
+    emit length([w for w in crowd if w.receive() == "omg-websocket"])
+    for w in crowd { w.close() }
+}
+
+proc silence() {
+    emit raw("GET /x HTTP/1.1\r\n")
+    emit raw(f"GET /x HTTP/1.1\r\nHost: {place}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")[:12]
+}
+
+proc chat() {
+    emit str.split(raw("GET / HTTP/1.1\r\n\r\n"), "\n")[0]
+    alloc a := websocket.connect(f"ws://{place}/chat")
+    alloc b := websocket.connect(f"ws://{place}/chat")
+    b.receive(5000)
+    b.send("hello")
+    b.receive(5000)
+    b.close()
+    for i in 0..4 { emit str.join(str.split(a.receive(5000), ":")[1:], ":")[5:] }
+    a.close()
+}
+
+proc speed(address) {
+    for [name, compressed] in [["plain", false], ["packed", true]] {
+        for n in [20, 1000, 100_000] {
+            alloc w := websocket.connect(address, {compressed: compressed})
+            alloc text := list_join([f"{{\"id\": {i * 7919 % 10007}, \"name\": \"user{i}\"}}, " for i in 0..n // 30 + 1], "")[:n]
+            alloc from := clock_ms()
+            alloc count := 0
+            loop clock_ms() - from < 1500 {
+                w.send(text)
+                w.receive()
+                count += 1
+            }
+            alloc ms := clock_ms() - from
+            emit f"{name}, {n} bytes: {count * 1000 // ms} messages there and back in a second, {count * n * 2 // ms} KB/s"
+            w.close()
+        }
+    }
+}
+
+proc secure(pki) {
+    alloc rules := {ca: pki + "/ca.pem"}
+    emit back("/", {tls: rules}, "wss")
+    alloc w := websocket.connect(f"wss://{place}/", {tls: rules, ping_ms: 40})
+    alloc t := clock_ms()
+    try { w.receive(150) } except e: NetError.Timeout { emit f"{said(e)}, {clock_ms() - t >= 150 and clock_ms() - t < 1500}" }
+    w.send("still here")
+    emit w.receive(5000)
+    w.close()
+    for [host, options] in [["127.0.0.1", {}], ["localhost", rules]] {
+        try { websocket.connect(str.replace(f"wss://{place}/", "127.0.0.1", host), {tls: options}).close() } except e: NetError.Tls { emit "NetError.Tls" }
+    }
+}
+proc known(pki) {
+    for name in ["visitor", "stranger", ""] {
+        alloc rules := {ca: pki + "/ca.pem"}
+        if name != "" { rules := {**rules, cert: f"{pki}/{name}.pem", key: f"{pki}/{name}.key"} }
+        try { emit f"{name}: {back("/", {tls: rules}, "wss")}" } except e: NetError { emit f"{name}: turned away" }
+    }
+}
+
+if args[1] == "autobahn" { autobahn(place) }
+if args[1] == "answers" { answers() }
+if args[1] == "visits" { visits() }
+if args[1] == "back" { emit back("/") }
+if args[1] == "secure" { secure(args[3]) }
+if args[1] == "known" { known(args[3]) }
+if args[1] == "chat" { chat() }
+if args[1] == "silence" { silence() }
+if args[1] == "speed" { speed(place) }

@@ -1,0 +1,658 @@
+;;;omg
+
+# tools/dev/mkfields.omg
+#
+# Writes the arithmetic of std/tls/fields: for each curve multiplying modulo its
+# prime p, doubling a point and adding one, and in any.omg multiplying modulo
+# any odd number, for RSA.
+#
+#     omg tools/dev/mkfields.omg std/tls/fields
+#
+# Why it is written by a program: what makes these procs fast is that there is
+# no loop, no call and no list between two multiplications, and that a machine
+# counted how large each number can get. By hand that is 3,000 lines in which
+# nobody finds a wrong digit. If multiplying gets a better instruction, this is
+# the only place to change.
+#
+# --- numbers ---
+#
+# A number is N limbs of W bits, lowest first. Each limb is from -2^(W-1) up to
+# but not 2^(W-1). In a list 2^(W-1) is added to it, so that nothing there is
+# negative. Whoever reads a limb takes it off again behind a mask,
+# `(a[3] & 0x1FFFFFFF) - 0x10000000`. The mask changes nothing. It tells the
+# compiler how large the limb is, and from that it sees that no sum of products
+# here can overflow, and leaves out its test behind each operation. That makes
+# the procs almost twice as fast.
+#
+# Multiplying is Montgomery's: a * b / R modulo p, with R = 2^(N W). All these p
+# end in at least W ones, so what has to be added to make the lowest limb
+# vanish is that limb itself times p, and p is a sum of a few powers of
+# two: no multiplication is needed for it. The result is not brought below p. It is
+# at most a few times p, and `size` keeps the account, as `most` does
+# for the limbs. If a sum could overflow or a number get too large for its
+# limbs, this program ends with an error and writes nothing.
+#
+# `long` writes doubling as one proc without any call. That takes a third of the time
+# on P-256, and 8 ms of every start of `omg` on a program that has it. The
+# other curves are asked for less often and would take longer to compile, so there
+# doubling calls `times` and `square`.
+
+# p + 1 as powers of two, with their signs
+alloc CURVES := [
+    {name: "p256", said: "P-256", bits: 256, n: 9, w: 29, long: true, terms: [[96, 1], [192, 1], [224, -1], [256, 1]]},
+    {name: "p384", said: "P-384", bits: 384, n: 14, w: 29, long: false, terms: [[32, 1], [96, -1], [128, -1], [384, 1]]},
+    {name: "p521", said: "P-521", bits: 521, n: 19, w: 29, long: false, terms: [[521, 1]]}
+]
+
+alloc N := 0
+alloc W := 0
+alloc BITS := 0
+alloc TERMS := []
+alloc lines := []
+alloc known := {}
+alloc most := {}            # variable -> the largest size of its limbs
+alloc size := {}            # variable -> [least, most] of the number, in multiples of p
+alloc room := ""
+
+proc hexed(n) { return "0x" + f"{n:X}" }
+proc half() { return 1 << W - 1 }
+proc mask() { return hexed((1 << W) - 1) }
+
+proc say(text) { append(lines, room + text) }
+
+proc put(name, text) {
+    alloc head := has_key(known, name) ? "" : "alloc "
+    known[name] := true
+    wrapped(head + name + " := " + text)
+}
+
+# A line that is too long goes on behind an operator.
+proc wrapped(text) {
+    alloc indent := ""
+    loop length(indent + room + text) > 118 {
+        alloc at := 116 - length(indent + room)
+        loop not (text[at] == " " and (text[at - 1] == "+" or text[at - 1] == "|")) { at -= 1 }
+        say(indent + text[:at])
+        text := text[at + 1:]
+        indent := "    "
+    }
+    say(indent + text)
+}
+
+proc begin(comment, head) {
+    known := {}
+    most := {}
+    size := {}
+    say("")
+    for line in comment { say(line == "" ? "#" : "# " + line) }
+    say("proc " + head + " {")
+    room := "    "
+}
+
+proc end() {
+    room := ""
+    say("}")
+}
+
+# --- keeping the account ---
+
+proc settled(name, from, to) {
+    most[name] := half()
+    size[name] := [from, to]
+    alloc holds := float(half()) * pow(2.0, float(W * (N - 1) - BITS))
+    if from <= -holds or to >= holds {
+        raise("ValueError", f"{name} can be from {from} to {to} times p, which its topmost limb does not hold")
+    }
+}
+
+proc at_most(name, limit) {
+    if size[name][0] < -limit or size[name][1] > limit {
+        raise("ValueError", f"{name} is from {size[name][0]} to {size[name][1]} times p, not at most {limit}")
+    }
+}
+
+# How large the sum of factor * other can get.
+proc size_of_sum(parts) {
+    alloc from := 0.0
+    alloc to := 0.0
+    for [factor, other] in parts {
+        alloc ends := [factor * size[other][0], factor * size[other][1]]
+        from += ends[factor > 0 ? 0 : 1]
+        to += ends[factor > 0 ? 1 : 0]
+    }
+    return [from, to]
+}
+
+proc size_of_product(a, b) {
+    alloc [a0, a1] := size[a]
+    alloc [b0, b1] := size[b]
+    if a == b {
+        alloc far := -a0 > a1 ? -a0 : a1
+        return [0.0, far * far]
+    }
+    alloc low := 0.0
+    alloc high := 0.0
+    for v in [a0 * b0, a0 * b1, a1 * b0, a1 * b1] {
+        if v < low { low := v }
+        if v > high { high := v }
+    }
+    return [low, high]
+}
+
+# --- steps ---
+
+proc bare(text) { return f"({text} & {mask()}) - {hexed(half())}" }
+
+# Reads a number from a list.
+proc read(name, list, limit) {
+    for i in 0..N { put(name + i, bare(f"{list}[{i}]")) }
+    settled(name, -limit, limit)
+}
+
+# The sum of factor * other for each [factor, other], at limb i.
+proc added_up(parts, i) {
+    alloc out := ""
+    for [factor, other] in parts {
+        out := out + (factor < 0 ? (out == "" ? "-" : " - ") : (out == "" ? "" : " + "))
+        out := out + (abs(factor) == 1 ? "" : f"{abs(factor)} * ") + other + i
+    }
+    return out
+}
+
+# name := that sum, limb by limb, with `more` added to each.
+proc sum(name, parts, count, more) {
+    alloc could := 0
+    for [factor, other] in parts { could += abs(factor) * most[other] }
+    alloc ends := size_of_sum(parts)
+    for i in 0..count { put(name + i, added_up(parts, i) + (more > 0 ? " + " + hexed(more) : "")) }
+    most[name] := could
+    size[name] := ends
+}
+
+# What makes the limbs 0 to N - 1 vanish, as it falls on limb c: q3 is what limb
+# 3 was, and q3 * (p + 1) is added.
+proc folded(c) {
+    alloc text := ""
+    alloc could := 0
+    for [bit, sign] in TERMS {
+        alloc i := c - bit // W
+        if i >= 0 and i < N {
+            text := text + (sign > 0 ? " + " : " - ") + (bit % W > 0 ? f"(q{i} << {bit % W})" : f"q{i}")
+            could += 1 << W + bit % W
+        }
+    }
+    return [text, could]
+}
+
+# The products a[i] * b[c - i] that make limb c, and how large they can be. In a
+# square, where b holds twice a, those that come twice are made once.
+proc column(a, b, square, c) {
+    alloc parts := []
+    alloc could := 0
+    for i in 0..N {
+        alloc j := c - i
+        if j < 0 or j >= N { continue }
+        could += most[a] * most[square ? a : b]
+        if not square {
+            append(parts, f"{a}{i} * {b}{j}")
+        } elif i <= j {
+            append(parts, i == j ? f"{a}{i} * {a}{i}" : f"{b}{i} * {a}{j}")
+        }
+    }
+    return [list_join(parts, " + "), could]
+}
+
+# name := the products + the sum of `more`, multiplied out and folded. A product is
+# [factor, a, b, is it a square], with a factor of 1 or -8. `kept` leaves the
+# limbs as they lie in a list; `into` stores them there.
+proc folded_product(name, products, more, kept, into) {
+    alloc carry := 0
+    alloc tail := ""
+    for c in 0..2 * N - 1 {
+        alloc text := ""
+        alloc could := carry
+        for [factor, a, b, square] in products {
+            alloc [part, large] := column(a, b, square, c)
+            could += abs(factor) * large
+            text := text + (factor == 1 ? part : f" - (({part}) << 3)")
+        }
+        alloc [fold, large] := folded(c)
+        text := text + fold
+        could += large
+        if c >= N {
+            for [factor, other] in more { could += abs(factor) * most[other] }
+            text := text + signed_tail(more, c - N) + " + " + hexed(half())
+            could += half()
+        }
+        put("t", text + (c > 0 ? f" + (t >> {W})" : ""))
+        carry := (could >> W) + 1
+        if c < N {
+            put(f"q{c}", f"t & {mask()}")
+        } else {
+            store(name, c - N, f"t & {mask()}", kept, into)
+        }
+    }
+    store(name, N - 1, f"(t >> {W}){signed_tail(more, N - 1)} + {hexed(half())}", kept, into)
+    alloc [from, to] := size_of_sum(more)
+    for [factor, a, b, square] in products {
+        alloc [low, high] := size_of_product(a, square ? a : b)
+        alloc scale := float(abs(factor)) / pow(2.0, float(N * W - BITS))
+        from += scale * (factor > 0 ? low : -high)
+        to += scale * (factor > 0 ? high : -low)
+    }
+    # what was folded is q * p / R, and q is less than R
+    settled(name, from, to + 1.0)
+}
+
+proc signed_tail(parts, i) {
+    alloc tail := added_up(parts, i)
+    return tail == "" ? "" : tail[0] == "-" ? " - " + tail[1:] : " + " + tail
+}
+
+proc store(name, i, text, kept, into) {
+    if into != "" {
+        wrapped(f"{into}[{i}] := {text}")
+    } else {
+        put(name + i, kept ? text : i < N - 1 ? f"({text}) - {hexed(half())}" : bare(f"({text})"))
+    }
+}
+
+proc product(name, a, b) { folded_product(name, [[1, a, b, false]], [], false, "") }
+
+proc square(name, a, double) {
+    sum(double, [[2, a]], N - 1, 0)
+    folded_product(name, [[1, a, double, true]], [], false, "")
+}
+
+# --- the procs ---
+
+# No coordinate of a point is larger than this many times p.
+alloc X_MOST := 6.2
+alloc Y_MOST := 3.3
+alloc Z_MOST := 2.0
+
+proc write_times() {
+    begin(["r := a * b / R. r may be a or b."], "times(r: [Int], a: [Int], b: [Int])")
+    read("a", "a", 9.0)
+    read("b", "b", 9.0)
+    folded_product("r", [[1, "a", "b", false]], [], true, "r")
+    end()
+    begin(["r := a * a / R. r may be a."], "square(r: [Int], a: [Int])")
+    read("a", "a", 9.0)
+    sum("b", [[2, "a"]], N - 1, 0)
+    folded_product("r", [[1, "a", "b", true]], [], true, "r")
+    end()
+}
+
+alloc DOUBLED := [
+    "The point [x, y, z], which stands for x / z^2 and y / z^3, is doubled `count`",
+    "times. z stays 0 where it was 0."
+]
+
+proc open(name, limit) {
+    for i in 0..N { put(name + i, bare(name + i)) }
+    settled(name, -limit, limit)
+}
+
+proc write_doubled() {
+    begin(DOUBLED, "doubled(x: [Int], y: [Int], z: [Int], count: Int)")
+    for v in ["x", "y", "z"] {
+        for i in 0..N {
+            say(f"alloc {v}{i}: Int := {v}[{i}]")
+            known[v + i] := true
+        }
+    }
+    say("for i in 0..count {")
+    room := "        "
+    # what was known before a label the compiler has forgotten: the masks tell it again
+    open("z", Z_MOST)
+    say("# d = z^2")
+    square("d", "z", "w")
+    open("y", Y_MOST)
+    say("# g = y^2, z = 2 y z")
+    sum("w", [[2, "y"]], N, 0)
+    folded_product("g", [[1, "y", "w", true]], [], false, "")
+    folded_product("z", [[1, "w", "z", false]], [], true, "")
+    at_most("z", Z_MOST)
+    open("x", X_MOST)
+    say("# s = 2 x g")
+    sum("w", [[2, "g"]], N, 0)
+    product("s", "x", "w")
+    say("# m = 3 (x - d) (x + d), where 3 (x + d) is brought to the usual limbs first")
+    sum("a", [[1, "x"], [-1, "d"]], N, 0)
+    alloc ends := size_of_sum([[3, "x"], [3, "d"]])
+    for i in 0..N - 1 {
+        put("t", f"3 * (x{i} + d{i})" + (i > 0 ? f" + (t >> {W})" : "") + " + " + hexed(half()))
+        put(f"b{i}", bare("t"))
+    }
+    # the topmost gets larger than others; the mask is for the compiler again
+    alloc top := half() // 2
+    put(f"b{N - 1}", f"3 * (((x{N - 1} + d{N - 1} + {hexed(top)}) & {hexed(2 * top - 1)}) - {hexed(top)}) + (t >> {W})")
+    if ends[1] * (1 << BITS - W * (N - 1)) >= 3 * top or ends[0] * (1 << BITS - W * (N - 1)) <= -3 * top {
+        raise("ValueError", f"3 (x + d) can be from {ends[0]} to {ends[1]} times p")
+    }
+    most.b := 3 * top + 8
+    size.b := ends
+    product("m", "a", "b")
+    say("# x = m^2 - 4 s")
+    sum("a", [[2, "m"]], N - 1, 0)
+    folded_product("x", [[1, "m", "a", true]], [[-4, "s"]], true, "")
+    at_most("x", X_MOST)
+    say("# y = m (2 s - x) - 8 g^2")
+    sum("a", [[2, "s"], [-1, "x"]], N, half())
+    folded_product("y", [[1, "m", "a", false], [-8, "g", "w", true]], [], true, "")
+    at_most("y", Y_MOST)
+    room := "    "
+    say("}")
+    for v in ["x", "y", "z"] { for i in 0..N { say(f"{v}[{i}] := {v}{i}") } }
+    end()
+}
+
+# A proc that adds and subtracts numbers in lists. `inputs` are [name, least, most],
+# each of `sums` is [result, [[factor, input], ...]].
+proc write_sums(comment, head, inputs, sums) {
+    begin(comment, head)
+    if inputs[0][0] == "v" { say("alloc sign := 1 - 2 * (minus & 1)") }
+    for [name, from, to] in inputs { size[name] := [from, to] }
+    for i in 0..N {
+        for each in inputs {
+            put(each[0] + i, each[0] == "v" ? f"({bare(f"v[{i}]")}) * sign + {hexed(half())}" : f"{each[0]}[{i}]")
+        }
+        for k, [to, parts] in sums {
+            alloc more := 1
+            for [factor, _] in parts { more -= factor }
+            put("t" + k, added_up(parts, i) + (more < 0 ? " - " : " + ") + hexed(abs(more) * half()) + (i > 0 ? f" + (t{k} >> {W})" : ""))
+            say(f"{to}[{i}] := t{k}" + (i < N - 1 ? " & " + mask() : ""))
+        }
+    }
+    alloc ends := [size_of_sum(sum[1]) for sum in sums]
+    for k, [to, _] in sums { settled(to, ends[k][0], ends[k][1]) }
+    end()
+}
+
+# Products of numbers from lists: what `times` and `square` make of these sizes.
+proc sized(name, a, b) {
+    alloc [low, high] := size_of_product(a, b)
+    alloc scale := 1.0 / pow(2.0, float(N * W - BITS))
+    size[name] := [low * scale, high * scale + 1.0]
+}
+
+proc write_doubled_short() {
+    size := {x: [-10.0, 10.0], y: [-10.0, 10.0], z: [-3.0, 3.0]}
+    sized("d", "z", "z")
+    sized("g", "y", "y")
+    sized("z", "y", "z")
+    alloc before := {**size}
+    write_sums(["a := x - d, b := 3 (x + d)"], "_apart(a: [Int], b: [Int], x: [Int], d: [Int])",
+        [["x", *size.x], ["d", *size.d]], [["a", [[1, "x"], [-1, "d"]]], ["b", [[3, "x"], [3, "d"]]]])
+    size := {**before, a: size.a, b: size.b}
+    sized("s", "x", "g")
+    sized("m", "a", "b")
+    sized("q", "m", "m")
+    before := {**size}
+    write_sums(["x := q - 8 s, a := 4 s - x"], "_new_x(x: [Int], a: [Int], q: [Int], s: [Int])",
+        [["q", *size.q], ["s", *size.s]], [["x", [[1, "q"], [-8, "s"]]], ["a", [[12, "s"], [-1, "q"]]]])
+    at_most("x", 10.0)
+    size := {**before, a: size.a}
+    sized("y", "m", "a")
+    sized("g", "g", "g")
+    write_sums(["y := y - 8 g, z := 2 z"], "_new_y(y: [Int], z: [Int], g: [Int])",
+        [["y", *size.y], ["g", *size.g], ["z", *size.z]], [["y", [[1, "y"], [-8, "g"]]], ["z", [[2, "z"]]]])
+    at_most("y", 10.0)
+    at_most("z", 3.0)
+    begin(DOUBLED, "doubled(x: [Int], y: [Int], z: [Int], count: Int)")
+    say("alloc [a, b, d, g, m, s] := _rooms")
+    say("for i in 0..count {")
+    room := "        "
+    for line in [
+        "square(d, z)",
+        "square(g, y)",
+        "times(z, y, z)",
+        "_apart(a, b, x, d)",
+        "times(s, x, g)              # x y^2",
+        "times(m, a, b)              # 3 (x^2 - z^4)",
+        "square(d, m)",
+        "_new_x(x, a, d, s)",
+        "times(y, m, a)",
+        "square(g, g)",
+        "_new_y(y, z, g)"
+    ] { say(line) }
+    room := "    "
+    say("}")
+    end()
+}
+
+proc write_added() {
+    alloc point := [["x", -10.0, 10.0], ["y", -10.0, 10.0], ["z", -3.0, 3.0]]
+    if BITS == 256 { point := [["x", -X_MOST, X_MOST], ["y", -Y_MOST, Y_MOST], ["z", -Z_MOST, Z_MOST]] }
+    size := {u: [-2.5, 2.5], v: [-2.5, 2.5]}
+    for [name, from, to] in point { size[name] := [from, to] }
+    sized("a", "z", "z")
+    sized("u", "u", "a")
+    sized("a", "a", "z")
+    sized("v", "v", "a")
+    size.v := [-size.v[1], size.v[1]]
+    alloc before := {**size}
+    write_sums(["u := u - x, and v := v - y or, with minus = 1, -v - y"], "_far(u: [Int], v: [Int], x: [Int], y: [Int], minus: Int)",
+        [["v", *size.v], ["u", *size.u], ["x", *size.x], ["y", *size.y]], [["u", [[1, "u"], [-1, "x"]]], ["v", [[1, "v"], [-1, "y"]]]])
+    size := {**before, u: size.u, v: size.v}
+    sized("z", "z", "u")
+    at_most("z", BITS == 256 ? Z_MOST : 3.0)
+    sized("a", "u", "u")
+    sized("b", "x", "a")
+    sized("a", "a", "u")
+    sized("u", "v", "v")
+    before := {**size}
+    write_sums(["x := u - a - 2 b, b := b - x"], "_next_x(x: [Int], b: [Int], u: [Int], a: [Int])",
+        [["u", *size.u], ["a", *size.a], ["b", *size.b]], [["x", [[1, "u"], [-1, "a"], [-2, "b"]]], ["b", [[3, "b"], [1, "a"], [-1, "u"]]]])
+    at_most("x", point[0][2])
+    size := {**before, b: size.b}
+    sized("b", "b", "v")
+    sized("a", "y", "a")
+    write_sums(["y := b - a"], "_next_y(y: [Int], b: [Int], a: [Int])", [["b", *size.b], ["a", *size.a]], [["y", [[1, "b"], [-1, "a"]]]])
+    at_most("y", point[1][2])
+    begin([
+        "Adds to the point [x, y, z] the one with the coordinates u and v, or with minus",
+        "= 1 its opposite. u and v are lost. If both are the same point or opposites, z is 0",
+        "afterwards, which is wrong for the same: the caller has to rule that out."
+    ], "added(x: [Int], y: [Int], z: [Int], u: [Int], v: [Int], minus: Int)")
+    for line in [
+        "alloc a := _rooms[0]",
+        "alloc b := _rooms[1]",
+        "square(a, z)",
+        "times(u, u, a)",
+        "times(a, a, z)",
+        "times(v, v, a)",
+        "_far(u, v, x, y, minus)",
+        "times(z, z, u)",
+        "square(a, u)",
+        "times(b, x, a)",
+        "times(a, a, u)",
+        "square(u, v)",
+        "_next_x(x, b, u, a)",
+        "times(b, b, v)",
+        "times(a, y, a)",
+        "_next_y(y, b, a)"
+    ] { say(line) }
+    end()
+}
+
+proc write_tables() {
+    alloc words := (N + 1) // 2
+    begin(["Sixteen points [x, y] in one list, for `pick`: two limbs in each Int."], "packed(points: [List]): [Int]")
+    say("alloc out := []")
+    say("for p in points {")
+    say("    for k in p {")
+    for k in 0..words {
+        say(f"        append(out, k[{2 * k}]" + (2 * k + 1 < N ? f" | k[{2 * k + 1}] << {W})" : ")"))
+    }
+    say("    }")
+    say("}")
+    say("return out")
+    end()
+    begin([
+        "[x, y] := point n of sixteen. All of them are read, so that neither the time nor the",
+        "places in memory tell which one it was."
+    ], "pick(x: [Int], y: [Int], t: [Int], n: Int)")
+    for i in 0..16 { put(f"m{i}", i == 0 ? "(n - 1) >> 63" : f"((n ^ {i}) - 1) >> 63") }
+    for c, name in ["x", "y"] {
+        for k in 0..words {
+            put("v", list_join([f"(t[{k + (c + 2 * i) * words}] & m{i})" for i in 0..16], " | "))
+            if 2 * k + 1 < N {
+                say(f"{name}[{2 * k}] := v & {mask()}")
+                say(f"{name}[{2 * k + 1}] := v >> {W}")
+            } else {
+                say(f"{name}[{2 * k}] := v")
+            }
+        }
+    }
+    end()
+}
+
+# --- any odd modulus ---
+
+# How many rows of the multiplication are made at once. More are a little faster (nine
+# by a tenth) and longer to compile.
+alloc ROWS := 6
+
+proc balanced(text) { return f"({text} + {hexed(half())} & {mask()}) - {hexed(half())}" }
+proc item(list, at, more) { return f"{list}[{at}{more > 0 ? " + " + more : ""}]" }
+
+# r := a b / R modulo any odd n, ROWS limbs of a at a time: then most products need no
+# visit to a list, only their sums are stored.
+proc write_any() {
+    alloc R := ROWS
+    begin([
+        "a * b / R modulo n. `v` is the number with n v = -1 modulo 2^29. With `same`, b has to",
+        "be a, and products that come twice are made once.",
+        "",
+        f"The number of limbs k is a multiple of {R}, and n has three bits less than they hold.",
+        "Then the result is at most 5/8 n, up or down, for a and b that are at most n, and at most",
+        "n for a and b that are at most 2 n."
+    ], "product(a: [Int], b: [Int], n: [Int], v: Int, same: Bool): [Int]")
+    say("alloc k := length(n)")
+    say(f"alloc t := list_repeat({hexed(half())}, k)")
+    for i in 0..R { say(f"alloc n{i} := " + bare(item("n", i, 0))) }
+    say("alloc row := 0")
+    say("loop row < k {")
+    room := "        "
+    for i in 0..R { say(f"alloc a{i} := " + bare(item("a", "row", i))) }
+    for i in 0..R { say(f"alloc c{i} := " + bare(item("t", i, 0))) }
+    for i in 1..R { say(f"alloc b{i} := 0") }
+    say("if row == 0 or not same {")
+    room := "            "
+    say("alloc b0 := " + bare("b[0]"))
+    for i in 1..R { say(f"b{i} := " + bare(item("b", i, 0))) }
+    for c in 0..R { say(f"c{c} += " + list_join([f"a{i} * b{c - i}" for i in 0..c + 1], " + ")) }
+    room := "        "
+    say("}")
+    say(f"# q is what makes the lowest {R} limbs vanish")
+    say("alloc c := c0")
+    for i in 0..R {
+        say(f"alloc q{i} := " + balanced(f"(c & {mask()}) * v"))
+        alloc next := i == R - 1 ? "" : f" + c{i + 1} + " + list_join([f"q{r} * n{i + 1 - r}" for r in 0..i + 1], " + ")
+        say(next == "" ? f"c := c + q{i} * n0 >> {W}" : f"c := (c + q{i} * n0 >> {W})" + next)
+    }
+    say("# m and b are the last limbs of n and b that were read")
+    for i in 1..R { say(f"alloc m{i} := n{i}") }
+    say(f"alloc j := {R}")
+    for full in [false, true] {
+        say(full ? "loop j < k {" : "loop same and j < row {")
+        room := "            "
+        say("# the masks change nothing, they tell the compiler how large each is")
+        if full {
+            say("alloc twice := (same and j > row ? 2 : 1) & 3")
+            for r in 0..R { say(f"alloc o{r} := " + balanced(f"a{r}")) }
+            for r in 1..R { say(f"alloc y{r} := (b{r} + {hexed(2 * half())} & {hexed(4 * half() - 1)}) - {hexed(2 * half())}") }
+        }
+        for r in 0..R { say(f"alloc p{r} := " + balanced(f"q{r}")) }
+        for r in 1..R { say(f"alloc g{r} := " + balanced(f"m{r}")) }
+        say("c := (c + 0x800000000 & 0xFFFFFFFFF) - 0x800000000")
+        for u in 0..R {
+            say(f"alloc u{u} := " + bare(item("n", "j", u)))
+            if full { say(f"alloc x{u} := (" + bare(item("b", "j", u)) + ") * twice") }
+            alloc text := list_join([f"p{r} * " + (u >= r ? f"u{u - r}" : f"g{R + u - r}") for r in 0..R], " + ")
+            if full {
+                text := text + " + " + list_join([f"o{r} * " + (u >= r ? f"x{u - r}" : f"y{R + u - r}") for r in 0..R], " + ")
+            }
+            wrapped(f"c := {text} + ({item("t", "j", u)} & {mask()}) + " + (u > 0 ? f"(c >> {W})" : "c"))
+            say(f"t[j - {R - u}] := c & {mask()}")
+        }
+        say(f"c >>= {W}")
+        for r in 1..R {
+            say(f"m{r} := u{r}")
+            if full { say(f"b{r} := x{r}") }
+        }
+        say(f"j += {R}")
+        room := "        "
+        say("}")
+    }
+    for u in 0..R - 1 {
+        alloc parts := [f"a{r} * b{R + u - r}" for r in u + 1..R] + [f"q{r} * m{R + u - r}" for r in u + 1..R]
+        wrapped("c := " + list_join(parts, " + ") + f" + {hexed(half())} + " + (u > 0 ? f"(c >> {W})" : "c"))
+        say(f"t[k - {R - u}] := c & {mask()}")
+    }
+    say(f"t[k - 1] := (c >> {W}) + {hexed(half())}")
+    say(f"row += {R}")
+    room := "    "
+    say("}")
+    say("return t")
+    end()
+}
+
+proc write_file(path) {
+    alloc h := file_open(path, "w")
+    file_write(h, list_join(lines, "\n") + "\n")
+    file_close(h)
+}
+
+proc main() {
+    if length(args) != 2 {
+        emit "usage: omg mkfields.omg FOLDER"
+        exit(2)
+    }
+    for c in CURVES {
+        N := c.n
+        W := c.w
+        BITS := c.bits
+        TERMS := c.terms
+        lines := []
+        say(";;;omg")
+        say("")
+        say(f"# std/tls/fields/{c.name}.omg: the arithmetic of {c.said}, for std/tls/{c.name}.omg.")
+        say("#")
+        say("# Written by tools/dev/mkfields.omg, which explains it. Do not edit, run that again.")
+        say("#")
+        say(f"# A number modulo p is {N} limbs of {W} bits, lowest first, that can be negative: each")
+        say(f"# lies in the list with {hexed(half())} added. It stands for itself divided by")
+        say(f"# R = 2^{N * W}. Every proc takes the same steps for all numbers.")
+        say("")
+        say(f"alloc LIMBS := {N}")
+        say(f"alloc WIDTH := {W}")
+        say("")
+        say("# Room for what lies between two steps. Nobody waits in here, so one is enough.")
+        say("alloc _rooms := [list_repeat(0, LIMBS) for i in 0..6]")
+        write_times()
+        if c.long { write_doubled() } else { write_doubled_short() }
+        write_added()
+        write_tables()
+        write_file(args[1] + "/" + c.name + ".omg")
+        emit f"{args[1]}/{c.name}.omg: {length(lines)} lines"
+    }
+    W := 29
+    lines := []
+    say(";;;omg")
+    say("")
+    say("# std/tls/fields/any.omg: multiplying modulo any odd number, for std/tls/numbers.omg.")
+    say("#")
+    say("# Written by tools/dev/mkfields.omg, which explains it. Do not edit, run that again.")
+    say("#")
+    say("# A number is k limbs of 29 bits, lowest first, that can be negative: each lies in the")
+    say("# list with 0x10000000 added. It stands for itself divided by R = 2^(29 k). The")
+    say("# same steps are taken for all numbers.")
+    write_any()
+    write_file(args[1] + "/any.omg")
+    emit f"{args[1]}/any.omg: {length(lines)} lines"
+}
+
+main()

@@ -1,0 +1,218 @@
+;;;omg
+
+# std/tls/identity.omg: who a program is at its end of a connection: a certificate, and the
+# secret key that goes with it. A part of std/tls.
+#
+#     alloc me := identity.Identity("fullchain.pem", "privkey.pem")     # paths, or the texts themselves
+#     me.sign(me.schemes[0], message)
+#     me := me.fresh()                             # the new one, once the files have changed
+#
+#     alloc test := identity.self_signed(["localhost", "127.0.0.1"])
+#     alloc me := identity.Identity(test.cert, test.key)
+#     test.fingerprint                             # for the option `trust` at the other end
+
+import "../files.omg" as files
+import "answers.omg" as answers
+import "der.omg" as der
+import "keys.omg" as keys
+import "pem.omg" as pem
+import "trust.omg" as trust
+import "x509.omg" as x509
+
+class Identity {
+    # `cert` holds the program's own certificate and after it those of its issuers, `key` the
+    # secret key. Both are PEM, as a text or as the path of a file; without `key` the key is in
+    # the same file. More can be told with options:
+    #
+    #   password   opens a key that is locked
+    #   staple     the path of a file with the answer of the issuer that the certificate was not
+    #              revoked (DER, what `openssl ocsp -respout` writes). It is sent along for as
+    #              long as it is good; what is out of date, or no such answer, is not.
+    #
+    # What does not fit together is a ValueError that names the file.
+    proc init(cert: String, key: String? := none, options: Dict := {}) {
+        for name in options { if name != "password" and name != "staple" { raise("ValueError", f"tls: an identity has no option '{name}'") } }
+        # The key and the password are only in procs, so that they are not in what a program
+        # prints when it prints an identity.
+        self._again := proc() { return Identity(cert, key, options) }
+        alloc staple := has_key(options, "staple") ? options.staple : none
+        self._paths := [path for path in [_path(cert), key == none ? none : _path(key), staple] if path != none]
+        # The state is from before reading: what changes while we read is seen the next time.
+        self._state := _states(self._paths)
+        self._bad := none
+        self._looked := clock_ms()
+        self.every := 5000                         # how often fresh() looks at the files, in ms
+        self.trouble := none                       # why the newest files are not in use, if so
+
+        alloc text := _text("cert", cert)
+        self.chain := pem.all(text, "CERTIFICATE")
+        if length(self.chain) == 0 { raise("ValueError", f"tls: cert: there is no certificate in {_called(cert)}{_other_way_round(text)}") }
+        alloc certs := []
+        for i, one in self.chain {
+            append(certs, x509.parse(one))
+            if certs[i] == none { raise("ValueError", f"tls: cert: certificate {i + 1} in {_called(cert)} is damaged") }
+        }
+        alloc source := key == none ? cert : key
+        alloc key_text := key == none ? text : _text("key", key)
+        if length([label for [label, _, _] in pem.blocks(key_text) if keys.is_label(label)]) == 0 {
+            raise("ValueError", f"tls: key: there is no secret key in {_called(source)}{key == none ? "" : _other_way_round(key_text)}")
+        }
+        alloc secret := {}
+        try {
+            secret := keys.read(key_text, has_key(options, "password") ? options.password : none)
+        } except e: ValueError {
+            raise("ValueError", f"tls: key: {_called(source)}: {e[length("ValueError: "):]}")
+        }
+        self._own := certs[0]
+        for i, c in certs {
+            if keys.is_of(secret, c) {
+                if i == 0 { break }
+                raise("ValueError", f"tls: cert: the certificate for this key has to come first in {_called(cert)}, and there it is number {i + 1}")
+            }
+            if i == length(certs) - 1 {
+                raise("ValueError", f"tls: the key in {_called(source)} is not the one of the certificate for {_named(certs[0])} in {_called(cert)}")
+            }
+        }
+        self.schemes := keys.schemes(secret, self._own)
+        self._sign := proc(scheme, message) { return keys.sign(secret, scheme, message) }
+        self.kind := secret.kind
+        if self.kind == "rsa" {
+            # Of a key of RSA only a signature shows whether all its numbers are right.
+            try { self.sign(self.schemes[0], to_bytes([])) } except _: ValueError | RuntimeError { raise("ValueError", f"tls: key: {_called(source)}: the key is damaged") }
+        }
+        self.names := self._own.names + [x509.address_text(ip) for ip in self._own.ips]
+        self.until := self._own.not_after          # seconds since 1970
+        self.staple := none
+        self._staple_until := 0
+        if staple != none and length(certs) > 1 {
+            # one that is out of date or about another certificate would do harm
+            alloc b := _bytes_of(staple)
+            alloc said := answers.answer(b, self._own, certs[1], time_ms() // 1000)
+            if said[0] == "good" {
+                self.staple := b
+                self._staple_until := said[3]
+            }
+        }
+    }
+
+    # The signature of `message` in one of the ways in `schemes` (TLS 1.2 may ask for 0x0401,
+    # 0x0501 and 0x0601 as well, which 1.3 does not have).
+    proc sign(scheme: Int, message: Bytes): Bytes {
+        if not (scheme in self.schemes) { raise("ValueError", f"tls: this key does not sign in the way {scheme}") }
+        return self._sign(scheme, message)
+    }
+
+    # Whether the certificate is one for this name or address: the same rules as at the other end.
+    proc covers(host: String?): Bool { return host != none and x509.covers(self._own, host) }
+
+    proc fingerprint(): String { return trust.fingerprint(self.chain[0]) }
+
+    # The identity to go on with: this one, or a new one when its files have changed, as they
+    # do every 60 days with certbot. It costs nothing to ask for every connection, for it looks
+    # at the files at most every 5 seconds (`every`). New files that do not fit together (certificate and
+    # key are never replaced at quite the same moment) leave the old identity in use, and
+    # `trouble` says what is wrong with them.
+    proc fresh(): Identity {
+        if self.staple != none and time_ms() // 1000 >= self._staple_until { self.staple := none }
+        alloc now := clock_ms()
+        if length(self._paths) == 0 or now - self._looked < self.every { return self }
+        self._looked := now
+        alloc state := _states(self._paths)
+        if state == self._state {
+            self.trouble := none
+            return self
+        }
+        if state == self._bad { return self }
+        try {
+            alloc next := self._again()
+            next.every := self.every
+            return next
+        } except e: ValueError {
+            self.trouble := e[length("ValueError: "):]
+            self._bad := state
+            return self
+        }
+    }
+}
+
+proc _path(source: String): String? { return str_find(source, "-----BEGIN ") >= 0 ? none : source }
+
+proc _states(paths: [String]): String {
+    alloc out := []
+    for path in paths {
+        alloc info := file_info(path, true)
+        append(out, info == none ? "" : f"{info.mtime} {info.size} {info.inode}")
+    }
+    return list_join(out, ", ")
+}
+
+proc _text(what: String, source: String): String {
+    alloc path := _path(source)
+    if path == none { return source }
+    try {
+        return read_file(path)
+    } except _ {
+        raise("ValueError", f"tls: {what}: the file '{path}' cannot be read")
+    }
+}
+
+proc _bytes_of(path: String): Bytes {
+    try {
+        return files.read_bytes(path)
+    } except _ {
+        raise("ValueError", f"tls: staple: the file '{path}' cannot be read")
+    }
+}
+
+proc _called(source: String): String { return _path(source) == none ? "the text given" : f"'{source}'" }
+
+proc _named(c: Dict): String { return length(c.names) > 0 ? c.names[0] : c.subject_text }
+
+proc _other_way_round(text: String): String {
+    for [label, _, _] in pem.blocks(text) {
+        if label == "CERTIFICATE" { return ", but a certificate: are the two the wrong way round?" }
+        if keys.is_label(label) { return ", but a secret key: are the two the wrong way round?" }
+    }
+    return ""
+}
+
+# --- for development ------------------------------------------------------------------------
+
+# A certificate for these names and addresses and its key, made at once and signed by nobody
+# but itself: {cert, key, fingerprint}, the first two PEM. No client believes it unless it is
+# told to, with `trust: fingerprint` or `ca: cert`. It is good from an hour ago, for clocks that
+# are slow, and for `days` days.
+proc self_signed(names := ["localhost", "127.0.0.1", "::1"], days: Int := 365): Dict {
+    if type_of(names) == 4 { names := [names] }
+    alloc sans := []
+    for name in names {
+        alloc ip := x509.address(name)
+        alloc plain := x509.lower(name)
+        if ip == none and (not x509.is_dns_name(plain) or length(plain) > 253) { raise("ValueError", f"tls: '{name}' is no name for a server") }
+        append(sans, ip == none ? der.element(0x82, string_bytes(plain)) : der.element(0x87, ip))
+    }
+    if length(sans) == 0 { raise("ValueError", "tls: a certificate needs a name") }
+    alloc key := keys.new_p256()
+    alloc now := time_ms() // 1000
+    # its name is by chance as well, so that no two of them pass for each other
+    alloc serial := random_bytes(16)
+    serial[0] := serial[0] & 0x7F | 0x40
+    alloc called := der.sequence([der.set(der.sequence([der.oid_of("2.5.4.3"), der.text(length(names[0]) <= 64 ? names[0] : names[0][:64])]))])
+    alloc method := der.sequence([der.oid_of("1.2.840.10045.4.3.2")])
+    proc extension(id, critical, value) {
+        return der.sequence([der.oid_of(id)] + (critical ? [der.element(1, to_bytes([255]))] : []) + [der.octets(value)])
+    }
+    alloc extensions := der.sequence([
+        extension("2.5.29.17", false, der.sequence(sans)),
+        extension("2.5.29.19", true, der.sequence([])),                                    # signs nobody else
+        extension("2.5.29.15", true, der.bits(to_bytes([0x80]), 7)),                       # signs, in TLS
+        extension("2.5.29.37", false, der.sequence([der.oid_of(x509.SERVERS), der.oid_of(x509.CLIENTS)]))
+    ])
+    alloc tbs := der.sequence([
+        der.element(0xA0, der.number([2])), der.number(serial), method, called,
+        der.sequence([der.time(now - 3600), der.time(now + days * 86400)]),
+        called, keys.public_part(key), der.element(0xA3, extensions)
+    ])
+    alloc cert := der.sequence([tbs, method, der.bits(keys.sign(key, 0x0403, tbs))])
+    return {cert: pem.written("CERTIFICATE", cert), key: keys.written(key), fingerprint: trust.fingerprint(cert)}
+}

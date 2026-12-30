@@ -1,0 +1,157 @@
+;;;omg
+
+# std/gzip.omg: files made smaller as gzip does it (RFC 1952), which every system and every web
+# server understands.
+#
+#     import "std/gzip" as gzip
+#
+#     alloc text := string_bytes("to be, or not to be, that is the question")
+#     alloc small := gzip.pack(text)
+#     gzip.unpack(small) == text                 # true
+#
+# A file, there and back, with [std/files](files.md):
+#
+#     import "std/files" as files
+#
+#     files.save("letter.txt", "Dear Ada,")
+#     files.save("letter.txt.gz", gzip.pack(files.read_bytes("letter.txt")))
+#     bytes_to_string(gzip.unpack(files.read_bytes("letter.txt.gz")))   # "Dear Ada,"
+#
+# What comes from somebody else can be small and become very large, a thousand times as many
+# bytes. Say how many are enough, and more of them are a ValueError before they are made:
+#
+#     gzip.unpack(small, 10)                     # ValueError
+#
+# What does not fit into memory goes through a `Packer` and an `Unpacker` in pieces of any size.
+# Several gzip files one after the other are one, as they are for gzip itself.
+
+import "deflate/packing.omg" as packing
+import "deflate/unpacking.omg" as unpacking
+import "deflate/sums.omg" as sums
+import "gzip/reading.omg" as reading
+
+alloc _NAME := "gzip"
+
+# The bytes made smaller. `level` is 1 (fast) to 9 (slow, and a little smaller). The same
+# bytes always give the same: there is no time in it and no name.
+#
+#     length(gzip.pack(bytes_repeat(65, 10_000)))      # 45
+proc pack(data: [Int], level: Int := 6): Bytes {
+    alloc src := unpacking.bytes_of(data)
+    alloc d := packing.Packing(packing.places(level, _NAME), 32768)
+    _begin(d, level)
+    packing.all(d, src)
+    _end(d, sums.crc32(0, src, 0, length(src)), length(src))
+    return d.taken()
+}
+
+proc _begin(d: packing.Packing, level: Int) {
+    d.put(0x00088B1F, 32)
+    d.put(0, 32)
+    # what it is for: 2 is "as small as it gets" and 4 "fast"; and 255 is "from some system"
+    return d.put((level == 9 ? 2 : level == 1 ? 4 : 0) | 255 << 8, 16)
+}
+
+proc _end(d: packing.Packing, sum: Int, size: Int) {
+    d.put(sum, 32)
+    return d.put(size & 0xFFFFFFFF, 32)
+}
+
+# The bytes that were packed. A ValueError when `data` is damaged or cut short, when something
+# else follows its end (zeros may), or when more than `most` bytes come out.
+#
+#     alloc small := gzip.pack(string_bytes("Ada"))
+#     bytes_to_string(gzip.unpack(small))        # "Ada"
+#     gzip.unpack(small[:5])                     # ValueError
+proc unpack(data: [Int], most: Int? := none): Bytes {
+    alloc u := Unpacker(most)
+    alloc out := u.add(data)
+    u.end()
+    if length(u.rest) > 0 { raise("ValueError", "gzip: something follows the end of the data") }
+    return out
+}
+
+# Makes bytes smaller that come in pieces. What the calls give, one after the other, is the
+# file. It keeps what it gets for a while, so most calls of `add` give nothing.
+#
+#     alloc p := gzip.Packer()
+#     alloc out := p.add(string_bytes("to be, ")) + p.add(string_bytes("or not to be")) + p.end()
+#     bytes_to_string(gzip.unpack(out))          # "to be, or not to be"
+class Packer {
+    proc init(level: Int := 6) {
+        self.stream := packing.in_pieces(packing.places(level, _NAME), 32768, packing.PIECE)
+        _begin(self.stream.to, level)
+        self.sum := 0
+        self.size := 0
+    }
+
+    # Takes the next bytes, and gives what is ready, which often is nothing.
+    proc add(data: [Int]): Bytes {
+        self._open()
+        alloc b := unpacking.bytes_of(data)
+        self.sum := sums.crc32(self.sum, b, 0, length(b))
+        self.size += length(b)
+        return self.stream.add(b) ? self.stream.to.taken() : to_bytes([])
+    }
+
+    # Gives all that is needed to unpack what was added so far, at the cost of a few bytes.
+    proc flush(): Bytes {
+        self._open()
+        self.stream.sync()
+        return self.stream.to.taken()
+    }
+
+    # Gives the end of the file. Nothing can be added after that.
+    proc end(): Bytes {
+        self._open()
+        self.stream.end()
+        _end(self.stream.to, self.sum, self.size)
+        return self.stream.to.taken()
+    }
+
+    proc _open() {
+        if self.stream.ended { raise("ValueError", "gzip: this stream has ended") }
+        return none
+    }
+}
+
+# Unpacks a file that comes in pieces. `done` is true when it has ended; if another one follows,
+# it is false again until that has ended too. `rest` has what came behind the end and is no
+# gzip file. More than `most` bytes in all are a ValueError.
+#
+#     alloc small := gzip.pack(string_bytes("Ada"))
+#     alloc u := gzip.Unpacker(1000)
+#     alloc out := u.add(small[:7]) + u.add(small[7:])
+#     u.end()                                    # none
+#     [bytes_to_string(out), u.done]             # ["Ada", true]
+class Unpacker {
+    proc init(most: Int? := none) {
+        self.stream := unpacking.Keeping(sums.crc32, 0, most, _NAME)
+        self.reader := reading.Reader(self.stream)
+        self.done := false
+        self.rest := to_bytes([])
+    }
+
+    # Takes the next bytes, and gives what they make known. A ValueError when the file is damaged or gives more
+    # than `most` bytes, and from then on always.
+    proc add(data: [Int]): Bytes {
+        alloc w := self.stream
+        w.check()
+        alloc r := self.reader
+        alloc wrong := r.feed(unpacking.bytes_of(data))
+        if wrong != none { w.fail(wrong) }
+        w.flush()
+        self.done := r.done
+        self.rest := r.rest
+        return w.got()
+    }
+
+    # Says that nothing more comes. A ValueError when the file is not complete.
+    proc end() {
+        self.stream.check()
+        alloc wrong := self.reader.end()
+        if wrong != none { self.stream.fail(wrong) }
+        self.rest := self.reader.rest
+        return none
+    }
+}

@@ -1,0 +1,501 @@
+;;;omg
+
+# std/websocket.omg: connections over which both sides send messages at any time, as web pages have
+# them (WebSockets, RFC 6455).
+#
+#     # (not run)
+#     import "std/websocket" as websocket
+#
+#     alloc w := websocket.connect("wss://example.org/news")
+#     w.send("hello")
+#     loop true {
+#         alloc message := w.receive()
+#         if message == none { break }           # the other side has closed
+#         emit message
+#     }
+#     w.close()
+#
+# A text arrives as a String and bytes as Bytes, each whole and in order. The other side of a chat
+# or a game is [accept](#accept).
+#
+# The usual end is `none` from `receive`. What goes wrong is a `NetError` with the address:
+# `NetError.Closed` when the connection is lost, `NetError.Http` when the other side does not
+# answer as a WebSocket or breaks the rules, and those of [std/net](net.md) and std/tls when
+# there is no connection.
+#
+# While `receive` waits it asks a silent other side now and then whether it is still there, so
+# that a connection that is dead does not look like one where nothing happens.
+#
+# Messages are packed on the way when both sides can. Do not send a secret and something that a
+# stranger chose in one message: its length then says something about the secret. The option
+# `compressed: false` leaves packing out.
+#
+# JavaScript has no connections here: only [Engine](#engine) and [handshake](#handshake) work
+# there.
+
+import "net.omg" as net
+import "tls.omg" as tls
+import "str.omg" as str
+import "fetch/addresses.omg" as places
+import "fetch/wire.omg" as wires
+import "websocket/engine.omg" as engines
+import "websocket/opening.omg" as opening
+
+# The protocol alone, without a connection: it takes the bytes that came and gives the bytes to
+# send. [connect](#connect) and [accept](#accept) use it; take it for a server with its own loop, or
+# for a connection of another kind. `is_client` says which side this is.
+#
+#     alloc a := websocket.Engine(true)
+#     alloc b := websocket.Engine(false)
+#     a.send("hello")
+#     a.send(to_bytes([1, 2]))
+#     b.feed(a.take())                           # ["hello", to_bytes([1, 2])]
+#     a.close(1000, "done")
+#     b.feed(a.take())                           # []
+#     [b.ended, b.code, b.reason]                # [true, 1000, "done"]
+#
+# | Call | What it does |
+# | --- | --- |
+# | `feed(bytes)` | takes what came, in pieces of any size, and gives a list of the messages that are complete now: Strings and Bytes |
+# | `take()` | gives the bytes that have to be sent now, which can be none. Ask after each of the other calls, after `feed` as well: pings are answered by themselves |
+# | `send(message)` | sends a String as a text, and a list of numbers as bytes |
+# | `send_piece(piece, last)` | sends a part of a message; `last` says that it was the last one |
+# | `ping()` | asks the other side whether it is there. Its answer is no message, but shows that something comes |
+# | `close(code, reason)` | says that this is the end, 1000 and `""` when nothing is given. Messages can still come until `ended` |
+# | `end()` | says that nothing more comes from the network: a NetError.Closed when the other side has not closed before |
+#
+# | Field | What it is |
+# | --- | --- |
+# | `ended` | nothing more comes: the other side has closed, or what it sent broke the rules. Once `take` has nothing left the connection can go |
+# | `code`, `reason` | why it ended, as for a [Socket](#socket); 0 before the end |
+#
+# | Option | Usually | What it says |
+# | --- | --- | --- |
+# | `most` | 16 MiB | how many bytes a message may have, unpacked |
+# | `deflate` | `none` | what was agreed on about packing: `{reach, keeps}`, how far back we may copy from, and whether the other side copies from earlier messages |
+#
+# What breaks the rules, or is larger than `most`, is a NetError.Http in `feed`, after the messages
+# before it were given; what `take` gives then tells the other side. The opening is not part of
+# this, see [handshake](#handshake).
+alloc Engine := engines.Engine
+
+alloc _PORTS := {ws: 80, wss: 443}
+alloc _COMMON := ["protocols", "compressed", "most", "timeout_ms", "ping_ms"]
+alloc _CONNECT := ["headers", "origin", "user", "password", "proxy", "tls", "connect"]
+
+proc _checked(options: Dict, known: [String]): Dict {
+    for name in options { if not (name in known) { raise("ValueError", f"websocket: there is no option '{name}'") } }
+    alloc o := {protocols: [], compressed: true, most: 16_777_216, timeout_ms: 30_000, ping_ms: 20_000, **options}
+    for name in ["timeout_ms", "ping_ms"] {
+        if o[name] != none and (type_of(o[name]) != 2 or o[name] < 1) { raise("ValueError", f"websocket: the option '{name}' is a number of ms above 0, or none") }
+    }
+    if type_of(o.most) != 2 or o.most < 1 { raise("ValueError", "websocket: the option 'most' is a number of bytes") }
+    if type_of(o.protocols) != 5 { raise("ValueError", "websocket: the option 'protocols' is a list of names") }
+    for name in o.protocols { if type_of(name) != 4 or not wires.is_token(name) { raise("ValueError", "websocket: the name of a protocol has only letters, digits and marks such as '-' and '.'") } }
+    return o
+}
+
+# A WebSocket that is open. [connect](#connect) and [accept](#accept) make it.
+#
+# | Field | What it is |
+# | --- | --- |
+# | `protocol` | the one of the `protocols` that both sides know, or `none` |
+# | `code`, `reason` | why it ended: `1000` is the usual end, `1001` a page that was left, `1005` that the other side did not say, `1006` a connection that was lost; 0 before the end |
+# | `request` | with `accept`, what was asked for: `{method, path, headers}` |
+# | `peer` | the address at the other end |
+#
+# With tasks one can wait in `receive` while others `send`.
+class Socket {
+    proc init(c, engine: engines.Engine, options: Dict, name: String, place: String, early: Bytes) {
+        self.protocol := none
+        self.code := 0
+        self.reason := ""
+        self.request := none
+        self.peer := has_key(c, "peer") ? c.peer : ""
+        self._c := c
+        self._engine := engine
+        self._name := name              # for errors, and what std/net says for it
+        self._place := place
+        self._timeout := options.timeout_ms
+        self._every := options.ping_ms
+        self._ready := []               # messages that have come, from _next on
+        self._next := 0
+        self._heard := clock_ms()
+        self._asked := -1               # when we asked whether it is there, or -1
+        self._writes := false
+        self._error := ""               # what every call says from now on
+        c.timeout_ms := options.timeout_ms
+        c.deadline := none
+        if length(early) > 0 { self._take_in(early) }
+    }
+
+    # The next message: a String or Bytes, or `none` when the other side has closed; `code` and
+    # `reason` then say why. It waits for ever, or at most `ms` milliseconds: then it is a
+    # NetError.Timeout, and a message can still come later.
+    proc receive(ms: Int? := none) {
+        alloc until := ms == none ? none : clock_ms() + ms
+        loop true {
+            if self._next < length(self._ready) {
+                alloc message := self._ready[self._next]
+                self._ready[self._next] := none
+                self._next += 1
+                return message
+            }
+            if self._error != "" { _again(self._error) }
+            if self._c == none { return none }
+
+            alloc now := clock_ms()
+            alloc wait := -1
+            if self._every != none {
+                if self._asked < 0 and now - self._heard >= self._every {
+                    self._engine.ping()
+                    self._flush()
+                    self._asked := now
+                }
+                if self._asked < 0 {
+                    wait := self._every - (now - self._heard)
+                } elif self._timeout != none {
+                    wait := self._asked + self._timeout - now
+                    if wait <= 0 { self._lost("the other side is silent, and does not answer a ping either") }
+                }
+            }
+            if until != none and (wait < 0 or until - now < wait) { wait := until > now ? until - now : 0 }
+            alloc came := self._c.waiting(wait)
+            if self._c == none { continue }     # another task has closed it meanwhile
+            if came {
+                self._read()
+            } elif until != none and clock_ms() >= until {
+                raise("NetError.Timeout", f"{self._name}: no message in {ms} ms")
+            }
+        }
+    }
+
+    # Sends a message: a String as a text, a list of numbers as bytes. What is too large for the memory
+    # can be a proc that gives the next piece each time, and an empty one at the end. It waits when
+    # the other side does not read.
+    #
+    #     # (not run)
+    #     w.send("hello")
+    #     w.send(files.read_bytes("cat.png"))
+    #     w.send(proc() { return file_read(f, 65536) })
+    proc send(message: String | List | Proc) {
+        self._check()
+        alloc e := self._engine
+        if type_of(message) != 7 {
+            e.send(message)
+            return self._flush()
+        }
+        alloc last := false
+        loop not last {
+            alloc piece := message()
+            last := length(piece) == 0
+            e.send_piece(piece, last)
+            self._flush()
+        }
+        return none
+    }
+
+    # Asks the other side whether it is there. `receive` does that by itself when nothing comes.
+    proc ping() {
+        self._check()
+        self._engine.ping()
+        return self._flush()
+    }
+
+    # Ends it. The other side gets the code and the reason, at most 123 bytes; 1000 is the usual end,
+    # and programs have the codes from 4000 to 4999 for themselves. This waits up to 3 seconds
+    # for the other side to say the same. What it had sent before is lost. Closing twice does no
+    # harm.
+    proc close(code: Int := 1000, reason: String := "") {
+        if self._c == none { return none }
+        self._engine.close(code, reason)
+        try {
+            self._c.timeout_ms := 3000
+            self._flush()
+            alloc until := clock_ms() + 3000
+            loop not self._engine.ended and clock_ms() < until {
+                if not self._c.waiting(until - clock_ms()) { continue }
+                alloc b := self._c.read()
+                if length(b) == 0 { break }
+                self._engine.feed(b)
+            }
+        } except _: NetError { }
+        if self.code == 0 {
+            self.code := self._engine.ended ? self._engine.code : 1006
+            self.reason := self._engine.reason
+        }
+        self._error := ""
+        return self._gone()
+    }
+
+    proc _check() {
+        if self._error != "" { _again(self._error) }
+        if self._c == none { raise("NetError.Closed", f"{self._name}: it is closed ({self.code}{self.reason == "" ? "" : ", " + self.reason})") }
+    }
+
+    proc _gone() {
+        alloc c := self._c
+        self._c := none
+        if c != none { try { c.close() } except _: NetError { } }
+        return none
+    }
+
+    proc _read() {
+        alloc b := none
+        try { b := self._c.read() } except e: NetError { self._lost(e[str_find(e, ": ") + 2:]) }
+        if length(b) == 0 { self._lost("the connection ended without a word") }
+        self._heard := clock_ms()
+        self._asked := -1
+        return self._take_in(b)
+    }
+
+    proc _take_in(b) {
+        alloc e := self._engine
+        self._ready := []
+        self._next := 0
+        alloc wrong := ""
+        try { self._ready := e.feed(b) } except err: NetError { wrong := err }
+        if e.wrong != "" { wrong := "NetError.Http: " + e.wrong }
+        # An answer that finds nobody any more is said after the messages that have come.
+        try { self._flush() } except _: NetError { }
+        if e.ended {
+            self.code := e.code
+            self.reason := e.reason
+            self._error := wrong == "" ? "" : f"{wrong[:str_find(wrong, ": ")]}: {self._name}: {wrong[str_find(wrong, ": ") + 2:]}"
+            if self._c != none { _linger(self._c) }
+            self._gone()
+        }
+        return none
+    }
+
+    # The connection is of no use any more, and `why` says what happened. This is always a
+    # NetError.Closed: after a NetError.Timeout a program would try again for ever.
+    proc _lost(why: String) {
+        self.code := 1006
+        self._error := f"NetError.Closed: {self._name}: {str.trim_prefix(why, self._place + ": ")}"
+        self._gone()
+        _again(self._error)
+    }
+
+    # Sends what the engine has to say. If another task is at it already, that one takes this
+    # along: two at once would mix their bytes.
+    proc _flush() {
+        if self._writes or self._c == none { return none }
+        self._writes := true
+        try {
+            loop true {
+                alloc b := self._engine.take()
+                if length(b) == 0 { break }
+                self._c.write(b)
+            }
+        } except e: NetError {
+            self._lost(e[str_find(e, ": ") + 2:])
+        } finally { self._writes := false }
+        return none
+    }
+}
+
+# Raises an error that was kept as a text.
+proc _again(e: String) {
+    alloc at := str_find(e, ": ")
+    raise(e[:at], e[at + 2:])
+}
+
+# The end that gets through. When a connection is closed while something is still coming, the other
+# side can lose what was sent to it last: why it was closed.
+proc _linger(c) {
+    try {
+        if has_key(c, "finish") { c.finish() }
+        c.timeout_ms := 1000
+        alloc until := clock_ms() + 1000
+        alloc size := 0
+        loop size < 4_194_304 and clock_ms() < until {
+            if not c.waiting(until - clock_ms()) { continue }
+            alloc b := c.read()
+            if length(b) == 0 { break }
+            size += length(b)
+        }
+    } except _: NetError { }
+    return none
+}
+
+# Opens a WebSocket at an address that begins with ws:// or wss://, which is the one over TLS.
+#
+#     # (not run)
+#     alloc w := websocket.connect("wss://example.org/chat", {protocols: ["chat"], headers: {authorization: "Bearer " + key}})
+#
+# | Option | Usually | What it says |
+# | --- | --- | --- |
+# | `protocols` | `[]` | names for what the messages mean, the best first. The server takes one of them, or it is a NetError.Http |
+# | `headers` | `{}` | `{name: value}` for the first request, a cookie for instance |
+# | `origin` | none is sent | the page that this comes from, for servers that ask |
+# | `user`, `password` | | for servers that ask for a name and a password (Basic). They can also stand in the address |
+# | `timeout_ms` | 30000 | how long it may take until it is open, and then how long the other side may take to read, or to answer a ping |
+# | `ping_ms` | 20000 | after so much silence `receive` asks whether the other side is there; `none`: never |
+# | `most` | 16 MiB | how many bytes a message may have, unpacked |
+# | `compressed` | `true` | whether messages may be packed |
+# | `proxy`, `tls` | | as in [std/fetch](fetch.md) |
+# | `connect` | | a proc(host, port) that gives a connection, in place of `net.connect` |
+#
+# A redirect is not followed, as in browsers: the error names where it leads.
+proc connect(address: String, options: Dict := {}): Socket {
+    alloc o := _checked(options, [*_COMMON, *_CONNECT])
+    alloc a := places.address(address, "websocket", _PORTS)
+    alloc key := opening.new_key()
+    alloc headers := {}
+    if a.user != none { places.put_login(headers, a, "websocket") }
+    if has_key(o, "user") or has_key(o, "password") { places.put_login(headers, o, "websocket") }
+    if has_key(o, "headers") { places.put_headers(headers, o.headers, "websocket") }
+    for name in headers { if name in ["connection", "content-length"] or name[:14] == "sec-websocket-" { raise("ValueError", f"websocket: the header {name} belongs to the connection, and is not for programs") } }
+    if has_key(o, "origin") and o.origin != none { headers["origin"] := ["Origin", o.origin] }
+    if not has_key(headers, "user-agent") { headers["user-agent"] := ["User-Agent", "omg-websocket"] }
+    headers := {
+        host: ["Host", a.place], upgrade: ["Upgrade", "websocket"], connection: ["Connection", "Upgrade"],
+        "sec-websocket-key": ["Sec-WebSocket-Key", key], "sec-websocket-version": ["Sec-WebSocket-Version", 13],
+        "sec-websocket-protocol": ["Sec-WebSocket-Protocol", length(o.protocols) == 0 ? none : list_join(o.protocols, ", ")],
+        "sec-websocket-extensions": ["Sec-WebSocket-Extensions", o.compressed ? opening.OFFER : none], **headers
+    }
+    alloc first := f"GET {a.target} HTTP/1.1\r\n" + list_join(places.lines(headers, "websocket"), "\r\n") + "\r\n\r\n"
+
+    alloc via := has_key(o, "proxy") ? (o.proxy == none ? none : places.proxy(o.proxy, "websocket")) : (has_key(o, "connect") ? none : places.usual_proxy(a, "websocket"))
+    alloc deadline := o.timeout_ms == none ? none : clock_ms() + o.timeout_ms
+    alloc bottom := none
+    alloc done := false
+    try {
+        alloc goal := via ?? a
+        alloc rules := has_key(o, "tls") ? o.tls : {}
+        if has_key(o, "connect") {
+            alloc open := o.connect
+            bottom := open(goal.host, goal.port)
+        } else {
+            bottom := net.connect(goal.host, goal.port, {timeout_ms: o.timeout_ms, deadline: deadline})
+        }
+        bottom.timeout_ms := none
+        bottom.deadline := deadline
+        alloc c := bottom
+        if via != none {
+            if via.scheme == "https" { c := tls.start(c, places.bare(via.host), {}) }
+            places.pass(wires.Wire(c, false), a, via, "websocket")
+        }
+        if a.scheme == "wss" { c := tls.start(c, places.bare(a.host), {protocols: ["http/1.1"], **rules}) }
+        c.timeout_ms := none
+        c.deadline := deadline
+        alloc wire := wires.Wire(c, false)
+        wire.upgrade := true
+        wire.send(first, none, none)
+        alloc h := wire.answer("GET")
+        _judge(h, key, o)
+        alloc deal := opening.agreed(has_key(h.headers, "sec-websocket-extensions") ? h.headers["sec-websocket-extensions"] : "")
+        if type_of(deal) == 4 or deal != none and not o.compressed { raise("NetError.Http", type_of(deal) == 4 ? deal : "the server wants to pack, which nobody offered") }
+        alloc w := Socket(c, engines.Engine(true, {most: o.most, deflate: deal}), o, a.shown, f"{a.host}:{a.port}", wire.rest())
+        w.protocol := has_key(h.headers, "sec-websocket-protocol") ? h.headers["sec-websocket-protocol"] : none
+        done := true
+        return w
+    } except e: NetError {
+        places.named(e, via != none and bottom == none ? a.shown + ": the proxy" : a.shown, via == none ? a : none)
+    } finally {
+        if not done and bottom != none { bottom.close() }
+    }
+}
+
+# Is this the answer of a server that has understood us?
+proc _judge(h, key, o) {
+    alloc header := proc(name) { return has_key(h.headers, name) ? h.headers[name] : "" }
+    if h.status != 101 {
+        alloc more := h.status // 100 == 3 and header("location") != "" ? f", which leads to {places.hidden(header("location"))}" : ""
+        raise("NetError.Http", f"no WebSocket, the answer is {h.status} {h.reason}{more}")
+    }
+    if str.to_lower(header("upgrade")) != "websocket" or not wires.says(header("connection"), "upgrade") { raise("NetError.Http", "the server goes over to something else than a WebSocket") }
+    if header("sec-websocket-accept") != opening.proof(key) { raise("NetError.Http", "the server has not understood that this is to be a WebSocket") }
+    alloc protocol := header("sec-websocket-protocol")
+    if length(o.protocols) > 0 and not (protocol in o.protocols) {
+        raise("NetError.Http", protocol == "" ? "the server knows none of the protocols" : f"the server wants a protocol that nobody asked for: {places.hidden(protocol)}")
+    }
+    if length(o.protocols) == 0 and protocol != "" { raise("NetError.Http", f"the server wants a protocol that nobody asked for: {places.hidden(protocol)}") }
+}
+
+# Says whether a request may become a WebSocket, and what to answer: the server's side of the
+# beginning without a connection, for servers that read requests themselves.
+#
+#     alloc h := websocket.handshake({method: "GET", path: "/", headers: {
+#         host: "example.org", upgrade: "websocket", connection: "Upgrade", origin: "https://example.org",
+#         "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==", "sec-websocket-version": "13"
+#     }})
+#     [h.ok, h.status, h.engine.ended]           # [true, 101, false]
+#
+# `request` is `{method, headers}`, with the names of the headers in small letters, and what came
+# several times joined with ", ". The answer has the fields `ok`, `status`, `reply` (the bytes that
+# have to be sent either way), `why` (a text when it is not `ok`), `protocol`, and `engine`, an
+# [Engine](#engine) for all that comes behind the request. The options are those of
+# [accept](#accept).
+proc handshake(request: Dict, options: Dict := {}): Dict {
+    alloc o := _checked(options, [*_COMMON, "origins"])
+    alloc h := opening.judge(request, has_key(o, "origins") ? o.origins : none, o.protocols, o.compressed)
+    h.engine := h.ok ? engines.Engine(false, {most: o.most, deflate: h.deflate}) : none
+    dict_delete(h, "deflate")
+    return h
+}
+
+# The server's side: makes a WebSocket of a connection that came.
+#
+#     # (not run)
+#     alloc l := net.listen(8080)
+#     loop true {
+#         alloc c := l.accept()
+#         try {
+#             alloc w := websocket.accept(c)
+#             loop true {
+#                 alloc message := w.receive()
+#                 if message == none { break }
+#                 w.send(message)
+#             }
+#         } except e: NetError { emit e } finally { c.close() }
+#     }
+#
+# It reads the request from the connection. Who has read it already gives it as `request`:
+# `{method, path, headers}`, with the names of the headers in small letters; nothing behind the
+# request may have been read. A request that is none for a WebSocket gets an answer that says
+# so, the connection is closed, and it is a NetError.Http.
+#
+# | Option | Usually | What it says |
+# | --- | --- | --- |
+# | `origins` | the server itself | from which web pages one may come: `["https://example.org"]`, or `["*"]` for all |
+# | `protocols` | `[]` | names for what the messages mean that this side knows, the best first |
+# | `timeout_ms`, `ping_ms`, `most`, `compressed` | | as for [connect](#connect) |
+#
+# Leave `origins` alone unless pages from elsewhere have to come. Any page that somebody looks at can
+# open a WebSocket to any server, and the browser sends the cookies for that server along. If
+# all origins were welcome, such a page could speak in the name of whoever is logged in here. Programs
+# that are no browser send no origin, and are let in.
+proc accept(c, request: Dict? := none, options: Dict := {}): Socket {
+    alloc o := _checked(options, [*_COMMON, "origins"])
+    alloc name := has_key(c, "peer") ? c.peer : "the visitor"
+    alloc rest := to_bytes([])
+    alloc done := false
+    try {
+        c.timeout_ms := none
+        c.deadline := o.timeout_ms == none ? none : clock_ms() + o.timeout_ms
+        if request == none {
+            try { [request, rest] := opening.read_request(c) } except _: NetError.Http {
+                c.write(opening.refusal())
+                _linger(c)
+                raise()
+            }
+        }
+        alloc h := opening.judge(request, has_key(o, "origins") ? o.origins : none, o.protocols, o.compressed)
+        c.write(h.reply)
+        if not h.ok {
+            _linger(c)
+            raise("NetError.Http", h.why)
+        }
+        alloc w := Socket(c, engines.Engine(false, {most: o.most, deflate: h.deflate}), o, name, name, rest)
+        w.protocol := h.protocol
+        w.request := request
+        done := true
+        return w
+    } except e: NetError {
+        places.named(e, name, none)
+    } finally {
+        if not done { c.close() }
+    }
+}

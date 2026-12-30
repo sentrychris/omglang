@@ -1,0 +1,475 @@
+;;;omg
+
+# std/websocket/engine.omg: a part of std/websocket, nothing is promised about the file; the
+# class Engine is public there.
+
+import "../deflate.omg" as deflate
+
+alloc _TEXT := 1
+alloc _BYTES := 2
+alloc _CLOSE := 8
+alloc _PING := 9
+alloc _PONG := 10
+
+alloc _MOST := 16_777_216
+alloc _SMALL := 1024                # parts of a message below this are gathered in one list
+alloc _WORTH := 200                 # packing less than this saves nothing worth the time
+alloc _STREAMS := 1000              # ends of the packing in one message
+alloc _PONGS := 100                 # answers to pings that wait to be sent
+
+# Which codes may stand in a frame that closes (RFC 6455, 7.4, and the list of IANA).
+proc is_code(code: Int): Bool {
+    return code >= 1000 and code <= 1003 or code >= 1007 and code <= 1014 or code >= 3000 and code <= 4999
+}
+
+# Takes or puts on the mask of a frame, from the byte `at` of the frame on.
+proc _mask(b: Bytes, key: Bytes, at: Int) {
+    alloc n := length(b)
+    alloc k0 := key[at & 3]
+    alloc k1 := key[at + 1 & 3]
+    alloc k2 := key[at + 2 & 3]
+    alloc k3 := key[at + 3 & 3]
+    alloc i := 0
+    loop i + 4 <= n {
+        b[i] := b[i] ^ k0
+        b[i + 1] := b[i + 1] ^ k1
+        b[i + 2] := b[i + 2] ^ k2
+        b[i + 3] := b[i + 3] ^ k3
+        i += 4
+    }
+    loop i < n {
+        b[i] := b[i] ^ key[at + i & 3]
+        i += 1
+    }
+    return none
+}
+
+# Looks whether bytes that come in pieces are UTF-8, and says so as early as it can be known.
+class Utf8 {
+    proc init() {
+        self.more := 0                  # so many bytes of a character are still to come,
+        self.low := 0x80                # and the next of them is between these two
+        self.high := 0xBF
+    }
+
+    proc add(b: Bytes): Bool {
+        alloc more: Int := self.more
+        alloc low: Int := self.low
+        alloc high: Int := self.high
+        for c in b {
+            if more == 0 {
+                if c < 0x80 { continue }
+                if c < 0xC2 or c > 0xF4 { return false }
+                more := c < 0xE0 ? 1 : (c < 0xF0 ? 2 : 3)
+                if c == 0xE0 { low := 0xA0 } elif c == 0xF0 { low := 0x90 }
+                if c == 0xED { high := 0x9F } elif c == 0xF4 { high := 0x8F }
+            } else {
+                if c < low or c > high { return false }
+                more -= 1
+                low := 0x80
+                high := 0xBF
+            }
+        }
+        self.more := more
+        self.low := low
+        self.high := high
+        return true
+    }
+}
+
+# What std/websocket says about it is all that is promised.
+class Engine {
+    proc init(is_client: Bool, options: Dict := {}) {
+        for name in options { if not (name in ["most", "deflate"]) { raise("ValueError", f"websocket: there is no option '{name}'") } }
+        self.is_client := is_client
+        self.most := has_key(options, "most") ? options.most : _MOST
+        if type_of(self.most) != 2 or self.most < 1 { raise("ValueError", "websocket: the option 'most' is a number of bytes") }
+        self.ended := false
+        self.code := 0
+        self.reason := ""
+        self.closing := false           # we have said that it ends
+        self.wrong := ""                # the error that every call gives from now on
+        self._packs := has_key(options, "deflate") ? options.deflate : none
+
+        self._rest := to_bytes([])      # the beginning of the first bytes of a frame
+        self._kind := -1                # of the frame that is coming: what it is, or -1 between frames
+        self._last := false             # is it the last one of its message?
+        self._left := 0                 # bytes of it that are still to come
+        self._at := 0                   # and that have come
+        self._key := none
+        self._control := to_bytes([])   # what stands in a ping or pong or close
+
+        self._message := 0              # the message that is coming: _TEXT, _BYTES, or 0
+        self._size := 0
+        self._parts := []
+        self._small := to_bytes([])
+        self._utf8 := none
+        self._unpacker := none          # for this message, or none
+        self._streams := 0
+        self._window := none            # what earlier messages have left, when they may be copied from
+
+        self._out := []                 # what has to be sent
+        self._pongs := []               # answers to pings, which go in front of it
+        self._begun := 0                # the message that send_piece is in the middle of
+        self._packer := none
+    }
+
+    # Takes the bytes that came, in pieces of any size, and gives the messages that are complete
+    # now: a String for each text, Bytes for the others. What breaks the rules, or is larger than
+    # `most`, is a NetError.Http, after the messages before it; what `take` gives then tells the other
+    # side.
+    proc feed(data: List): List {
+        if self.wrong != "" { raise("NetError.Http", self.wrong) }
+        alloc out := []
+        if self.ended { return out }
+        alloc b: Bytes := to_bytes(data)
+        if length(self._rest) > 0 { b := self._rest + b }
+        self._rest := to_bytes([])
+        alloc n := length(b)
+        alloc at := 0
+        loop at < n and self.wrong == "" and not self.ended {
+            if self._kind < 0 {
+                alloc size := self._head(b, at)
+                if size == 0 {
+                    self._rest := b[at:]
+                    break
+                }
+                at += size
+                if self.wrong != "" { break }
+            }
+            alloc count := self._left < n - at ? self._left : n - at
+            if count > 0 {
+                alloc piece := count == n ? b : b[at:at + count]
+                if self._key != none { _mask(piece, self._key, self._at) }
+                at += count
+                self._at += count
+                self._left -= count
+                if self._kind >= 8 { self._control := self._control + piece } else { self._more(piece) }
+            }
+            if self._left == 0 and self.wrong == "" { self._frame_ends(out) }
+        }
+        if length(out) == 0 and self.wrong != "" { raise("NetError.Http", self.wrong) }
+        return out
+    }
+
+    # Reads the first bytes of a frame: how many they are, or 0 when not all are there.
+    proc _head(b: Bytes, at: Int): Int {
+        alloc n := length(b) - at
+        if n < 2 { return 0 }
+        alloc first := b[at]
+        alloc second := b[at + 1]
+        alloc size := second & 127
+        alloc head := size == 126 ? 4 : (size == 127 ? 10 : 2)
+        alloc kind := first & 15
+        # What is wrong in two bytes is said without waiting for the others.
+        alloc bits := first >> 4 & 7
+        if not (kind <= 2 or kind >= 8 and kind <= 10) { return self._fail(1002, f"there is no frame of the kind {kind}") }
+        if bits != 0 and (bits != 4 or self._packs == none or kind != _TEXT and kind != _BYTES) { return self._fail(1002, "a frame has marks that mean nothing here") }
+        if (second & 128) != 0 and self.is_client { return self._fail(1002, "a frame of the server has a mask") }
+        if (second & 128) == 0 and not self.is_client { return self._fail(1002, "a frame of the client has no mask") }
+        if kind >= 8 {
+            if first < 128 { return self._fail(1002, "a ping, pong or close comes in several frames") }
+            if size > 125 { return self._fail(1002, "a ping, pong or close is longer than 125 bytes") }
+        } elif kind == 0 and self._message == 0 {
+            return self._fail(1002, "a message goes on that never began")
+        } elif kind != 0 and self._message != 0 {
+            return self._fail(1002, "a message begins in the middle of another one")
+        }
+        if n < head { return 0 }
+        if size == 126 {
+            size := b[at + 2] << 8 | b[at + 3]
+            if size < 126 { return self._fail(1002, "the length of a frame takes more bytes than it needs") }
+        } elif size == 127 {
+            if b[at + 2] > 127 { return self._fail(1002, "the length of a frame is no number") }
+            size := 0
+            for i in at + 2..at + 10 { size := size << 8 | b[i] }
+            if size < 65536 { return self._fail(1002, "the length of a frame takes more bytes than it needs") }
+        }
+        if (second & 128) != 0 {
+            if n < head + 4 { return 0 }
+            self._key := b[at + head:at + head + 4]
+            head += 4
+        } else {
+            self._key := none
+        }
+        if kind == _TEXT or kind == _BYTES {
+            self._message := kind
+            self._size := 0
+            self._utf8 := kind == _TEXT ? Utf8() : none
+            if bits == 4 {
+                self._streams := 0
+                self._unpacker := self._window ?? deflate.Unpacker()
+                self._unpacker.allow(self.most)
+                if self._packs.keeps { self._window := self._unpacker }
+            }
+        }
+        # Of what is packed only the unpacked size counts, which is seen later.
+        if kind < 8 and self._unpacker == none and (size > self.most or self._size + size > self.most) { return self._too_large() }
+        self._kind := kind
+        self._last := first >= 128
+        self._left := size
+        self._at := 0
+        return head
+    }
+
+    # Some bytes of a message.
+    proc _more(piece: Bytes) {
+        if self._unpacker != none {
+            alloc got := self._unpacked(piece)
+            if got == none { return none }
+            piece := got
+        }
+        return self._keep(piece)
+    }
+
+    proc _unpacked(piece: Bytes): Bytes? {
+        alloc u := self._unpacker
+        try {
+            alloc got := u.add(piece)
+            if not u.done { return got }
+            # Its stream may end in the middle, and another one follows. That is rare: who does it
+            # all the time only wants to keep us busy.
+            alloc parts := [got]
+            alloc size := length(got)
+            loop u.done {
+                self._streams += 1
+                if self._streams > _STREAMS { raise("ValueError", "too many streams") }
+                got := u.again()
+                append(parts, got)
+                size += length(got)
+            }
+            return _joined(parts, size)
+        } except e: ValueError {
+            if str_find(e, "more than") >= 0 { self._too_large() } else { self._fail(1007, "a message is packed in a way that cannot be unpacked") }
+            return none
+        }
+    }
+
+    proc _keep(piece: Bytes) {
+        alloc n := length(piece)
+        if n == 0 { return none }
+        self._size += n
+        if self._utf8 != none and not self._utf8.add(piece) { return self._no_text() }
+        if n < _SMALL {
+            # A list for each byte would need far more memory than the message.
+            alloc small: Bytes := self._small
+            if length(small) == 0 and self._last and self._left == 0 and length(self._parts) == 0 {
+                append(self._parts, piece)
+                return none
+            }
+            for c in piece { append(small, c) }
+            if length(small) < 65536 { return none }
+            piece := small
+            self._small := to_bytes([])
+        } elif length(self._small) > 0 {
+            append(self._parts, self._small)
+            self._small := to_bytes([])
+        }
+        append(self._parts, piece)
+        return none
+    }
+
+    proc _frame_ends(out: List) {
+        alloc kind := self._kind
+        self._kind := -1
+        if kind >= 8 {
+            alloc b := self._control
+            self._control := to_bytes([])
+            if kind == _CLOSE { return self._close_came(b) }
+            if kind == _PING and not self.closing {
+                append(self._pongs, b)
+                # Whoever asks without end and does not listen gets no memory for it.
+                if length(self._pongs) > _PONGS { list_pop(self._pongs, 0) }
+            }
+            return none
+        }
+        if not self._last { return none }
+        if self._unpacker != none {
+            alloc got := self._unpacked(to_bytes([0, 0, 255, 255]))
+            if got == none { return none }
+            self._keep(got)
+            if self.wrong != "" { return none }
+        }
+        if self._utf8 != none and self._utf8.more > 0 { return self._no_text() }
+        if length(self._small) > 0 { append(self._parts, self._small) }
+        alloc all := length(self._parts) == 1 ? self._parts[0] : _joined(self._parts, self._size)
+        append(out, self._message == _TEXT ? bytes_to_string(all) : all)
+        self._message := 0
+        self._drop()
+        return none
+    }
+
+    proc _drop() {
+        self._parts := []
+        self._small := to_bytes([])
+        self._utf8 := none
+        self._unpacker := none
+    }
+
+    proc _close_came(b: Bytes) {
+        alloc code := 1005
+        if length(b) == 1 { return self._fail(1002, "a close with half a code") }
+        if length(b) > 1 {
+            code := b[0] << 8 | b[1]
+            if not is_code(code) { return self._fail(1002, f"a close with the code {code}, which nobody may send") }
+            alloc text := b[2:]
+            alloc look := Utf8()
+            if not look.add(text) or look.more > 0 { return self._fail(1007, "the reason of a close is no UTF-8") }
+            self.reason := bytes_to_string(text)
+        }
+        self.code := code
+        self.ended := true
+        self._window := none
+        # The same code goes back.
+        if not self.closing { self._put_close(b[:2]) }
+        return none
+    }
+
+    proc _no_text() { return self._fail(1007, "a text is no UTF-8") }
+    proc _too_large() { return self._fail(1009, f"a message has more than {self.most} bytes", " (the option 'most')") }
+
+    # The end, because of what came: the other side is told, and everything else is dropped.
+    proc _fail(code: Int, text: String, hint: String := ""): Int {
+        self.wrong := text + hint
+        self.ended := true
+        self.code := code
+        self.reason := text
+        self._message := 0
+        self._window := none
+        self._drop()
+        if not self.closing { self._put_close(to_bytes([code >> 8, code & 255]) + string_bytes(text)[:123]) }
+        return 1
+    }
+
+    proc _put_close(b: Bytes) {
+        # A message that was sent in part cannot be finished any more.
+        self._pongs := []
+        self._frame(128 | _CLOSE, b)
+        self.closing := true
+        return none
+    }
+
+    # Says that nothing more comes from the network. A NetError.Closed when the other side has not
+    # closed before that: something may be missing.
+    proc end() {
+        if self.wrong != "" { raise("NetError.Http", self.wrong) }
+        if self.ended { return none }
+        self.ended := true
+        self.code := 1006
+        raise("NetError.Closed", "the connection ended without a word")
+    }
+
+    # The bytes that have to be sent now, none when there are none.
+    proc take(): Bytes {
+        if length(self._pongs) > 0 {
+            alloc before := self._out
+            self._out := []
+            for b in self._pongs { self._frame(128 | _PONG, b) }
+            self._pongs := []
+            for b in before { append(self._out, b) }
+        }
+        alloc out := self._out
+        self._out := []
+        if length(out) == 1 { return out[0] }
+        alloc size := 0
+        for b in out { size += length(b) }
+        return _joined(out, size)
+    }
+
+    # Sends a message: a text, or bytes.
+    proc send(message: String | List) {
+        if self._begun != 0 { raise("ValueError", "websocket: the message before this one is not complete") }
+        return self.send_piece(message, true)
+    }
+
+    # Sends a part of a message, for what is too large for the memory. The first part says whether
+    # it is a text or bytes, and `last` that this one is the last.
+    proc send_piece(piece: String | List, last: Bool) {
+        if self.closing or self.ended { raise("NetError.Closed", "the WebSocket is closed") }
+        alloc kind := type_of(piece) == 4 ? _TEXT : _BYTES
+        if self._begun != 0 and kind != self._begun and (kind == _TEXT or length(piece) > 0) { raise("ValueError", "websocket: a message is a text or bytes, and not both") }
+        alloc b: Bytes := type_of(piece) == 4 ? string_bytes(piece) : to_bytes(piece)
+        alloc first := self._begun == 0
+        alloc head := (last ? 128 : 0) | (first ? kind : 0)
+        self._begun := last ? 0 : (first ? kind : self._begun)
+        if first and self._packs != none and (not last or length(b) >= _WORTH) {
+            # Each message is packed by itself: that needs no memory between them. More than level 4
+            # saves a hundredth and takes a third longer.
+            self._packer := deflate.Packer(4, self._packs.reach)
+            head := head | 64
+        }
+        if self._packer != none {
+            alloc packed := self._packer.add(b)
+            if last {
+                packed := packed + self._packer.flush()
+                packed := packed[:length(packed) - 4]
+                self._packer := none
+                if first and length(packed) >= length(b) {
+                    packed := b
+                    head := head & 0xBF
+                }
+            }
+            # Nothing is ready yet: the next frame has it.
+            if not last and not first and length(packed) == 0 { return none }
+            b := packed
+        }
+        return self._frame(head, b)
+    }
+
+    # Asks the other side whether it is there. Its answer comes by itself, and brings no message.
+    proc ping() {
+        if self.closing or self.ended { return none }
+        return self._frame(128 | _PING, to_bytes([]))
+    }
+
+    # Says that this is the end, with a code and a reason of at most 123 bytes for the other side.
+    # Messages can still come until `ended`, and nothing more can be sent. 1000 is the usual
+    # end; programs have the codes from 4000 to 4999 for themselves.
+    proc close(code: Int := 1000, reason: String := "") {
+        if not is_code(code) { raise("ValueError", f"websocket: {code} is no code for the end of a WebSocket") }
+        alloc b := string_bytes(reason)
+        if length(b) > 123 { raise("ValueError", "websocket: the reason has more than 123 bytes") }
+        if self.closing or self.ended { return none }
+        return self._put_close(to_bytes([code >> 8, code & 255]) + b)
+    }
+
+    proc _frame(first: Int, b: Bytes) {
+        alloc n := length(b)
+        alloc mark := self.is_client ? 128 : 0
+        alloc head: Bytes := to_bytes([first])
+        if n < 126 {
+            append(head, mark | n)
+        } elif n < 65536 {
+            append(head, mark | 126)
+            append(head, n >> 8)
+            append(head, n & 255)
+        } else {
+            append(head, mark | 127)
+            for i in 0..8 { append(head, n >> 56 - 8 * i & 255) }
+        }
+        if self.is_client {
+            # So that nobody can make this program send what something on the way takes for HTTP.
+            alloc key := random_bytes(4)
+            head := head + key
+            b := b[:]
+            _mask(b, key, 0)
+        }
+        if n < 65536 {
+            append(self._out, head + b)
+        } else {
+            append(self._out, head)
+            append(self._out, b)
+        }
+        return none
+    }
+}
+
+proc _joined(parts: List, size: Int): Bytes {
+    alloc out := bytes_repeat(0, size)
+    alloc at := 0
+    for part in parts {
+        bytes_copy(part, 0, out, at, length(part))
+        at += length(part)
+    }
+    return out
+}

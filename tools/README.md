@@ -14,7 +14,7 @@ lists, dicts, file I/O (text and binary), imports, closures and more.
 tools/
 ├── unix/        the commands of OMG OS: ls, cat, cp, grep, sort, find, sed, awk and many more
 ├── *.omg        json, base64, tmpl, md2html, nano.omg (the terminal editor)
-├── dev/         tools for working on OMG code: omg-fmt, omg-bundle, omg-deps, http-bench
+├── dev/         tools for working on OMG code: omg-fmt, omg-bundle, omg-deps, mkfields, http-bench
 ├── lsp/         omg-lsp: tells editors what is wrong in a program, and what its names mean
 ├── pkg/         omg-pkg: packages for projects, programs to install, and sources of both
 ├── db/          omgdb, a small SQL database
@@ -44,7 +44,7 @@ tools/
 ├── cron/        things that are done at set times: the service behind `crontab` and `at`
 ├── init/        the first program of OMG OS, which starts the others, and the `service` command
 ├── power/       omg-power: battery, cable, lid, power button and sleep on OMG OS
-├── lib/         modules the tools import: lib.omg (helpers), http.omg (the HTTP server library), inflate.omg and deflate.omg (gzip and zlib), keep.omg (names and values on disk that several running programs share), big.omg (whole numbers of any size), ed25519.omg (signatures), utf8.omg
+├── lib/         modules the tools import: lib.omg (helpers), http.omg (the HTTP server library), inflate.omg and deflate.omg (gzip and zlib, by way of `std/`), keep.omg (names and values on disk that several running programs share), big.omg (whole numbers of any size), ed25519.omg (signatures), utf8.omg
 └── test-all.omg runs every tool once and reports pass or fail
 ```
 
@@ -104,6 +104,7 @@ that's a *compile-time* path concern, not a runtime one.)
 | `lsp/lsp.omg` | `omg-lsp`, a language server for any editor that knows the Language Server Protocol: problems while typing, completion, words about names, declarations and uses, new names, formatting. [`lsp/README.md`](lsp/README.md) says how to tell yours about it. |
 | `pkg/pkg.omg` | `omg-pkg`: fetches the packages that a project names in `omg.toml`, chooses their versions, keeps them in `omg.lock`, builds and installs programs, and runs the signed directories that packages come from. Packages can also be Git repositories, or come from a public list. The guide is [`docs/13-packages.md`](../docs/13-packages.md). |
 | `pkg/index.omg` | `omg-index`: for whoever keeps a public list of packages. Checks what people send, and signs it. The guide is [`docs/14-keeping-a-list.md`](../docs/14-keeping-a-list.md). |
+| `dev/mkfields.omg`   | Writes `std/tls/fields/*.omg`, the arithmetic of the curves P-256, P-384 and P-521 and of RSA: long procs without loops or calls, with an account of how large each number can get. `omg tools/dev/mkfields.omg std/tls/fields`. |
 | `dev/http-bench.omg` | A load generator for HTTP servers (`-c` connections, `-n` requests or `-t` seconds): requests a second, failures, and how long answers took. A non-blocking client in one loop around `tcp_poll`. |
 
 ### Advanced
@@ -113,7 +114,7 @@ Larger, demo-quality programs that compose the smaller tools.
 | Tool                  | What it does |
 |-----------------------|--------------|
 | `site/ssg.omg`    | Static site generator. Walks `<site>/content/`, parses front-matter, converts each markdown file via `md2html.omg`, applies `<site>/templates/*.html`, and writes a parallel directory tree to `<site>/out/`. The folder is itself an example site: `omg tools/site/ssg.omg tools/site` builds [`site/content/`](site/content/) with [`site/templates/`](site/templates/). |
-| `lib/http.omg`    | An HTTP/1.1 server library: one loop serving every connection at once, with routes, static files (ranges, caching headers), keep-alive, limits and timeouts, answers that come later or in pieces, and a clean stop on Ctrl-C. About 45,000 requests a second when built. See [`docs/09-http-server.md`](../docs/09-http-server.md). |
+| `lib/http.omg`    | The web server under its old name, for programs that were written before it became [`std/http`](../docs/09-http-server.md). New programs import that. |
 | `site/http_server.omg` | Serves a folder with that library: `omg tools/site/http_server.omg [webroot] [port] [--host ADDRESS] [--list] [--cache SECONDS] [--quiet]`. |
 | `site/demo_app.omg` | An example application on it: a page, a collection with `GET` and `POST`, an answer that comes later, and one that arrives in pieces. |
 | `db/omgdb.omg`   | A small SQL database written in OMG — a 4-KB paged on-disk format, a recursive-descent SQL parser (`CREATE` / `INSERT` / `SELECT` / `DELETE` / `DROP` with `WHERE` and `ORDER BY`), and a SQLite-style REPL with one-shot `-e` and stdin pipeline modes. See [`db/README.md`](db/README.md). |

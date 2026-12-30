@@ -1,0 +1,757 @@
+;;;omg
+
+# std/mail/read.omg: a part of std/mail, nothing is promised about it.
+#
+# What is in a mail (RFC 5322, MIME). Whoever sends one can write anything into it, and many programs write what the standards
+# forbid. So nothing here is an error: what cannot be understood is taken for what it most likely is. What it costs grows with
+# the size of the mail and no faster, and there are limits for what a small mail could have many of.
+
+import "../charset.omg" as charset
+import "../charset/sets.omg" as sets
+import "../str.omg" as str
+
+alloc DEEP := 30                # parts in parts
+alloc MANY := 2000              # parts in one mail
+alloc HEADERS := 2000           # headers of one part
+alloc PEOPLE := 10000           # addresses in one header
+alloc WORD := "text/plain"
+
+# --- Lines and headers ----------------------------------------------------------------------------
+
+# Where the line at `at` ends: the place of its "\n", or `end`.
+proc line_end(b: Bytes, at: Int, end: Int): Int {
+    alloc i := bytes_find(b, "\n", at)
+    return i < 0 or i > end ? end : i
+}
+# The same without the "\r" before it.
+proc without_cr(b: Bytes, at: Int, end: Int): Int { return end > at and b[end - 1] == 13 ? end - 1 : end }
+
+proc is_blank(c: String): Bool { return c == " " or c == "\t" or c == "\n" or c == "\r" }
+
+# Text of a header as it came: UTF-8 as today, and otherwise most likely Western.
+proc plain(b: Bytes): String { return sets.is_utf8(b) ? bytes_to_string(b) : charset.text(b, "windows-1252") }
+
+# The headers from `at`: [[[name, text]], where the rest begins]. Lines that go on are joined.
+proc head_of(b: Bytes, at: Int, end: Int): List {
+    alloc out := []
+    alloc parts := []
+    alloc name := ""
+    proc done() {
+        if name != "" and length(out) < HEADERS { append(out, [name, str.trim(list_join(parts, ""))]) }
+        name := ""
+        parts := []
+    }
+    loop at < end {
+        alloc stop := line_end(b, at, end)
+        alloc last := without_cr(b, at, stop)
+        alloc next := stop < end ? stop + 1 : end
+        if last == at {
+            done()
+            return [out, next]
+        }
+        if b[at] == 32 or b[at] == 9 {
+            if name != "" { append(parts, plain(b[at:last])) }
+        } else {
+            alloc colon := at
+            loop colon < last and b[colon] != 58 and b[colon] > 32 and b[colon] < 127 { colon += 1 }
+            alloc after := colon
+            loop after < last and (b[after] == 32 or b[after] == 9) { after += 1 }
+            if after < last and b[after] == 58 and colon > at {
+                done()
+                name := bytes_to_string(b[at:colon])
+                append(parts, plain(b[after + 1:last]))
+            } elif length(out) == 0 and name == "" and last - at > 5 and bytes_to_string(b[at:at + 5]) == "From " {
+                # the line that mailboxes put in front
+            } else {
+                # no header: here begins the text, without an empty line
+                done()
+                return [out, at]
+            }
+        }
+        at := next
+    }
+    done()
+    return [out, end]
+}
+
+# The first header of this name as it came, or "".
+proc header(head: List, name: String): String {
+    name := str.to_lower(name)
+    for [n, text] in head { if length(n) == length(name) and str.to_lower(n) == name { return text } }
+    return ""
+}
+
+# --- Parts ----------------------------------------------------------------------------------------
+
+# {head, kind, params, how, name, id, inline, from, to, parts, place, b}: `b` is the whole mail, and the part is b[from:to] as it
+# travelled. `place` is "1.2" as IMAP counts.
+proc part_at(b: Bytes, at: Int, end: Int, usual: String, place: String, deep: Int, st: Dict): Dict {
+    st.many += 1
+    alloc [head, from] := head_of(b, at, end)
+    alloc p := {head: head, kind: usual, params: {}, how: "", name: "", id: "", inline: true, from: from, to: end, start: at, parts: [], place: place, b: b}
+    alloc kind := header(head, "Content-Type")
+    if kind != "" {
+        alloc [word, params] := with_params(kind)
+        p.params := params
+        # what makes no sense is a file that nobody knows
+        if is_kind(word) { p.kind := word } elif word == "text" { p.kind := WORD } else { p.kind := "application/octet-stream" }
+    }
+    p.how := with_params(header(head, "Content-Transfer-Encoding"))[0]
+    alloc [way, said] := with_params(header(head, "Content-Disposition"))
+    p.inline := way != "attachment"
+    p.name := file_name(said["filename"] ?? p.params["name"] ?? "")
+    p.id := inside(header(head, "Content-ID"))
+    if p.kind[:10] == "multipart/" {
+        alloc mark := p.params["boundary"] ?? ""
+        if mark != "" and deep < DEEP {
+            for [a, z] in split_at(b, from, end, "--" + mark, MANY - st.many) {
+                append(p.parts, part_at(b, a, z, p.kind == "multipart/digest" ? "message/rfc822" : WORD, (place == "" ? "" : place + ".") + (length(p.parts) + 1), deep + 1, st))
+            }
+        }
+        # without parts it is what it looks like
+        if length(p.parts) == 0 { p.kind := WORD }
+    }
+    if place == "" and length(p.parts) == 0 { p.place := "1" }
+    return p
+}
+
+proc is_kind(word: String): Bool {
+    alloc slash := str_find(word, "/")
+    if slash < 1 or slash == length(word) - 1 or length(word) > 127 { return false }
+    for i, c in word { if c <= " " or c >= "\x7f" or c in "()<>@,;:\\\"[]?=" or c == "/" and i != slash { return false } }
+    return true
+}
+
+# The pieces between lines that begin with `mark`: [[from, to]]. The end of the line before a mark belongs to the mark.
+proc split_at(b: Bytes, at: Int, end: Int, mark: String, most: Int): [[Int]] {
+    # a piece of its own, so that a search ends where the part does
+    alloc own: Bytes := at == 0 and end == length(b) ? b : b[at:end]
+    alloc size := end - at
+    alloc wide := length(string_bytes(mark))
+    alloc out := []
+    alloc from := -1
+    alloc i := size >= wide and bytes_to_string(own[:wide]) == mark ? 0 : bytes_find(own, "\n" + mark) + 1
+    if i == 0 and (size < wide or bytes_to_string(own[:wide]) != mark) { return [] }
+    loop true {
+        alloc stop := line_end(own, i, size)
+        alloc rest := i + wide
+        alloc last := stop - rest >= 2 and own[rest] == 45 and own[rest + 1] == 45
+        if last { rest += 2 }
+        loop rest < stop and (own[rest] == 32 or own[rest] == 9 or own[rest] == 13) { rest += 1 }
+        if rest == stop {
+            if from >= 0 {
+                alloc before := without_cr(own, from, i > from ? i - 1 : from)
+                append(out, [at + from, at + before])
+            }
+            if last or length(out) >= most { return out }
+            from := stop < size ? stop + 1 : size
+        }
+        if stop >= size { break }
+        # the end of this line may be the one before the next mark
+        i := bytes_find(own, "\n" + mark, stop) + 1
+        if i == 0 { break }
+    }
+    # cut off on the way
+    if from >= 0 and from < size { append(out, [at + from, end]) }
+    return out
+}
+
+# --- What stands behind a type --------------------------------------------------------------------
+
+# `text/html; charset="utf-8"` as [word in small letters, {name: value}] (RFC 2045, 2231).
+proc with_params(text: String): List {
+    alloc b: Bytes := string_bytes(text)
+    alloc n := length(b)
+    alloc i := 0
+    alloc said := []
+    alloc piece := to_bytes([])
+    alloc deep := 0
+    # comments may stand anywhere
+    loop i < n and b[i] != 59 {
+        if b[i] == 40 { deep += 1 } elif b[i] == 41 and deep > 0 { deep -= 1 } elif deep == 0 { append(piece, b[i]) }
+        i += 1
+    }
+    alloc word := str.to_lower(str.trim(bytes_to_string(piece)))
+    loop i < n {
+        i += 1
+        alloc from := i
+        loop i < n and b[i] != 61 and b[i] != 59 { i += 1 }
+        if i >= n or b[i] == 59 { continue }
+        alloc name := str.to_lower(str.trim(bytes_to_string(b[from:i])))
+        i += 1
+        loop i < n and (b[i] == 32 or b[i] == 9) { i += 1 }
+        alloc value := to_bytes([])
+        alloc quoted := i < n and b[i] == 34
+        if quoted {
+            i += 1
+            loop i < n and b[i] != 34 {
+                if b[i] == 92 and i + 1 < n { i += 1 }
+                append(value, b[i])
+                i += 1
+            }
+        }
+        loop i < n and b[i] != 59 {
+            if not quoted { append(value, b[i]) }
+            i += 1
+        }
+        if name != "" and name[0] != "_" and length(said) < 200 { append(said, [name, quoted ? bytes_to_string(value) : str.trim(bytes_to_string(value))]) }
+    }
+    return [word, joined(said)]
+}
+
+# name*0*=utf-8''...; name*1=... are one value in pieces, and name*= one with its encoding.
+proc joined(said: List): Dict {
+    alloc out := {}
+    alloc pieces := {}
+    for [name, value] in said {
+        alloc star := str_find(name, "*")
+        if star < 0 {
+            if not has_key(out, name) { out[name] := words(value) }
+            continue
+        }
+        alloc base := name[:star]
+        alloc rest := name[star + 1:]
+        alloc coded := rest == "" or rest[-1] == "*"
+        if coded and rest != "" { rest := rest[:-1] }
+        alloc number := number_of(rest) ?? 0
+        if not has_key(pieces, base) { pieces[base] := {} }
+        if not has_key(pieces[base], f"{number}") { pieces[base][f"{number}"] := [value, coded] }
+    }
+    for base, list in pieces {
+        alloc label := ""
+        alloc b := to_bytes([])
+        alloc want := 0
+        loop has_key(list, f"{want}") {
+            alloc [value, coded] := list[f"{want}"]
+            if coded and want == 0 {
+                alloc a := str_find(value, "'")
+                alloc z := a < 0 ? -1 : str_find(value, "'", a + 1)
+                if z >= 0 {
+                    label := value[:a]
+                    value := value[z + 1:]
+                }
+            }
+            for c in coded ? unescaped(value) : string_bytes(value) { append(b, c) }
+            want += 1
+        }
+        if want > 0 { out[base] := charset.text(b, label) }
+    }
+    return out
+}
+
+proc number_of(text: String): Int? {
+    if text == "" or length(text) > 9 { return none }
+    for c in text { if c < "0" or c > "9" { return none } }
+    return int(text)
+}
+
+proc digit(c: Int): Int {
+    if c >= 48 and c <= 57 { return c - 48 }
+    if c >= 65 and c <= 70 { return c - 55 }
+    if c >= 97 and c <= 102 { return c - 87 }
+    return -1
+}
+
+# %C3%A9 as bytes.
+proc unescaped(text: String): Bytes {
+    alloc b: Bytes := string_bytes(text)
+    alloc out := to_bytes([])
+    alloc i := 0
+    loop i < length(b) {
+        if b[i] == 37 and i + 2 < length(b) and digit(b[i + 1]) >= 0 and digit(b[i + 2]) >= 0 {
+            append(out, digit(b[i + 1]) << 4 | digit(b[i + 2]))
+            i += 3
+        } else {
+            append(out, b[i])
+            i += 1
+        }
+    }
+    return out
+}
+
+# The name of a file as somebody else gave it: never a path or a drive, and nothing that hides what it is.
+proc file_name(text: String): String {
+    alloc out := []
+    for c in text {
+        if c == "/" or c == "\\" { out := [] } elif is_hidden(c) { continue } elif c == ":" { append(out, "_") } elif c != "." and not is_blank(c) or length(out) > 0 { append(out, c) }
+    }
+    loop length(out) > 0 and (is_blank(out[-1]) or out[-1] == ".") { list_pop(out) }
+    alloc name := list_join(out, "")
+    if length(string_bytes(name)) <= 200 { return name }
+    # the end says what it is
+    alloc dot := length(out) - 1
+    loop dot > 0 and length(out) - dot < 12 and out[dot] != "." { dot -= 1 }
+    alloc end := dot > 0 and out[dot] == "." ? list_join(out[dot:], "") : ""
+    alloc room := 200 - length(string_bytes(end))
+    alloc short := ""
+    for c in out {
+        room -= length(string_bytes(c))
+        if room < 0 { break }
+        short += c
+    }
+    return str.trim(short) + end
+}
+
+# Characters that are not seen or turn others around: "invoice\u202Efdp.exe" looks like a PDF.
+proc is_hidden(c: String): Bool {
+    alloc n := ascii(c)
+    return n < 32 or n >= 127 and n < 160 or n == 0xAD or n >= 0x200B and n <= 0x200F or n >= 0x2028 and n <= 0x202E or n >= 0x2060 and n <= 0x206F or n == 0xFEFF
+}
+
+# --- Words of headers -----------------------------------------------------------------------------
+
+# =?utf-8?Q?=C3=A9t=C3=A9?= as it is meant (RFC 2047). Pieces that follow each other are one text, also when a character was cut
+# in two between them.
+proc words(text: String): String {
+    if str_find(text, "=?") < 0 { return text }
+    alloc b: Bytes := string_bytes(text)
+    alloc out := []
+    alloc label := ""
+    alloc held := to_bytes([])
+    alloc at := 0
+    # where the next "?=" stands: looked for once, however many beginnings there are before it
+    alloc next := {end: -2}
+    proc settle() {
+        if length(held) > 0 {
+            append(out, charset.text(held, label))
+            held := to_bytes([])
+        }
+    }
+    loop true {
+        alloc from := bytes_find(b, "=?", at)
+        alloc one := none
+        loop from >= 0 {
+            one := word_at(b, from, next)
+            if one != none { break }
+            from := bytes_find(b, "=?", from + 1)
+        }
+        if one == none {
+            settle()
+            append(out, bytes_to_string(b[at:]))
+            break
+        }
+        alloc between := bytes_to_string(b[at:from])
+        if str.trim(between) != "" or length(held) == 0 {
+            settle()
+            append(out, between)
+        }
+        if one.label != label { settle() }
+        label := one.label
+        for c in one.b { append(held, c) }
+        at := one.end
+    }
+    alloc said := list_join(out, "")
+    # it is one line, whatever was coded in it
+    return str_find(said, "\n") < 0 and str_find(said, "\r") < 0 ? said : list_join([c == "\n" or c == "\r" ? " " : c for c in said], "")
+}
+
+# The word that begins at `at`: {label, b, end}, or none.
+proc word_at(b: Bytes, at: Int, next: Dict): Dict? {
+    alloc n := length(b)
+    alloc a := at + 2
+    loop a < n and a - at <= 60 and b[a] != 63 and b[a] > 32 { a += 1 }
+    if a + 2 >= n or a == at + 2 or b[a] != 63 or b[a + 2] != 63 { return none }
+    alloc way := b[a + 1] | 32
+    if way != 113 and way != 98 { return none }
+    if next.end != -1 and next.end < a + 3 { next.end := bytes_find(b, "?=", a + 3) }
+    alloc end := next.end
+    if end < 0 { return none }
+    alloc label := str.to_lower(bytes_to_string(b[at + 2:a]))
+    # =?utf-8*en?..., the language, says nothing here
+    alloc star := str_find(label, "*")
+    if star >= 0 { label := label[:star] }
+    alloc inner: Bytes := b[a + 3:end]
+    end += 2
+    if way == 98 { return {label: label, b: from_base64(inner), end: end} }
+    alloc out := to_bytes([])
+    alloc i := 0
+    loop i < length(inner) {
+        alloc c := inner[i]
+        if c == 61 and i + 2 < length(inner) and digit(inner[i + 1]) >= 0 and digit(inner[i + 2]) >= 0 {
+            append(out, digit(inner[i + 1]) << 4 | digit(inner[i + 2]))
+            i += 2
+        } else { append(out, c == 95 ? 32 : c) }
+        i += 1
+    }
+    return {label: label, b: out, end: end}
+}
+
+# --- People ---------------------------------------------------------------------------------------
+
+# Ada <ada@example.org>, "B. (Bob)" <bob@example.org>, Friends: c@d.e, f@g.h; as [{name, address}]. Whoever has a name and no
+# address has the address "".
+proc addresses(text: String): [Dict] {
+    alloc out := []
+    alloc name := []            # words before the <
+    alloc note := []            # what stood in ( )
+    alloc place := none         # what stood in < >
+    alloc at := 0
+    # characters once, because places in a long text are counted from its start
+    alloc all := [x for x in text]
+    alloc n := length(all)
+    proc put() {
+        alloc said := str.trim(list_join(name, ""))
+        alloc one := none
+        if place != none { one := {name: plain_name(said), address: place} } elif said != "" {
+            # an address alone, with a name behind it as a remark
+            if str_find(said, "@") > 0 and not has_blank(said) { one := {name: plain_name(list_join(note, " ")), address: said} } else { one := {name: plain_name(said), address: ""} }
+        }
+        if one != none and length(out) < PEOPLE { append(out, one) }
+        name := []
+        note := []
+        place := none
+    }
+    loop at < n {
+        alloc c := all[at]
+        at += 1
+        if c == "\"" {
+            loop at < n and all[at] != "\"" {
+                if all[at] == "\\" and at + 1 < n { at += 1 }
+                append(name, all[at])
+                at += 1
+            }
+            at += 1
+        } elif c == "(" {
+            alloc deep := 1
+            alloc inner := []
+            loop at < n and deep > 0 {
+                if all[at] == "\\" and at + 1 < n { at += 1 } elif all[at] == "(" { deep += 1 } elif all[at] == ")" { deep -= 1 }
+                if deep > 0 { append(inner, all[at]) }
+                at += 1
+            }
+            append(note, list_join(inner, ""))
+        } elif c == "<" {
+            alloc inner := []
+            loop at < n and all[at] != ">" {
+                if not is_blank(all[at]) { append(inner, all[at]) }
+                at += 1
+            }
+            at += 1
+            alloc whole := list_join(inner, "")
+            # an old way: <@relay.example:ada@example.org>
+            alloc colon := str_find(whole, ":")
+            place := whole[:1] == "@" and colon > 0 ? whole[colon + 1:] : whole
+        } elif c == "," or c == ";" {
+            put()
+        } elif c == ":" and place == none {
+            # the name of a group
+            name := []
+            note := []
+        } else { append(name, is_blank(c) ? " " : c) }
+    }
+    put()
+    return out
+}
+
+proc has_blank(text: String): Bool {
+    for c in text { if is_blank(c) { return true } }
+    return false
+}
+
+proc plain_name(text: String): String {
+    alloc out := []
+    for c in words(text) { if not is_hidden(c) and not (is_blank(c) and length(out) > 0 and out[-1] == " ") { append(out, is_blank(c) ? " " : c) } }
+    text := str.trim(list_join(out, ""))
+    # '...' around it, as some programs do
+    return length(text) > 2 and text[0] == "'" and text[-1] == "'" ? text[1:-1] : text
+}
+
+# All people of a header, which may be there more than once.
+proc people(head: List, name: String): [Dict] {
+    alloc out := []
+    for [n, text] in head { if str.to_lower(n) == name { for one in addresses(text) { if length(out) < PEOPLE { append(out, one) } } } }
+    return out
+}
+
+# --- Names of mails -------------------------------------------------------------------------------
+
+proc inside(text: String): String {
+    alloc a := str_find(text, "<")
+    alloc z := a < 0 ? -1 : str_find(text, ">", a)
+    return z < 0 ? str.trim(text) : str.trim(text[a + 1:z])
+}
+
+# All <...> in a header such as References.
+proc ids(text: String): [String] {
+    alloc out := []
+    alloc b: Bytes := string_bytes(text)
+    alloc at := 0
+    loop length(out) < 1000 {
+        alloc a := bytes_find(b, "<", at)
+        alloc z := a < 0 ? -1 : bytes_find(b, ">", a)
+        if z < 0 { return out }
+        alloc one := str.trim(bytes_to_string(b[a + 1:z]))
+        if one != "" and not has_blank(one) { append(out, one) }
+        at := z + 1
+    }
+    return out
+}
+
+# --- Dates ----------------------------------------------------------------------------------------
+
+alloc MONTHS := ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+alloc ZONES := {ut: 0, utc: 0, gmt: 0, z: 0, est: -300, edt: -240, cst: -360, cdt: -300, mst: -420, mdt: -360, pst: -480, pdt: -420, cet: 60, cest: 120, bst: 60, jst: 540}
+
+# "Tue, 29 Dec 2026 12:46:24 +0100 (CET)" in ms since 1970, or none.
+proc date(text: String): Int? {
+    alloc clean := []
+    alloc deep := 0
+    for c in text[:300] {
+        if c == "(" { deep += 1 } elif c == ")" { deep := deep > 0 ? deep - 1 : 0 } elif deep == 0 {
+            # 29-Dec-2026, but not the minus of a zone
+            alloc between := c == "-" and length(clean) > 0 and clean[-1] != " "
+            append(clean, is_blank(c) or c == "," or between ? " " : str.to_lower(c))
+        }
+    }
+    alloc parts := [w for w in str.split(list_join(clean, ""), " ") if w != ""]
+    if length(parts) > 1 and number_of(parts[0]) == none {
+        # a day of the week, or "Dec 29 12:46:24 2026" as C writes it
+        if not (parts[0][:3] in MONTHS and number_of(parts[1]) != none) { parts := parts[1:] }
+    }
+    if length(parts) < 3 { return none }
+    if parts[0][:3] in MONTHS { parts := length(parts) > 3 and str_find(parts[2], ":") > 0 ? [parts[1], parts[0], parts[3], parts[2], *parts[4:]] : [parts[1], parts[0], *parts[2:]] }
+    alloc day := number_of(parts[0])
+    alloc month := 0
+    for i, name in MONTHS { if parts[1][:3] == name { month := i + 1 } }
+    alloc year := number_of(parts[2])
+    if day == none or month == 0 or year == none or day < 1 or day > 31 { return none }
+    if length(parts[2]) < 3 { year += year < 50 ? 2000 : 1900 } elif length(parts[2]) == 3 { year += 1900 }
+    if year < 1900 or year > 9999 { return none }
+    alloc clock := [0, 0, 0]
+    if length(parts) > 3 {
+        for i, word in str.split(parts[3], ":") {
+            alloc v := number_of(i == 2 ? str.split(word, ".")[0] : word)
+            if i > 2 or v == none or v > (i == 0 ? 23 : (i == 1 ? 59 : 60)) { return none }
+            clock[i] := v
+        }
+    }
+    alloc away := 0
+    if length(parts) > 4 {
+        alloc z := parts[4]
+        if (z[0] == "+" or z[0] == "-") and length(z) == 5 and number_of(z[1:]) != none {
+            away := (int(z[1:3]) * 60 + int(z[3:])) * (z[0] == "-" ? -1 : 1)
+        } else { away := ZONES[z] ?? 0 }
+    }
+    return ((days(year, month, day) * 24 + clock[0]) * 60 + clock[1] - away) * 60000 + clock[2] * 1000
+}
+
+# Days from 1970 to that day.
+proc days(y: Int, m: Int, d: Int): Int {
+    if m <= 2 { y -= 1 }
+    alloc era := y // 400
+    alloc of := y - era * 400
+    alloc doy := (153 * (m > 2 ? m - 3 : m + 9) + 2) // 5 + d - 1
+    return era * 146097 + of * 365 + of // 4 - of // 100 + doy - 719468
+}
+
+# --- What is in a part ----------------------------------------------------------------------------
+
+alloc _sixty := {table: none}
+proc sixty(): [Int] {
+    if _sixty.table == none {
+        alloc table := list_repeat(-1, 256)
+        for i, c in string_bytes("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/") { table[c] := i }
+        # as addresses write it
+        table[45] := 62
+        table[95] := 63
+        _sixty.table := table
+    }
+    return _sixty.table
+}
+
+# What is no base64 is passed over, and after "=" a new piece may begin.
+proc from_base64(b: Bytes): Bytes {
+    alloc out: Bytes := bytes_repeat(0, length(b) * 3 // 4 + 3)
+    alloc table := sixty()
+    alloc n: Int := 0
+    alloc have: Int := 0
+    alloc bits: Int := 0
+    alloc i: Int := 0
+    alloc end: Int := length(b)
+    # one more round than there are letters, for what is left at the end
+    loop i <= end {
+        alloc c: Int := i < end ? b[i] : 61
+        alloc v: Int := table[c]
+        i += 1
+        if v >= 0 {
+            bits := bits << 6 | v
+            have += 1
+            if have == 4 {
+                out[n] := bits >> 16 & 255
+                out[n + 1] := bits >> 8 & 255
+                out[n + 2] := bits & 255
+                n += 3
+                have := 0
+                bits := 0
+            }
+        } elif c == 61 {
+            if have == 2 {
+                out[n] := bits >> 4 & 255
+                n += 1
+            } elif have == 3 {
+                out[n] := bits >> 10 & 255
+                out[n + 1] := bits >> 2 & 255
+                n += 2
+            }
+            have := 0
+            bits := 0
+        }
+    }
+    list_truncate(out, n)
+    return out
+}
+
+proc from_quoted(b: Bytes): Bytes {
+    alloc out: Bytes := bytes_repeat(0, length(b))
+    alloc n: Int := 0
+    alloc i: Int := 0
+    alloc end: Int := length(b)
+    loop i < end {
+        alloc c: Int := b[i]
+        if c == 61 {
+            alloc one := i + 1 < end ? digit(b[i + 1]) : -1
+            alloc two := i + 2 < end ? digit(b[i + 2]) : -1
+            if one >= 0 and two >= 0 {
+                out[n] := one << 4 | two
+                n += 1
+                i += 3
+                continue
+            }
+            # the line goes on in the next, also when blanks were added behind the =
+            alloc j: Int := i + 1
+            loop j < end and (b[j] == 32 or b[j] == 9 or b[j] == 13) { j += 1 }
+            if j >= end or b[j] == 10 {
+                i := j + 1
+                continue
+            }
+        } elif c == 32 or c == 9 {
+            # blanks at the end of a line were added on the way
+            alloc j: Int := i + 1
+            loop j < end and (b[j] == 32 or b[j] == 9) { j += 1 }
+            if j < end and (b[j] == 10 or b[j] == 13 and j + 1 < end and b[j + 1] == 10) {
+                i := j
+                continue
+            }
+            loop i < j {
+                out[n] := b[i]
+                n += 1
+                i += 1
+            }
+            continue
+        }
+        out[n] := c
+        n += 1
+        i += 1
+    }
+    list_truncate(out, n)
+    return out
+}
+
+proc bytes_of(p: Dict): Bytes {
+    alloc b: Bytes := p.b[p.from:p.to]
+    if p.how == "base64" { return from_base64(b) }
+    if p.how == "quoted-printable" { return from_quoted(b) }
+    return b
+}
+
+# The words of a part, with "\n" at the end of each line.
+proc text_of(p: Dict): String {
+    alloc t := charset.text(bytes_of(p), p.params["charset"] ?? "")
+    return str_find(t, "\r") < 0 ? t : str.replace_all(str.replace_all(t, "\r\n", "\n"), "\r", "\n")
+}
+
+# --- What is to be shown --------------------------------------------------------------------------
+
+# Puts into `c` = {shown: [{plain, html}], files: [part]} what stands in p, in the order of the mail: what is shown as text, as
+# HTML or both.
+proc gather(p: Dict, c: Dict) {
+    if length(p.parts) == 0 {
+        if p.inline and p.name == "" and p.kind in ["text/plain", "text/html", "message/delivery-status", "text/rfc822-headers"] {
+            append(c.shown, p.kind == "text/html" ? {plain: none, html: p} : {plain: p, html: none})
+        } else { append(c.files, p) }
+        return none
+    }
+    match p.kind {
+        case "multipart/alternative" {
+            alloc one := {shown: [], files: []}
+            alloc plain := none
+            alloc html := none
+            for x in p.parts { gather(x, one) }
+            for y in one.shown {
+                if y.plain != none and plain == none { plain := y.plain }
+                if y.html != none { html := y.html }
+            }
+            if plain != none or html != none { append(c.shown, {plain: plain, html: html}) }
+            # an invitation is another way to say the same, and still a file
+            for x in one.files { append(c.files, x) }
+        }
+        case "multipart/related" {
+            alloc first := p.parts[0]
+            alloc start := inside(p.params["start"] ?? "")
+            for x in p.parts { if start != "" and x.id == start { first := x } }
+            gather(first, c)
+            for x in p.parts { if x.start != first.start { if length(x.parts) > 0 { gather(x, c) } else { append(c.files, x) } } }
+        }
+        case "multipart/signed" {
+            gather(p.parts[0], c)
+            for x in p.parts[1:] { append(c.files, x) }
+        }
+        case "multipart/encrypted" { for x in p.parts { append(c.files, x) } }
+        else { for x in p.parts { gather(x, c) } }
+    }
+    return none
+}
+
+# What a file is called, also when nobody has given it a name.
+proc name_of(p: Dict): String {
+    if p.name != "" { return p.name }
+    if p.kind == "message/rfc822" {
+        alloc title := file_name(words(header(head_of(bytes_of(p), 0, p.to - p.from)[0], "Subject")))
+        return (title == "" ? "mail" : title) + ".eml"
+    }
+    alloc ends := {"text/plain": ".txt", "text/html": ".html", "text/calendar": ".ics", "text/csv": ".csv", "image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif", "application/pdf": ".pdf",
+        "application/zip": ".zip", "application/pgp-signature": ".asc", "application/pkcs7-signature": ".p7s"}
+    return f"part-{p.place}" + (ends[p.kind] ?? "")
+}
+
+proc escaped(text: String): String { return str.replace_all(str.replace_all(str.replace_all(text, "&", "&amp;"), "<", "&lt;"), ">", "&gt;") }
+
+# The fields of a mail.
+proc mail(b: Bytes): Dict {
+    alloc p := part_at(b, 0, length(b), WORD, "", 0, {many: 0})
+    alloc c := {shown: [], files: []}
+    gather(p, c)
+    alloc has_html := false
+    for x in c.shown { if x.html != none { has_html := true } }
+    alloc text := []
+    alloc html := []
+    for x in c.shown {
+        alloc t := x.plain == none ? "" : text_of(x.plain)
+        if x.plain != none { append(text, t) }
+        if has_html { append(html, x.html != none ? text_of(x.html) : f"<div style=\"white-space: pre-wrap\">{escaped(t)}</div>") }
+    }
+    alloc from := people(p.head, "from")
+    alloc answers := ids(header(p.head, "In-Reply-To"))
+    alloc id := inside(header(p.head, "Message-ID"))
+    return {
+        from: length(from) == 0 ? none : from[0],
+        to: people(p.head, "to"),
+        cc: people(p.head, "cc"),
+        bcc: people(p.head, "bcc"),
+        reply_to: people(p.head, "reply-to"),
+        subject: str.trim(words(header(p.head, "Subject"))),
+        date: date(header(p.head, "Date")),
+        text: list_join(text, "\n"),
+        html: has_html ? list_join(html, "\n") : none,
+        files: [{name: name_of(x), kind: x.kind, data: bytes_of(x), id: x.id == "" ? none : x.id} for x in c.files],
+        id: id == "" ? none : id,
+        answers: length(answers) == 0 ? none : answers[0],
+        references: ids(header(p.head, "References")),
+        headers: [[name, words(text)] for [name, text] in p.head if not has_a_field(str.to_lower(name))],
+    }
+}
+
+# Headers that are fields of a mail here, or that say how it is written.
+proc has_a_field(name: String): Bool {
+    return name in ["from", "to", "cc", "bcc", "reply-to", "subject", "date", "message-id", "in-reply-to", "references", "mime-version"] or name[:8] == "content-"
+}

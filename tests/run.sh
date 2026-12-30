@@ -41,6 +41,9 @@ esac
 # of its own. Those that take longest, by tests/seconds.txt, are started first.
 BESIDE=(
     browser
+    curves
+    trust
+    tls
     apps
     fuzz
     ffi
@@ -63,6 +66,9 @@ BESIDE=(
     folders
     tools
     http
+    server
+    fetch
+    websocket
     zones
     db
     draw
@@ -105,6 +111,7 @@ BESIDE=(
     touchpad
     crash
     archives
+    pack
     keep
     library
     kept

@@ -1,0 +1,114 @@
+;;;omg
+# Certificates, answers about them and keys with bytes changed, left out, added or cut off, at every
+# place and at random: each must be refused with an error of the right kind, and at once.
+#
+#     omg tests/trust/damage.omg tests/browser HOW KEY.pem ...
+#
+# HOW is how many are damaged at random; beside KEY.pem lies its certificate, KEY.crt. It prints how
+# many attempts there were and what is wrong.
+
+import "std/bytes" as bytes
+import "std/random" as random
+import "std/str" as str
+import "std/tls/answers" as answers
+import "std/tls/identity" as identity
+import "std/tls/pem" as pem
+import "std/tls/trust" as trust
+import "std/tls/x509" as x509
+
+alloc PLACE := args[1]
+alloc dice := random.Source(7)
+alloc attempts := {}
+alloc slowest := 0
+
+# `f` has to raise an error of this kind; a kind of "" is for giving "" back.
+proc refuses(what, kind, f) {
+    attempts[what] := has_key(attempts, what) ? attempts[what] + 1 : 1
+    alloc from := clock_ms()
+    alloc said := ""
+    try { said := "" + f() } except e { said := e[:str_find(e, ": ")] }
+    if said != kind { emit f"WRONG: {what} {attempts[what]}: {said}" }
+    alloc took := clock_ms() - from
+    if took > slowest { slowest := took }
+}
+
+# One of six ways to damage b at byte i.
+proc damaged(b, i, how) {
+    if how == 0 { return b[:i] }
+    if how == 1 { return b[:i] + b[i + 1:] }
+    if how == 2 { return b[:i] + to_bytes([b[i]]) + b[i:] }
+    alloc out := b[:]
+    out[i] := how == 3 ? out[i] ^ 1 : how == 4 ? 255 : 0
+    return out
+}
+proc everywhere(b, f) {
+    for i in 0..length(b) {
+        for how in 0..6 {
+            alloc other := damaged(b, i, how)
+            if other != b { f(other) }
+        }
+    }
+}
+proc at_random(b, count, f) {
+    for _ in 0..count {
+        alloc other := b
+        for _ in 0..dice.between(1, 6) { if length(other) > 0 { other := damaged(other, dice.between(0, length(other) - 1), dice.between(0, 5)) } }
+        if other != b { f(other) }
+        f(random_bytes(dice.between(1, 300)))
+    }
+}
+
+alloc COUNT := int(args[2])
+alloc chain := pem.all(read_file(PLACE + "/pki/chain.pem"), "CERTIFICATE")
+alloc rules := trust.Rules({ca: PLACE + "/pki/root.pem"})
+rules.at := 1800000000
+rules.check(chain, "site.test")
+proc own(b) { refuses("the server's certificate", "NetError.Tls", proc() { return rules.check([b, *chain[1:]], "site.test") }) }
+proc above(b) { refuses("the one above it", "NetError.Tls", proc() { return rules.check([chain[0], b], "site.test") }) }
+everywhere(chain[0], own)
+at_random(chain[0], COUNT, own)
+everywhere(chain[1], above)
+at_random(chain[1], COUNT, above)
+
+alloc known := {}
+for line in str.split(str.trim(read_file(PLACE + "/revoked.txt")), "\n") {
+    alloc words := str.split(str.trim(line), " ")
+    if words[0] == "cert" { known[words[1]] := x509.parse(bytes.base64_decode(words[2])) }
+    if words[0] != "answer" { continue }
+    alloc b := bytes.base64_decode(words[2])
+    proc word(b) { return answers.answer(b, known.leaf, known.issuer, 1800000000)[0] }
+    alloc right := word(b)
+    if right != "" {
+        # around what is signed there are a few bytes that say nothing: with those changed it is still right
+        proc one(other) { refuses("answers", "", proc() { return word(other) == right ? "" : word(other) }) }
+        everywhere(b, one)
+        at_random(b, COUNT, one)
+        break
+    }
+}
+
+proc one_key(name) {
+    alloc text := read_file(name)
+    alloc cert := read_file(name[:length(name) - 4] + ".crt")
+    alloc [label, from, to] := pem.blocks(text)[0]
+    alloc b := pem.unbase64(string_bytes(text[from:to]))
+    alloc right := identity.Identity(cert, text)
+    alloc message := string_bytes("hello")
+    # What a key does not need may be damaged: the public half in a key of a curve, d in one of RSA. So
+    # it is refused, or it signs for its certificate as before.
+    alloc believed := trust.Rules({trust: right.fingerprint()}).check(right.chain, "")
+    alloc step := right.kind == "rsa" ? 23 : 1
+    for i in 0..length(b) // step {
+        for how in 0..6 {
+            alloc other := damaged(b, i * step, how)
+            refuses(f"keys", "ValueError", proc() {
+                alloc me := identity.Identity(cert, pem.written(label, other))
+                alloc scheme := me.schemes[0]
+                return believed.verify(scheme, message, me.sign(scheme, message)) ? "ValueError" : "a wrong signature"
+            })
+        }
+    }
+}
+for name in args[3:] { one_key(name) }
+for what, n in attempts { emit f"{what}: {n}" }
+if slowest > 2000 { emit f"WRONG: one took {slowest} ms" }
