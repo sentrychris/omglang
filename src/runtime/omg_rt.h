@@ -14393,8 +14393,11 @@ static OmgCo *omg_co_task = NULL;       /* the task that runs */
  * Each is a piece of addresses that has memory where it was used: the rows, which grow
  * upwards, and behind them the stack, which grows down. Free ones are kept; the first word
  * has the next. On Windows the stack is that of a fiber, which goes on with the next
- * coroutine when it has ended one. */
+ * coroutine when it has ended one. Without -O a proc takes several times the stack:
+ * CFLAGS="-O0 -DOMG_CO_STACK=4194304" gives each more. */
+#ifndef OMG_CO_STACK
 #define OMG_CO_STACK ((size_t)1 << (sizeof(void *) == 8 ? 21 : 20))
+#endif
 #define OMG_CO_STACK_KEPT ((size_t)1 << 18)     /* at its end, for functions that do not look */
 #define OMG_CO_WARM ((size_t)1 << 15)
 static char *omg_stacks = NULL;

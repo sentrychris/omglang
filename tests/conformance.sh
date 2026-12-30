@@ -165,7 +165,8 @@ inside_a_coroutine() {
     for way in $INSIDE_WAYS; do
         if [ "$way" = aot_c ] && [ -z "${OMG_TEST_EVERY:-}" ] && [ $((${#name} % 4)) != 0 ]; then continue; fi
         rm -f "$CONF_DIR/out"
-        CFLAGS=-O0 conf_run "$way" "$CONF_DIR/standing.omg"
+        # The compiler of macOS makes such large frames without -O that std/regex runs out of stack.
+        CFLAGS="-O0 -DOMG_CO_STACK=4194304" conf_run "$way" "$CONF_DIR/standing.omg"
         echo "exit code $CONF_RC" >> "$CONF_DIR/out"
         assert_eq "$name ($way)" "" "$(tr -d '\r' < "$CONF_DIR/out" | diff "$CONF_DIR/expected" - | head -n 5)$(
             [ "$CONF_RC" -lt 2 ] || tail -n 3 "$CONF_DIR/err")"
