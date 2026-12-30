@@ -50,6 +50,7 @@ one item after the other, with the same result.
 | [`listen`](#listen) | The listening socket for this address, as `tcp_listen(host, port)` gives it. |
 | [`copies`](#copies) | Does `work(i)` in several copies of this program at once, with 0, 1, 2 and so on for `i`: one for each processor, or `n` of them. |
 | [`leaving`](#leaving) | Is this a copy that is to take no more work, since the program is to end or a later version does the work? |
+| [`ready`](#ready) | Says that this copy can answer. |
 
 ## count
 
@@ -188,13 +189,15 @@ The options are a dict with any of these:
 - `leave_ms`: when the program is asked to end, the copies first stop listening where `listen` listens, and have so
   many milliseconds for the connections that they have. Whoever asks twice does not want to wait: then it ends as above.
 - `renew`: a signal, such as `"HUP"`, at which this program is started once more, from its file as it is then. So it can be a new
-  version, and it reads its settings again. As soon as that one calls `copies` in its turn, it does the work: it is
-  handed the sockets that `listen` gave, and nobody who connects is turned away. The copies here leave as above, with
-  30 seconds if `leave_ms` does not say otherwise. If the new one ends before it has come so far, because its settings are
-  wrong perhaps, that is said on standard error, and nothing has changed. This program stays for as long as a
+  version, and it reads its settings again. When all copies of that one are ready (see `ready`), it does the work: it is
+  handed the sockets that `listen` gave, and nobody who connects is turned away or waits. The copies here leave as above, with
+  30 seconds if `leave_ms` does not say otherwise. If the new one or a copy of it ends before it has come so far, because its
+  settings are wrong perhaps, that is said on standard error, and nothing has changed. This program stays for as long as a
   later version works, with the same number, so what has started it need not know of all this. On Windows there
   are no such signals, and nothing happens.
 - `command`: what to start then, a list as for `process_start`. Without it, it is this program as it was called.
+- `ready_ms`: so long the copies have to become ready, 30 seconds if this does not say otherwise. A new version that takes
+  longer has not begun.
 
 ```omg
 workers.copies(serve, workers.count(), {renew: "HUP", leave_ms: 10000})
@@ -208,3 +211,24 @@ workers.leaving(): Bool
 
 Is this a copy that is to take no more work, since the program is to end or a later version does the work? A server that
 keeps connections open for more requests asks this after each answer, and hangs up if so.
+
+## ready
+
+```omg
+workers.ready()
+```
+
+Says that this copy can answer. A new version of a server (`renew`) does the work when each of its copies has
+said so; until then the former one does it, so that nobody waits for a copy that still opens a database or fills a cache.
+
+`tasks.serve` says it by itself as it begins with a socket from `listen`. A program that accepts connections in another way
+calls this just before. One that has no socket from `listen` need not: its copies count as ready at once. Not in a copy, or
+a second time, this does nothing.
+
+```omg
+workers.copies(proc(i) {
+    alloc db := sqlite.open("shop.db")
+    workers.ready()
+    loop not workers.leaving() { answer(tcp_accept(listener), db) }
+}, workers.count(), {renew: "HUP"})
+```
