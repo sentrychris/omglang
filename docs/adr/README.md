@@ -117,9 +117,10 @@ replaced it.
 | [116](0116-a-name-again-in-another-block.md) | At the top level, `alloc` may name the same variable in separate blocks | accepted; built, tested |
 | [117](0117-words-in-the-terminal.md) | `omg --doc` says what something does | accepted; built, tested |
 | [118](0118-a-uuid-is-a-text.md) | A UUID is a text | accepted; built, tested |
-| [120](0120-the-certificates-a-system-trusts.md) | `system_authorities()`: the certificates that Windows and macOS trust | proposed |
+| [120](0120-the-certificates-a-system-trusts.md) | `system_authorities()`: the certificates that Windows and macOS trust | accepted; built, tested |
 | [121](0121-texts-that-are-not-utf-8.md) | Texts that are not UTF-8 are read by std/charset, and nothing is guessed unasked | accepted; built, tested |
 | [123](0123-secrets-in-constant-steps.md) | Secrets are worked on in constant steps, by two private builtins | accepted; built, tested |
+| [128](0128-programs-with-windows-for-people.md) | Programs with windows as people know them: `window_scale()`, `--icon`, `.app` | proposed |
 
 To add one, copy the headings of a page here: *Context*, *Decision*,
 *Why not something else*, *Consequences*. Keep it to a page.
