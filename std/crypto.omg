@@ -42,13 +42,24 @@ proc _bytes(data: List | String, caller: String): Bytes {
 
 proc _least(a: Int, b: Int): Int { return a < b ? a : b }
 
+# A key: bytes and no text, as a text is mostly a password or the digits of a key, and works then without a word.
+proc _key(key, caller: String, sizes: [Int]): Bytes {
+    alloc last := length(sizes) - 1
+    alloc wanted := (last == 0 ? "" : str.join([f"{n}" for n in sizes[:last]], ", ") + " or ") + f"{sizes[last]} bytes"
+    alloc ways := f"random_bytes({sizes[last]}) makes one, pbkdf2() makes one from a password, and bytes.from_hex() reads one"
+    if type_of(key) != 5 { raise("TypeError", f"crypto.{caller}: the key is {wanted}, and no text. {ways}") }
+    if not (length(key) in sizes) { raise("ValueError", f"crypto.{caller}: the key has to have {wanted}, not {length(key)}. {ways}") }
+    return to_bytes(key)
+}
+
 proc _hex(b: Bytes): String {
-    alloc digits := string_bytes("0123456789abcdef")
     alloc out := bytes_repeat(0, length(b) * 2)
     alloc i := 0
     for v in b {
-        out[i] := digits[v >> 4]
-        out[i + 1] := digits[v & 15]
+        # Without a table, as b can be a secret: 39 more from 10 on.
+        alloc [high, low] := [v >> 4, v & 15]
+        out[i] := high + 48 + (9 - high >> 8 & 39)
+        out[i + 1] := low + 48 + (9 - low >> 8 & 39)
         i += 2
     }
     return bytes_to_string(out)
@@ -182,6 +193,9 @@ class Digest {
             self._total := block
         }
     }
+
+    # What it has inside is as good as the key, so it is not shown.
+    proc __str__(): String { return f"Digest({self.name})" }
 
     # Takes `data`, or the part of it from the place `from` up to `to`, which is not in it.
     #
@@ -451,14 +465,17 @@ proc _kept(kept: String, caller: String): List {
 #     crypto.password_check("Open sesame", kept)  # false
 #     crypto.password_check("open sesame", none)  # false
 #
+# With `none` it takes as many turns as `password_hash` does today. If those that you keep were made with another number, say it
+# in `turns`, or the time still tells who is there.
+#
 # What is not from `password_hash` or a program like it is a ValueError.
-proc password_check(password: String, kept: String?): Bool {
+proc password_check(password: String, kept: String?, turns: Int := _PASSWORD_TURNS): Bool {
     if kept == none {
-        pbkdf2("sha256", password, "nobody", _PASSWORD_TURNS, 32)
+        pbkdf2("sha256", password, "nobody", turns, 32)
         return false
     }
-    alloc [name, turns, salt, sum] := _kept(kept, "password_check")
-    return constant_time_eq(pbkdf2(name, password, salt, turns, length(sum)), sum)
+    alloc [name, count, salt, sum] := _kept(kept, "password_check")
+    return constant_time_eq(pbkdf2(name, password, salt, count, length(sum)), sum)
 }
 
 # Was `kept` made with fewer turns than `password_hash` takes today, or in an older way? Then make it
@@ -479,6 +496,7 @@ proc password_is_old(kept: String): Bool {
 
 alloc _AES_CONTEXT := 1992
 alloc _CHACHA_CONTEXT := 128
+alloc _AES_KEYS := [16, 24, 32]
 
 # `data` so that only somebody with the same `key` can read it, and that every change shows. The key is 32 bytes
 # by chance. `extra` is not hidden, but has to be the same when it is decrypted: whom it is for, or
@@ -490,20 +508,31 @@ alloc _CHACHA_CONTEXT := 128
 #     crypto.decrypt(key, sent, "to Eve")        # ValueError
 #
 # The result is 40 bytes longer: 24 by chance, so that the same data looks different each time, and 16 as proof. It
-# still shows how long the data is. This is XChaCha20-Poly1305, as in libsodium: other programs find the nonce in
+# still shows how long the data is.
+#
+# A password is no key, and a key is no text. Make one from it with `pbkdf2`, and keep the salt beside the result:
+#
+#     alloc salt := random_bytes(16)
+#     alloc from_password := crypto.pbkdf2("sha256", "open sesame", salt, 600000, 32)
+#     alloc hidden := crypto.encrypt(from_password, "meet me at nine")
+#     alloc later := crypto.pbkdf2("sha256", "open sesame", salt, 600000, 32)
+#     bytes_to_string(crypto.decrypt(later, hidden))  # "meet me at nine"
+#
+# This is XChaCha20-Poly1305, as in libsodium: other programs find the nonce in
 # the first 24 bytes. All of it is in memory, so cut a very large file into numbered pieces, with
 # the number and whether it is the last one in `extra`.
-proc encrypt(key: List | String, data: List | String, extra: List | String := ""): Bytes {
+proc encrypt(key, data: List | String, extra: List | String := ""): Bytes {
     alloc nonce := random_bytes(24)
-    return nonce + Cipher("xchacha20-poly1305", key).encrypt(nonce, data, extra)
+    return nonce + Cipher("xchacha20-poly1305", _key(key, "encrypt", [32])).encrypt(nonce, data, extra)
 }
 
 # The data that `encrypt` was given, as bytes. A ValueError if anything was changed, or the key or `extra` is not the
 # same: nobody can tell which.
-proc decrypt(key: List | String, data: List | String, extra: List | String := ""): Bytes {
+proc decrypt(key, data: List | String, extra: List | String := ""): Bytes {
+    alloc k := _key(key, "decrypt", [32])
     alloc b := _bytes(data, "decrypt")
     if length(b) < 40 { raise("ValueError", "crypto.decrypt: this is too short to be from crypto.encrypt") }
-    return Cipher("xchacha20-poly1305", key).decrypt(b[:24], b[24:], extra)
+    return Cipher("xchacha20-poly1305", k).decrypt(b[:24], b[24:], extra)
 }
 
 # A cipher for protocols and files that say themselves what the nonce is. Take `encrypt` above if you can choose.
@@ -514,32 +543,34 @@ proc decrypt(key: List | String, data: List | String, extra: List | String := ""
 # | `"chacha20-poly1305"` (RFC 8439) | 32 | 12 |
 # | `"xchacha20-poly1305"` | 32 | 24 |
 #
-# **Never use a nonce twice with the same key**: somebody who sees both can read both, and forge others. Count them,
-# or, with 24 bytes, take `random_bytes(24)`; 12 bytes are too few to leave it to chance often. This is the
-# nonce of the first message:
+# **Never use a nonce twice with the same key**: somebody who sees both can read both, and forge others. Count the
+# messages, as here, or, with 24 bytes, take `random_bytes(24)`; 12 bytes are too few to leave it to chance often.
 #
 #     alloc c := crypto.Cipher("aes-gcm", random_bytes(32))
-#     alloc nonce := bytes_repeat(0, 12)
-#     alloc sealed := c.encrypt(nonce, "Ada")
-#     length(sealed)                             # 19
-#     bytes_to_string(c.decrypt(nonce, sealed))      # "Ada"
+#     proc nonce(number) { return to_bytes([0, 0, 0, 0] + [number >> 8 * (7 - i) & 255 for i in 0..8]) }
+#     alloc sealed := []
+#     for i, text in ["Ada", "Linus"] { append(sealed, c.encrypt(nonce(i), text)) }
+#     length(sealed[0])                          # 19
+#     bytes_to_string(c.decrypt(nonce(1), sealed[1]))  # "Linus"
+#     c.decrypt(nonce(0), sealed[1])             # ValueError
 #
 # `nonce` is how many bytes the nonce has, and `tag` how many the proof has: 16.
 class Cipher {
-    proc init(name: String, key: List | String) {
-        alloc k := _bytes(key, "Cipher")
+    proc init(name: String, key) {
         self.name := name
         self.nonce := name == "xchacha20-poly1305" ? 24 : 12
         self.tag := 16
         self._aes := name == "aes-gcm"
         if self._aes {
-            self._context := _aes_context(k, "Cipher")
+            self._context := _aes_context(_key(key, "Cipher", _AES_KEYS))
         } elif name == "chacha20-poly1305" or name == "xchacha20-poly1305" {
-            if length(k) != 32 { raise("ValueError", f"crypto: a key for {name} has 32 bytes, not {length(k)}. Take random_bytes(32)") }
             self._context := bytes_repeat(0, _CHACHA_CONTEXT)
-            _omg_cipher(20, self._context, k, 0, 32)
+            _omg_cipher(20, self._context, _key(key, "Cipher", [32]), 0, 32)
         } else { raise("ValueError", f"crypto.Cipher: there is no cipher '{name}'") }
     }
+
+    # The key is not shown.
+    proc __str__(): String { return f"Cipher({self.name})" }
 
     # The context, ready for a message with this nonce.
     proc _begin(nonce: List | String, extra: List | String, count: Int): Bytes {
@@ -592,11 +623,9 @@ class Cipher {
     }
 }
 
-proc _aes_context(key: Bytes, caller: String): Bytes {
-    alloc n := length(key)
-    if n != 16 and n != 24 and n != 32 { raise("ValueError", f"crypto.{caller}: a key for AES has 16, 24 or 32 bytes, not {n}") }
+proc _aes_context(key: Bytes): Bytes {
     alloc c := bytes_repeat(0, _AES_CONTEXT)
-    _omg_cipher(1, c, key, 0, n)
+    _omg_cipher(1, c, key, 0, length(key))
     return c
 }
 
@@ -618,25 +647,27 @@ proc _aes_context(key: Bytes, caller: String): Bytes {
 # Data can come in pieces: each call goes on where the one before ended. Nothing is filled up to a whole block and
 # nothing taken off again, as formats differ in how they do that.
 class Aes {
-    proc init(key: List | String, mode: String, iv: List | String | None := none) {
-        alloc k := _bytes(key, "Aes")
+    proc init(key, mode: String, iv: List | String | None := none) {
         alloc modes := {ecb: [2, 3], ctr: [4, 4], cbc: [5, 6], xts: [8, 9]}
         if not has_key(modes, mode) { raise("ValueError", f"crypto.Aes: there is no mode '{mode}'") }
         self.mode := mode
         self._does := modes[mode]
         # XTS: the second key makes the first tweak from the number of the sector.
         self._tweak := none
+        alloc k := _key(key, "Aes", mode == "xts" ? [32, 64] : _AES_KEYS)
         if mode == "xts" {
             alloc half := length(k) // 2
-            if length(k) != 32 and length(k) != 64 { raise("ValueError", f"crypto.Aes: a key for xts has 32 or 64 bytes, not {length(k)}") }
-            self._tweak := _aes_context(k[half:], "Aes")
+            self._tweak := _aes_context(k[half:])
             k := k[:half]
         }
-        self._context := _aes_context(k, "Aes")
+        self._context := _aes_context(k)
         # CTR: how many bytes of the last block are used up
         self._used := 0
         if mode != "ecb" { self.begin(iv ?? _nothing) }
     }
+
+    # The key is not shown.
+    proc __str__(): String { return f"Aes({self.mode})" }
 
     # Begins again with another `iv`, with the same key.
     proc begin(iv: List | String) {
@@ -683,8 +714,8 @@ class Aes {
 # it; `hmac_sha256` is what others take.
 #
 #     length(crypto.cmac(random_bytes(16), "Ada"))  # 16
-proc cmac(key: List | String, data: List | String): Bytes {
-    alloc c := _aes_context(_bytes(key, "cmac"), "cmac")
+proc cmac(key, data: List | String): Bytes {
+    alloc c := _aes_context(_key(key, "cmac", _AES_KEYS))
     alloc b := _bytes(data, "cmac")
     alloc n := length(b)
     alloc last := n == 0 ? 0 : (n - 1) // 16 * 16
