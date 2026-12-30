@@ -196,13 +196,14 @@ alloc h := websocket.handshake({method: "GET", path: "/", headers: {
     "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==", "sec-websocket-version": "13"
 }})
 [h.ok, h.status, h.engine.ended]           # [true, 101, false]
+websocket.handshake({method: "GET", version: "1.0", headers: {}}).status   # 505
 ```
 
 `request` is `{method, headers}`, with the names of the headers in small letters, and what came
-several times joined with ", ". The answer has the fields `ok`, `status`, `reply` (the bytes that
-have to be sent either way), `why` (a text when it is not `ok`), `protocol`, and `engine`, an
-[Engine](#engine) for all that comes behind the request. The options are those of
-[accept](#accept).
+several times joined with ", ". When it has a `version` as well, that must be "1.1". The answer
+has the fields `ok`, `status`, `reply` (the bytes that have to be sent either way), `why` (a text
+when it is not `ok`), `protocol`, and `engine`, an [Engine](#engine) for all that comes behind
+the request. The options are those of [accept](#accept).
 
 ## accept
 
