@@ -260,24 +260,23 @@ with_display() {
         echo "  (window checks skipped: they need Xvfb, an X server without a screen)"
         return
     fi
-    local pid="" n
-    for n in 91 92 93 94 95 96 97 98; do
-        [ -e "/tmp/.X11-unix/X$n" ] && continue
-        # Without -noreset it starts over whenever its last client has left, and drops a
-        # program that connects in the milliseconds this takes.
-        Xvfb ":$n" -screen 0 640x480x24 -nolisten tcp -noreset >/dev/null 2>&1 &
-        pid=$!
-        for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-            [ -e "/tmp/.X11-unix/X$n" ] && break
-            sleep 0.1
-        done
-        if [ -e "/tmp/.X11-unix/X$n" ] && kill -0 "$pid" 2>/dev/null; then
-            break
-        fi
-        kill "$pid" 2>/dev/null
-        pid=""
+    local pid="" n="" dfile
+    dfile=$(mktemp "$TMPDIR_TEST/xvfb.XXXXXX")
+    # Without -noreset it starts over whenever its last client has left, and drops a
+    # program that connects in the milliseconds this takes. -displayfd lets Xvfb pick a
+    # free display atomically and announces it only once ready, so parallel suites never collide.
+    Xvfb -displayfd 5 -screen 0 640x480x24 -nolisten tcp -noreset 5>"$dfile" >/dev/null 2>&1 &
+    pid=$!
+    for _ in $(seq 1 50); do
+        [ -s "$dfile" ] && break
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
     done
-    if [ -z "$pid" ]; then
+    n=$(tr -d '\r\n' < "$dfile" 2>/dev/null)
+    rm -f "$dfile"
+    if [ -z "$n" ] || ! kill -0 "$pid" 2>/dev/null; then
+        kill "$pid" 2>/dev/null
+        wait "$pid" 2>/dev/null
         echo "  (window checks skipped: Xvfb did not start)"
         return
     fi
