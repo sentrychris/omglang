@@ -268,6 +268,7 @@ so, the connection is closed, and it is a NetError.Http.
 | Option | Usually | What it says |
 | --- | --- | --- |
 | `origins` | the server itself | from which web pages one may come: `["https://example.org"]`, or `["*"]` for all |
+| `hosts` | every name | the names that this server goes by: `["example.org"]`. Who asks for another one gets a 421 |
 | `protocols` | `[]` | names for what the messages mean that this side knows, the best first |
 | `timeout_ms`, `ping_ms`, `most`, `compressed` | | as for [connect](#connect) |
 
@@ -275,3 +276,7 @@ Leave `origins` alone unless pages from elsewhere have to come. Any page that so
 open a WebSocket to any server, and the browser sends the cookies for that server along. If
 all origins were welcome, such a page could speak in the name of whoever is logged in here. Programs
 that are no browser send no origin, and are let in.
+
+A program that serves only its own computer or network says `hosts: ["localhost", "127.0.0.1"]`,
+or whatever it is called there. Otherwise a page from outside can give its own name the address of this
+computer. For the browser it then belongs to this server, and `origins` lets it in.

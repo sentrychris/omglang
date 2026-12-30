@@ -101,6 +101,9 @@ HTTP/1.1 101" "$(within 60 "$WS_W/client" silence 127.0.0.1:24014 2>&1)"
 NetError.Timeout: HOST: the time for it is over
 NetError.Closed: HOST: the other side is silent, and does not answer a ping either" "$(sed 's/127.0.0.1:[0-9]*/HOST/' "$WS_W/quick.log")"
 fi
+for mode in "" --vm; do
+    ws_same "names that a server goes by${mode:+, interpreted}" tests/websocket/names.expected "$OMG_NATIVE" $mode tests/websocket/names.omg
+done
 WS_PKI=tests/tls/pki
 if ws_start "$WS_W/secure.log" "$WS_W/echo" 24018 copies protocols=chat "secure=$WS_PKI"; then
     assert_eq "through TLS, and only when the certificate is right" "/: 0 wrong, 4000 
