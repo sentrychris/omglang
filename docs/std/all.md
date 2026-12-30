@@ -990,6 +990,11 @@ Do several things at once: answer many connections, wait for several programs, s
 - [`tasks.group(work: Proc | Dict)`](tasks.md#group-1): Does `work(g)`, which starts tasks with `g.start`, and returns what that returns, once all the tasks have ended.
 - [`tasks.within(ms: Int, work: Proc | Dict)`](tasks.md#within): Does `work()` and returns what that returns, if it takes at most so many milliseconds.
 - [`tasks.shielded(ms: Int, work: Proc | Dict)`](tasks.md#shielded): The same for what still has to be done after the task was cancelled, such as telling the other side: `work()` can wait once more, for so many milliseconds.
+- [`tasks.background(work: Proc | Dict): Dict`](tasks.md#background): A task that belongs to no group and that nobody has to wait for: `work()` goes on beside all others, and a time limit or an end around this call is none for it.
+- [`tasks.Promise()`](tasks.md#promise): A value that is not there yet.
+- [`give(value): Bool`](tasks.md#promisegive): Here it is.
+- [`fail(error: String): Bool`](tasks.md#promisefail): There will be none: `result()` raises this error, a text as `except` gives it.
+- [`result()`](tasks.md#promiseresult): What was given.
 - [`tasks.pause()`](tasks.md#pause): Lets the others go on that can.
 - [`tasks.current()`](tasks.md#current): The task that runs, or `none` outside of tasks.
 - [`tasks.until_interrupted()`](tasks.md#until_interrupted): Waits until somebody wants the program to end: with Ctrl-C, or the system.
