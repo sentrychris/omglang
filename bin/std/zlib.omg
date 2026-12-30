@@ -1,0 +1,174 @@
+;;;omg
+
+# std/zlib.omg: making bytes smaller, with a sum behind them (RFC 1950), as PNG and PDF files
+# and Git have it.
+#
+#     import "std/zlib" as zlib
+#
+#     alloc text := string_bytes("to be, or not to be, that is the question")
+#     alloc small := zlib.pack(text)
+#     zlib.unpack(small) == text                 # true
+#
+# HTTP calls it "deflate"; some servers send a bare stream of [std/deflate](deflate.md) under that
+# name. For files of your own take [std/gzip](gzip.md) or [std/zstd](zstd.md), which other programs
+# open as well.
+#
+# What comes from somebody else can be small and become very large. Say how many bytes are
+# enough, and more of them are a ValueError before they are made:
+#
+#     zlib.unpack(small, 10)                     # ValueError
+
+import "deflate/packing.omg" as packing
+import "deflate/unpacking.omg" as unpacking
+import "deflate/sums.omg" as sums
+
+alloc _NAME := "zlib"
+
+# The bytes made smaller. `level` is 1 (fast) to 9 (slow, and a little smaller).
+#
+#     zlib.unpack(zlib.pack([1, 2, 3], 9))       # to_bytes([1, 2, 3])
+proc pack(data: [Int], level: Int := 6): Bytes {
+    alloc src := unpacking.bytes_of(data)
+    alloc d := packing.Packing(packing.places(level, _NAME), 32768)
+    d.put(_head(level), 16)
+    packing.all(d, src)
+    _end(d, sums.adler32(1, src, 0, length(src)))
+    return d.taken()
+}
+
+# The two bytes in front: deflate with a window of 32 KB, and how hard it was tried. As a
+# number with the first byte in front they can be divided by 31.
+proc _head(level: Int): Int {
+    alloc v := 0x7800 | (level == 1 ? 0 : level < 6 ? 1 : level == 6 ? 2 : 3) << 6
+    v += 31 - v % 31
+    return v >> 8 | (v & 255) << 8
+}
+
+proc _end(d: packing.Packing, sum: Int) {
+    d.put(sum >> 24 | (sum >> 16 & 255) << 8, 16)
+    return d.put((sum >> 8 & 255) | (sum & 255) << 8, 16)
+}
+
+# The bytes that were packed. A ValueError when `data` is damaged or cut short, when something
+# follows its end, or when more than `most` bytes come out.
+#
+#     alloc small := zlib.pack(string_bytes("Ada"))
+#     bytes_to_string(zlib.unpack(small))        # "Ada"
+#     zlib.unpack(small[:5])                     # ValueError
+proc unpack(data: [Int], most: Int? := none): Bytes {
+    alloc u := Unpacker(most)
+    alloc out := u.add(data)
+    u.end()
+    if length(u.rest) > 0 { raise("ValueError", "zlib: something follows the end of the data") }
+    return out
+}
+
+# Makes bytes smaller that come in pieces. What the calls give, one after the other, is the
+# stream. It keeps what it gets for a while, so most calls of `add` give nothing.
+#
+#     alloc p := zlib.Packer()
+#     alloc out := p.add(string_bytes("to be, ")) + p.add(string_bytes("or not to be")) + p.end()
+#     bytes_to_string(zlib.unpack(out))          # "to be, or not to be"
+class Packer {
+    proc init(level: Int := 6) {
+        self.stream := packing.in_pieces(packing.places(level, _NAME), 32768, packing.PIECE)
+        self.stream.to.put(_head(level), 16)
+        self.sum := 1
+    }
+
+    # Takes the next bytes, and gives what is ready, which often is nothing.
+    proc add(data: [Int]): Bytes {
+        self._open()
+        alloc b := unpacking.bytes_of(data)
+        self.sum := sums.adler32(self.sum, b, 0, length(b))
+        return self.stream.add(b) ? self.stream.to.taken() : to_bytes([])
+    }
+
+    # Gives all that is needed to unpack what was added so far, at the cost of a few bytes.
+    proc flush(): Bytes {
+        self._open()
+        self.stream.sync()
+        return self.stream.to.taken()
+    }
+
+    # Gives the end of the stream. Nothing can be added after that.
+    proc end(): Bytes {
+        self._open()
+        self.stream.end()
+        _end(self.stream.to, self.sum)
+        return self.stream.to.taken()
+    }
+
+    proc _open() {
+        if self.stream.ended { raise("ValueError", "zlib: this stream has ended") }
+        return none
+    }
+}
+
+# Unpacks a stream that comes in pieces. `done` is true when it has ended, and `rest` has the
+# bytes that came after its end. More than `most` bytes in all are a ValueError.
+#
+#     alloc small := zlib.pack(string_bytes("Ada"))
+#     alloc u := zlib.Unpacker(1000)
+#     alloc out := u.add(small[:7]) + u.add(small[7:])
+#     u.end()                                    # none
+#     [bytes_to_string(out), u.done]             # ["Ada", true]
+class Unpacker {
+    proc init(most: Int? := none) {
+        self.stream := unpacking.Keeping(sums.adler32, 1, most, _NAME)
+        self.done := false
+        self.rest := to_bytes([])
+        self.ends := false             # only the sum is left
+        self.short := to_bytes([])     # a part of the head or of the sum
+    }
+
+    # Takes the next bytes, and gives what they make known. A ValueError when the stream is damaged or gives more
+    # than `most` bytes, and from then on always.
+    proc add(data: [Int]): Bytes {
+        alloc w := self.stream
+        w.check()
+        alloc b := unpacking.bytes_of(data)
+        if self.done {
+            self.rest := self.rest + b
+            return to_bytes([])
+        }
+        alloc p := 0
+        if self.short != none {
+            b := self.short + b
+            if not self.ends {
+                if length(b) < 2 {
+                    self.short := b
+                    return to_bytes([])
+                }
+                if (b[0] & 15) != 8 or b[0] > 0x7F or (b[0] << 8 | b[1]) % 31 != 0 { w.fail("this is no zlib data") }
+                if (b[1] & 32) != 0 { w.fail("it needs a dictionary, which is not known here") }
+                p := 2
+                self.short := none
+            }
+        }
+        if not self.ends {
+            p := w.feed(b, p)
+            if w.z.how == unpacking.BAD { w.fail("the data is damaged") }
+            w.flush()
+            if w.z.how == unpacking.NEED { return w.got() }
+            self.ends := true
+            b := w.z.spare() + b[p:]
+            p := 0
+        }
+        if length(b) < 4 {
+            self.short := b
+            return w.got()
+        }
+        if (b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3]) != w.sum { w.fail("the data is damaged: its sum is another one") }
+        self.done := true
+        self.rest := b[4:]
+        return w.got()
+    }
+
+    # Says that nothing more comes. A ValueError when the stream is not complete.
+    proc end() {
+        self.stream.check()
+        if not self.done { self.stream.fail("the data ends too early") }
+        return none
+    }
+}

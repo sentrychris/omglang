@@ -1,0 +1,511 @@
+;;;omg
+
+# std/deflate/packing.omg: a part of std/deflate, std/gzip and std/zlib.
+# Programs import those.
+#
+#     alloc d := packing.Packing(places, reach)
+#     d.write(bytes, 0, length(bytes), true)
+#     d.align()
+#     d.taken()                        # what came out
+#
+# pieces.omg does it for bytes that come one after the other.
+#
+# What was there before, up to 32 KB back, is written as "so many bytes from so
+# far back". The rest, and those numbers, get codes that are short for what is
+# frequent (RFC 1951).
+#
+# The same bytes come out for the same `places` as long as this file is as it is.
+# Published packages have hashes of such bytes: a change here that makes other ones
+# gives them other hashes (docs/agents/big-programs.md).
+
+import "codes.omg" as codes
+import "pieces.omg" as pieces
+
+alloc CHAIN := 48                  # so many places are tried for a longer match
+alloc LEVELS := [0, 2, 4, 8, 16, 24, 48, 96, 160, 256]     # the same for gzip's -1 to -9
+alloc _TOKENS := 40000             # in one block, which has codes of its own
+alloc _GOOD := 64                  # with a match of this length there is no more looking
+alloc _FAR := 32768                # how far back a copy can reach
+alloc _WHOLE := 0x4000_0000        # from there on the places in the tables begin again at 0
+
+alloc _LENGTH_BASE := [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+alloc _LENGTH_MORE := [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+alloc _BACK_BASE := [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+alloc _BACK_MORE := [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+alloc _KNOWN := [*list_repeat(8, 144), *list_repeat(9, 112), *list_repeat(7, 24), *list_repeat(8, 8)]
+alloc _KNOWN_BACK := list_repeat(5, 32)
+alloc _ORDER := [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+# Which code a length, or a distance, belongs to: filled in below. The
+# distances from 257 on are looked up by their upper bits.
+alloc _length_code := bytes_repeat(0, 259)
+alloc _back_code := bytes_repeat(0, 512)
+
+proc _tables(): Bool {
+    for i, base in _LENGTH_BASE {
+        for n in base..base + (1 << _LENGTH_MORE[i]) {
+            if n <= 258 { _length_code[n] := i }
+        }
+    }
+    for k, from in _BACK_BASE {
+        for d in from..from + (1 << _BACK_MORE[k]) {
+            if d <= 256 { _back_code[d - 1] := k } else { _back_code[256 + ((d - 1) >> 7)] := k }
+        }
+    }
+    return true
+}
+alloc _ready := _tables()
+
+# --- Writing ----------------------------------------------------------------
+
+class Packing {
+    # `places`: how many are tried for each match. `reach`: how far back it may copy from.
+    proc init(places: Int, reach: Int) {
+        self.places := places
+        self.reach := reach < _FAR ? reach : _FAR
+        self.out := bytes_repeat(0, 64)
+        self.at := 0                   # so much of `out` is written,
+        self.held := 0                 # and these bits, fewer than 8, wait for more
+        self.have := 0
+        # Where three bytes with some hash began last, and from each place the one before
+        # with the same. Four bytes for the first, the place in the whole stream and 1, or 0,
+        # and two for the second, how far back it was, 65535 when that is too far.
+        self.head := to_bytes([])
+        self.before := to_bytes([])
+        self.room := 0
+        self.base := 0                 # so much of the stream was before the bytes given to write()
+        self.seen := 0                 # the places before this one are in the tables
+        self.low := 0                  # nothing before this one can be copied from
+        self.tokens := to_bytes([])
+    }
+
+    # The lowest n bits of v, 32 at most.
+    proc put(v: Int, n: Int) {
+        self.held |= v << self.have
+        self.have += n
+        self.space(8)
+        loop self.have >= 8 {
+            self.out[self.at] := self.held & 0xFF
+            self.at += 1
+            self.held >>= 8
+            self.have -= 8
+        }
+        return none
+    }
+
+    # Up to the end of a byte: behind the last block.
+    proc align() {
+        if self.have > 0 { self.put(0, 8 - self.have) }
+        return none
+    }
+
+    # Room for so many more bytes.
+    proc space(n: Int) {
+        if self.at + n <= length(self.out) { return none }
+        alloc bigger := bytes_repeat(0, (self.at + n) * 3 // 2 + 64)
+        bytes_copy(self.out, 0, bigger, 0, self.at)
+        self.out := bigger
+        return none
+    }
+
+    # What came out since the last time.
+    proc taken(): Bytes {
+        alloc n := self.at
+        self.at := 0
+        if n * 4 < length(self.out) * 3 { return self.out[:n] }
+        alloc all := self.out
+        self.out := bytes_repeat(0, 64)
+        list_truncate(all, n)
+        return all
+    }
+
+    # Up to the end of a byte, with an empty block, so that everything until here can be unpacked:
+    # what comes out ends in 00 00 FF FF.
+    proc sync() {
+        self.put(0, 3)
+        self.align()
+        self.put(0xFFFF0000, 32)
+        return none
+    }
+
+    # Bytes as they are.
+    proc stored(src: Bytes, from: Int, to: Int, last: Bool) {
+        loop true {
+            alloc n := to - from > 65535 ? 65535 : to - from
+            self.put(last and from + n == to ? 1 : 0, 3)
+            self.align()
+            self.put(n | ((n ^ 0xFFFF) << 16), 32)
+            self.space(n)
+            bytes_copy(src, from, self.out, self.at, n)
+            self.at += n
+            from += n
+            if from >= to { return none }
+        }
+    }
+
+    # So many bytes were taken away at the start of what write() gets.
+    proc moved(n: Int) {
+        self.base += n
+        self.seen := self.seen > n ? self.seen - n : 0
+        self.low := self.low > n ? self.low - n : 0
+        return none
+    }
+
+    # src[from:to], in one or more blocks; `last` when nothing comes after it. What is before
+    # `from` was written already and can be copied from.
+    proc write(src: Bytes, from: Int, to: Int, last: Bool) {
+        # Short lists for little to pack, or making them takes longer than all the rest.
+        alloc room := to <= 512 ? 512 : (to <= 4096 ? 4096 : 32768)
+        if room > self.room or self.base > _WHOLE {
+            if room < self.room { room := self.room }
+            self.head := bytes_repeat(0, room * 4)
+            self.before := bytes_repeat(0, room * 2)
+            self.room := room
+            self.base := 0
+            self.seen := from - _FAR > self.low ? from - _FAR : self.low
+        }
+        alloc most := (to - from < _TOKENS ? to - from : _TOKENS) + 600
+        if length(self.tokens) < most * 4 { self.tokens := bytes_repeat(0, most * 4) }
+        return _matches(self, src, from, to, last)
+    }
+}
+
+# Finds what can be copied. A token has four bytes: a byte, or how many bytes << 16 | from how
+# far back.
+proc _matches(d: Packing, src: Bytes, begin: Int, n: Int, final: Bool) {
+    alloc places: Int := d.places
+    alloc head: Bytes := d.head
+    alloc before: Bytes := d.before
+    alloc tokens: Bytes := d.tokens
+    alloc mask := d.room - 1
+    alloc one := d.room == 512 ? 3 : (d.room == 4096 ? 4 : 5)
+    alloc two := 2 * one
+    alloc base: Int := d.base + 1      # of what is in the tables
+    alloc reach: Int := d.reach
+    alloc low: Int := d.low
+    alloc i: Int := d.seen
+    alloc whole := n - 2               # three bytes begin before this place
+    loop i < begin and i < whole {
+        alloc e := (((src[i] << two) ^ (src[i + 1] << one) ^ src[i + 2]) & mask) << 2
+        alloc b := (i & mask) << 1
+        alloc v := i + base
+        alloc w := v - (head[e] | head[e + 1] << 8 | head[e + 2] << 16 | head[e + 3] << 24)
+        if w > 65535 { w := 65535 }
+        before[b] := w & 255
+        before[b + 1] := w >> 8 & 255
+        head[e] := v & 255
+        head[e + 1] := v >> 8 & 255
+        head[e + 2] := v >> 16 & 255
+        head[e + 3] := v >> 24 & 255
+        i += 1
+    }
+    i := begin
+    alloc start := begin               # of this block
+    alloc t := 0                       # so much of `tokens` is used
+    alloc kept := 0                    # a match that began one byte ago
+    alloc kept_back := 0
+    loop i < n {
+        alloc best := 2
+        alloc back := 0
+        if i < whole {
+            alloc three := src[i] | src[i + 1] << 8 | src[i + 2] << 16
+            alloc h := (((src[i] << two) ^ (src[i + 1] << one) ^ src[i + 2]) & mask) << 2
+            alloc p := (head[h] | head[h + 1] << 8 | head[h + 2] << 16 | head[h + 3] << 24)
+            alloc b := (i & mask) << 1
+            alloc v := i + base
+            alloc w := v - p
+            if w > 65535 { w := 65535 }
+            before[b] := w & 255
+            before[b + 1] := w >> 8 & 255
+            head[h] := v & 255
+            head[h + 1] := v >> 8 & 255
+            head[h + 2] := v >> 16 & 255
+            head[h + 3] := v >> 24 & 255
+            p -= base
+            alloc tries := kept >= 32 ? places >> 2 : places
+            alloc most := n - i > 258 ? 258 : n - i
+            if kept > 2 { best := kept }
+            alloc limit := i - reach > low ? i - reach : low
+            if best < most {
+                # It has to be longer than the best one, so look at its last four bytes first. For
+                # one that is the first there are three.
+                alloc off := 0
+                alloc only := 0xFFFFFF
+                alloc wanted := three
+                if best > 2 {
+                    off := best - 3
+                    only := 0xFFFFFFFF
+                    wanted := src[i + off] | src[i + off + 1] << 8 | src[i + off + 2] << 16 | src[i + off + 3] << 24
+                }
+                loop true {
+                    # This is where the time goes: a loop of its own has its variables in registers.
+                    alloc q := p + off
+                    alloc c := 0
+                    loop p >= limit and tries > 0 and (src[q] | src[q + 1] << 8 | src[q + 2] << 16 | src[q + 3] << 24) & only != wanted {
+                        c := (p & mask) << 1
+                        c := before[c] | before[c + 1] << 8
+                        p -= c
+                        q -= c
+                        tries -= 1
+                    }
+                    if p < limit or tries <= 0 { break }
+                    alloc x := i
+                    alloc y := p
+                    alloc end := i + most
+                    alloc near := end - 7
+                    loop x < near and (src[x] | src[x + 1] << 8 | src[x + 2] << 16 | src[x + 3] << 24 | src[x + 4] << 32 | src[x + 5] << 40 | src[x + 6] << 48 | src[x + 7] << 56) == (src[y] | src[y + 1] << 8 | src[y + 2] << 16 | src[y + 3] << 24 | src[y + 4] << 32 | src[y + 5] << 40 | src[y + 6] << 48 | src[y + 7] << 56) {
+                        x += 8
+                        y += 8
+                    }
+                    loop x < end and src[x] == src[y] {
+                        x += 1
+                        y += 1
+                    }
+                    alloc m := x - i
+                    if m > best {
+                        best := m
+                        back := i - p
+                        if m >= _GOOD or m >= most { break }
+                        off := best - 3
+                        only := 0xFFFFFFFF
+                        wanted := src[i + off] | src[i + off + 1] << 8 | src[i + off + 2] << 16 | src[i + off + 3] << 24
+                    }
+                    c := (p & mask) << 1
+                    p -= before[c] | before[c + 1] << 8
+                    tries -= 1
+                }
+            }
+            # three bytes from far away take more bits than three bytes
+            if best == 3 and back > 4096 { back := 0 }
+        }
+        alloc token := 0
+        if kept > 0 {
+            if back == 0 {
+                # what began one byte ago is better: take it
+                token := kept << 16 | kept_back
+                alloc end := i - 1 + kept
+                i += 1
+                alloc till := end < whole ? end : whole
+                loop i < till {
+                    alloc e := (((src[i] << two) ^ (src[i + 1] << one) ^ src[i + 2]) & mask) << 2
+                    alloc b := (i & mask) << 1
+                    alloc v := i + base
+                    alloc w := v - (head[e] | head[e + 1] << 8 | head[e + 2] << 16 | head[e + 3] << 24)
+                    if w > 65535 { w := 65535 }
+                    before[b] := w & 255
+                    before[b + 1] := w >> 8 & 255
+                    head[e] := v & 255
+                    head[e + 1] := v >> 8 & 255
+                    head[e + 2] := v >> 16 & 255
+                    head[e + 3] := v >> 24 & 255
+                    i += 1
+                }
+                i := end
+                kept := 0
+            } else {
+                token := src[i - 1]
+                kept := best
+                kept_back := back
+                i += 1
+            }
+        } elif back > 0 {
+            kept := best
+            kept_back := back
+            i += 1
+            continue
+        } else {
+            token := src[i]
+            i += 1
+        }
+        tokens[t] := token & 255
+        tokens[t + 1] := token >> 8 & 255
+        tokens[t + 2] := token >> 16 & 255
+        tokens[t + 3] := token >> 24 & 255
+        t += 4
+        if t >= _TOKENS * 4 and kept == 0 {
+            _block(d, tokens, t, src, start, i, final and i == n)
+            t := 0
+            start := i
+            if i == n { break }
+        }
+    }
+    d.seen := whole > begin ? whole : begin
+    if start == n and n > begin { return none }
+    if kept > 0 {
+        alloc token := kept << 16 | kept_back
+        tokens[t] := token & 255
+        tokens[t + 1] := token >> 8 & 255
+        tokens[t + 2] := token >> 16 & 255
+        tokens[t + 3] := token >> 24 & 255
+        t += 4
+    }
+    return _block(d, tokens, t, src, start, n, final)
+}
+
+# Write a block with the first `t` bytes of `tokens`. src[from:to] is the same as plain bytes, in
+# case that is shorter.
+proc _block(d: Packing, tokens: Bytes, t: Int, src: Bytes, from: Int, to: Int, last: Bool) {
+    alloc often := list_repeat(0, 286)
+    alloc far := list_repeat(0, 30)
+    alloc length_code := _length_code
+    alloc back_code := _back_code
+    often[256] := 1
+    alloc i := 0
+    loop i < t {
+        alloc v := tokens[i] | tokens[i + 1] << 8 | tokens[i + 2] << 16 | tokens[i + 3] << 24
+        i += 4
+        if v < 256 { often[v] += 1 } else {
+            often[257 + length_code[v >> 16]] += 1
+            alloc b := (v & 0xFFFF) - 1
+            far[back_code[b < 256 ? b : 256 + (b >> 7)]] += 1
+        }
+    }
+    alloc extra := 0
+    for l, more in _LENGTH_MORE { extra += often[257 + l] * more }
+    for k, more in _BACK_MORE { extra += far[k] * more }
+    alloc a := codes.lengths(often, 15)
+    alloc b := codes.lengths(far, 15)
+    alloc na := 286
+    loop na > 257 and a[na - 1] == 0 { na -= 1 }
+    alloc nb := 30
+    loop nb > 1 and b[nb - 1] == 0 { nb -= 1 }
+    # The lengths of both are packed as well: 16 is "the last again, 3 to 6
+    # times", 17 and 18 are 3 to 10 and 11 to 138 zeros. Each is
+    # symbol | extra bits << 8 | how many of them << 16.
+    alloc both := [*a[0:na], *b[0:nb]]
+    alloc packed := []
+    i := 0
+    loop i < length(both) {
+        alloc v := both[i]
+        alloc n := 1
+        loop i + n < length(both) and both[i + n] == v { n += 1 }
+        i += n
+        if v == 0 {
+            loop n >= 3 {
+                alloc m := n > 138 ? 138 : n
+                append(packed, m >= 11 ? 18 | m - 11 << 8 | 7 << 16 : 17 | m - 3 << 8 | 3 << 16)
+                n -= m
+            }
+        } else {
+            append(packed, v)
+            n -= 1
+            loop n >= 3 {
+                alloc m := n > 6 ? 6 : n
+                append(packed, 16 | m - 3 << 8 | 2 << 16)
+                n -= m
+            }
+        }
+        for rest in 0..n { append(packed, v) }
+    }
+    alloc uses := list_repeat(0, 19)
+    for p in packed { uses[p & 255] += 1 }
+    alloc c := codes.lengths(uses, 7)
+    alloc nc := 19
+    loop nc > 4 and c[_ORDER[nc - 1]] == 0 { nc -= 1 }
+
+    alloc size := 17 + nc * 3 + extra
+    for p in packed { size += c[p & 255] + (p >> 16) }
+    # a short block does better with the codes that everybody knows
+    alloc known := 3 + extra
+    for s, times in often {
+        size += times * a[s]
+        known += times * _KNOWN[s]
+    }
+    for s, times in far {
+        size += times * b[s]
+        known += times * 5
+    }
+    if (known < size ? known : size) >= (to - from) * 8 + ((to - from) // 65535 + 1) * 40 { return d.stored(src, from, to, last) }
+    d.space((known < size ? known : size) // 8 + 32)
+    if known <= size {
+        d.put((last ? 1 : 0) | 2, 3)
+        a := _KNOWN
+        b := _KNOWN_BACK
+    } else {
+        d.put((last ? 1 : 0) | 4, 3)
+        d.put((na - 257) | ((nb - 1) << 5) | ((nc - 4) << 10), 14)
+        for o in _ORDER[0:nc] { d.put(c[o], 3) }
+        alloc cc := codes.codes(c)
+        for p in packed {
+            alloc s := p & 255
+            d.put(cc[s] | (p >> 8 & 255) << c[s], c[s] + (p >> 16))
+        }
+    }
+    return _tokens(d, tokens, t, codes.codes(a), a, codes.codes(b), b)
+}
+
+# The symbols of a block, whose codes are ca, with a bits each, and cb with b.
+proc _tokens(d: Packing, tokens: Bytes, t: Int, ca: [Int], a: [Int], cb: [Int], b: [Int]) {
+    # What each byte and each length is written as: bits | how many << 24
+    alloc short := list_repeat(0, 259 + 256)
+    for s in 0..256 { short[s] := ca[s] | a[s] << 24 }
+    for run in 3..259 {
+        alloc l := _length_code[run]
+        alloc w := a[257 + l]
+        short[256 + run] := ca[257 + l] | run - _LENGTH_BASE[l] << w | w + _LENGTH_MORE[l] << 24
+    }
+    alloc back_code := _back_code
+    alloc back_base := _BACK_BASE
+    alloc back_more := _BACK_MORE
+    alloc out: Bytes := d.out
+    alloc at: Int := d.at
+    alloc held: Int := d.held
+    alloc have: Int := d.have
+    alloc i := 0
+    loop i < t {
+        alloc v := tokens[i] | tokens[i + 1] << 8 | tokens[i + 2] << 16 | tokens[i + 3] << 24
+        i += 4
+        if v < 256 {
+            alloc e := short[v]
+            held |= (e & 0xFFFFFF) << have
+            have += e >> 24
+        } else {
+            alloc e := short[256 + (v >> 16)]
+            held |= (e & 0xFFFFFF) << have
+            have += e >> 24
+            alloc back := (v & 0xFFFF) - 1
+            alloc k := back_code[back < 256 ? back : 256 + (back >> 7)]
+            held |= cb[k] << have
+            have += b[k]
+            held |= back + 1 - back_base[k] << have
+            have += back_more[k]
+        }
+        # with 15 bits left there is room for the 48 of the longest
+        if have > 15 {
+            out[at] := held & 255
+            out[at + 1] := held >> 8 & 255
+            out[at + 2] := held >> 16 & 255
+            out[at + 3] := held >> 24 & 255
+            out[at + 4] := held >> 32 & 255
+            out[at + 5] := held >> 40 & 255
+            out[at + 6] := held >> 48 & 255
+            out[at + 7] := held >> 56 & 255
+            alloc whole := have >> 3
+            at += whole
+            held >>= whole << 3
+            have &= 7
+        }
+    }
+    d.at := at
+    d.held := held
+    d.have := have
+    return d.put(ca[256], a[256])
+}
+
+# How many places a level stands for. `name` is what the error begins with.
+proc places(level: Int, name: String): Int {
+    if level < 1 or level > 9 { raise("ValueError", f"{name}: the level is a number from 1 to 9") }
+    return LEVELS[level]
+}
+
+# How many bytes the Packers of std/ collect before they write them, when nobody calls flush().
+alloc PIECE := 262_144
+
+# A Packer of std/ keeps this.
+proc in_pieces(places: Int, reach: Int, piece: Int): pieces.Pieces { return pieces.Pieces(Packing(places, reach), _FAR, piece) }
+
+# The bytes as a deflate stream in `d`, which may have something in front.
+proc all(d: Packing, src: Bytes) {
+    d.write(src, 0, length(src), true)
+    return d.align()
+}

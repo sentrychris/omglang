@@ -465,8 +465,14 @@ proc mac_epoll_pwait(ep, events, most, ms, mask, size) {
     __poke64(time + 8, ms % 1000 * 1000000)
     alloc n := mac_int(__ccall(__import("kevent"), ep, 0, 0, mac_kevents, most, ms < 0 ? 0 : time, 0))
     alloc i := 0
+    alloc out := 0
     loop i < n {
         alloc from := mac_kevents + i * KEVENT
+        i := i + 1
+        if __peek16(from + 8) == USER_KEVENT {
+            rt_errand_back(__peek64(from))
+            continue
+        }
         alloc over := (__peek16(from + 10) & 0x8000) != 0            # EV_EOF
         alloc what := 0
         if (__peek16(from + 8) & 1) != 0 {                           # -1, EVFILT_READ, is odd
@@ -474,11 +480,63 @@ proc mac_epoll_pwait(ep, events, most, ms, mask, size) {
         } else {
             what := over ? 0x14 : 4                                  # EPOLLOUT, EPOLLHUP
         }
-        __poke32(events + i * EP_EVENT, what)
-        __poke64(events + i * EP_EVENT + EP_DATA, __peek64(from))
-        i := i + 1
+        __poke32(events + out * EP_EVENT, what)
+        __poke64(events + out * EP_EVENT + EP_DATA, __peek64(from))
+        out := out + 1
     }
-    return n
+    return n < 0 ? n : out
+}
+
+# A thread with an Errand (coroutines.omg). When it is back it makes its own entry in the kqueue
+# speak up: EVFILT_USER, whose number is that of the Errand.
+alloc USER_KEVENT := 0xFFF6    # -10 in 16 bits
+
+proc mac_errand_out(e) {
+    e := Errand(e)
+    if os_ep_there() == 0 { return 0 }
+    e.queue := os_ep
+    alloc m := rt_alloc(KEVENT + 16)
+    __memset(m, 0, KEVENT + 16)
+    __poke64(m, e)
+    __poke16(m + 8, USER_KEVENT)
+    __poke16(m + 10, 0x11)             # EV_ADD | EV_ONESHOT
+    alloc r := mac_int(__ccall(__import("kevent"), os_ep, m, 1, 0, 0, 0, 0))
+    if r == 0 {
+        # No signal is for that thread. SIG_SETMASK is 3, and a set has 32 bits.
+        __poke32(m + 8, 0xFFFFFFFF)
+        __ccall(__import("pthread_sigmask"), 3, m + 8, m + 12, 0, 0, 0, 0)
+        r := __ccall(__import("pthread_create"), m, 0, __sym("errand"), e, 0, 0, 0)
+        r := (r << 32) >> 32
+        __ccall(__import("pthread_sigmask"), 3, m + 12, 0, 0, 0, 0, 0)
+        if r == 0 {
+            __ccall(__import("pthread_detach"), __peek64(m), 0, 0, 0, 0, 0, 0)
+        } else {
+            __memset(m, 0, KEVENT)
+            __poke64(m, e)
+            __poke16(m + 8, USER_KEVENT)
+            __poke16(m + 10, 2)        # EV_DELETE
+            __ccall(__import("kevent"), os_ep, m, 1, 0, 0, 0, 0)
+        }
+    }
+    rt_free(m, KEVENT + 16)
+    return r == 0
+}
+
+# The thread, by way of gen_signal_stub in native-x64.omg. All that it may touch is the Errand.
+proc os_errand(p) {
+    alloc e := Errand(p)
+    alloc r := __ccall(__import("getaddrinfo"), e.name, e.service, e.hints, p + Errand.list, 0, 0, 0)
+    e.said := (r << 32) >> 32
+    # A struct kevent. The Errand has nothing more to be asked for, so it is made there.
+    alloc m := e.hints
+    __poke64(m, p)
+    __poke16(m + 8, USER_KEVENT)
+    __poke16(m + 10, 0)
+    __poke32(m + 12, 0x01000000)       # NOTE_TRIGGER
+    __poke64(m + 16, 0)
+    __poke64(m + 24, 0)
+    __ccall(__import("kevent"), e.queue, m, 1, 0, 0, 0, 0)
+    return 0
 }
 
 # 256 bytes at once are the most.
@@ -769,7 +827,13 @@ proc mac_socketpair(family, kind, protocol, both) {
 }
 
 # A connection has what its listener was set to, not to wait among it.
+#
+# When a program has as many files open as it may, macOS takes the connection out of the queue, hangs up, and
+# then says so. Others leave it there for later. So this asks first if there is room for one.
 proc mac_accept4(s, from, size, flags) {
+    alloc room := mac_fcntl(s, F_DUPFD_CLOEXEC, 0)
+    if room < 0 { return room }
+    mac_close(room)
     alloc r := mac_int(__ccall(__import("accept"), s, 0, 0, 0, 0, 0, 0))
     if r >= 0 { mac_fcntl(r, 4, 0) }                                 # F_SETFL
     return mac_socket_ready(r, flags)
@@ -892,27 +956,30 @@ proc mac_getsockopt(s, level, name, out, size) {
 # The addresses of one family that the system knows for a name, wherever it has
 # them from: see os_dns_lookup.
 proc mac_dns_lookup(host, family, port) {
-    alloc hints := rt_alloc(64)
-    __memset(hints, 0, 64)
-    __poke32(hints + 4, family == 10 ? 30 : family)
-    __poke32(hints + 8, 1)                                           # SOCK_STREAM: each address once
-    alloc r := __ccall(__import("getaddrinfo"), host + S_DATA, 0, hints, hints + 48, 0, 0, 0)
-    r := (r << 32) >> 32
+    alloc e := Errand(rt_errand_new(host, 0))
+    alloc theirs := family == 10 ? 30 : family
+    __poke32(e.hints + 4, theirs)
+    __poke32(e.hints + 8, 1)                                         # SOCK_STREAM: each address once
+    alloc back := rt_co_task == 0 ? 0 : __icall1(rt_co_errand, e)
+    if back < 0 {
+        os_no_host := E_STOPPED
+        return DNS_NONE
+    }
+    if back == 0 { e.said := (__ccall(__import("getaddrinfo"), e.name, 0, e.hints, e + Errand.list, 0, 0, 0) << 32) >> 32 }
+    alloc r := e.said
     alloc found := 0
     if r == 0 {
-        alloc first := __peek64(hints + 48)
-        alloc info := first
+        alloc info := e.list
         loop info != 0 {
             alloc sa := __peek64(info + 32)
-            if __peek32(info + 4) == __peek32(hints + 4) and sa != 0 {
+            if __peek32(info + 4) == theirs and sa != 0 {
                 # The number of the network card is behind the address of IPv6.
                 found := found + os_addr_add(family, sa + (family == 10 ? 8 : 4), port)
             }
             info := __peek64(info + 40)
         }
-        __ccall(__import("freeaddrinfo"), first, 0, 0, 0, 0, 0, 0)
     }
-    rt_free(hints, 64)
+    rt_errand_drop(e)
     if found { return DNS_FOUND }
     if r != 0 and mac_confined {
         os_no_host := EPERM              # it says that there is no such name
@@ -920,6 +987,8 @@ proc mac_dns_lookup(host, family, port) {
     }
     return r == 0 or r == 8 or r == 7 ? DNS_NONE : DNS_NO_ANSWER     # EAI_NONAME, EAI_NODATA
 }
+
+proc mac_addresses_over(list) { return __ccall(__import("freeaddrinfo"), list, 0, 0, 0, 0, 0, 0) }
 
 # --- libraries ---------------------------------------------------------------------------
 
@@ -929,6 +998,123 @@ proc mac_library(which, a, b) {
     if which == LIBC_DLCLOSE { return __ccall(__import("dlclose"), a, 0, 0, 0, 0, 0, 0) }
     if which == LIBC_DLERROR { return __ccall(__import("dlerror"), 0, 0, 0, 0, 0, 0, 0) }
     return __ccall(__import("exit"), a, 0, 0, 0, 0, 0, 0)
+}
+
+# --- the certificates of the system ---------------------------------------------------------
+#
+# What the person and the administrator have set for certificates. A setting is a dict of
+# the system (CFDictionary); Security.framework is loaded when it is asked for.
+
+alloc MAC_CERT_SAYS_NOTHING := 0
+alloc MAC_CERT_TRUSTED := 1
+alloc MAC_CERT_REFUSED := 3
+
+proc mac_authorities(trusted, refused) {
+    if mac_library(LIBC_DLOPEN, "/System/Library/Frameworks/Security.framework/Security" + S_DATA, 2) == 0 { return 0 - ENOENT }
+    alloc pool := mac_cf("objc_autoreleasePoolPush", 0, 0, 0, 0)
+    alloc cell := rt_alloc(16)
+    alloc code := 0
+    alloc domain := 0                    # of the person, then of the administrator
+    loop domain < 2 {
+        __poke64(cell, 0)
+        alloc r := mac_cf("SecTrustSettingsCopyCertificates", domain, cell, 0, 0) & 0xFFFFFFFF
+        alloc certs := __peek64(cell)
+        if r == 0 and certs != 0 {
+            alloc n := mac_cf("CFArrayGetCount", certs, 0, 0, 0)
+            alloc i := 0
+            loop i < n {
+                alloc cert := mac_cf("CFArrayGetValueAtIndex", certs, i, 0, 0)
+                alloc says := mac_cert_says(cert, 0, cell)
+                if domain == 1 {
+                    # The person's word goes first, and has been counted.
+                    says := says != MAC_CERT_SAYS_NOTHING ? MAC_CERT_SAYS_NOTHING : mac_cert_says(cert, 1, cell)
+                }
+                if says != MAC_CERT_SAYS_NOTHING { mac_add_cert(says == MAC_CERT_TRUSTED ? trusted : refused, cert) }
+                i := i + 1
+            }
+        } elif r != 0 and r != 0xFFFF9D51 {               # errSecNoTrustSettings: nobody has set anything
+            code := 0 - EIO
+        }
+        if certs != 0 { mac_cf("CFRelease", certs, 0, 0, 0) }
+        domain := domain + 1
+    }
+    rt_free(cell, 16)
+    mac_cf("objc_autoreleasePoolPop", pool, 0, 0, 0)
+    return code
+}
+
+proc mac_cf(name, a, b, c, d) { return __ccall(mac_library(LIBC_DLSYM, 0, name + S_DATA), a, b, c, d, 0, 0, 0) }
+
+proc mac_add_cert(list, cert) {
+    alloc data := mac_cf("SecCertificateCopyData", cert, 0, 0, 0)
+    if data == 0 { return 0 }
+    rt_list_push(list, T_BYTES, rt_bytes_from(mac_cf("CFDataGetBytePtr", data, 0, 0, 0), mac_cf("CFDataGetLength", data, 0, 0, 0)))
+    mac_cf("CFRelease", data, 0, 0, 0)
+    return 0
+}
+
+# What the settings of a domain say about a certificate, for servers of TLS: the first of
+# them that says anything.
+proc mac_cert_says(cert, domain, cell) {
+    __poke64(cell, 0)
+    alloc r := mac_cf("SecTrustSettingsCopyTrustSettings", cert, domain, cell, 0) & 0xFFFFFFFF
+    alloc settings := __peek64(cell)
+    if r != 0 or settings == 0 { return MAC_CERT_SAYS_NOTHING }
+    alloc own := mac_signs_itself(cert)
+    alloc n := mac_cf("CFArrayGetCount", settings, 0, 0, 0)
+    # No setting at all is "always trust this certificate".
+    alloc says := n == 0 and own ? MAC_CERT_TRUSTED : MAC_CERT_SAYS_NOTHING
+    alloc i := 0
+    loop i < n and says == MAC_CERT_SAYS_NOTHING {
+        says := mac_setting_says(mac_cf("CFArrayGetValueAtIndex", settings, i, 0, 0), own, cell)
+        i := i + 1
+    }
+    mac_cf("CFRelease", settings, 0, 0, 0)
+    return says
+}
+
+# Whether who signed the certificate has the same name as whom it is for.
+proc mac_signs_itself(cert) {
+    alloc by := mac_cf("SecCertificateCopyNormalizedIssuerSequence", cert, 0, 0, 0)
+    alloc whom := mac_cf("SecCertificateCopyNormalizedSubjectSequence", cert, 0, 0, 0)
+    alloc same := by != 0 and whom != 0 and (mac_cf("CFEqual", by, whom, 0, 0) & 255) != 0
+    if by != 0 { mac_cf("CFRelease", by, 0, 0, 0) }
+    if whom != 0 { mac_cf("CFRelease", whom, 0, 0, 0) }
+    return same
+}
+
+# What a CFDictionary has for a key, or 0.
+proc mac_cf_field(dict, name) {
+    alloc key := mac_cf("CFStringCreateWithCString", 0, name + S_DATA, 0x08000100, 0)     # UTF-8
+    alloc value := mac_cf("CFDictionaryGetValue", dict, key, 0, 0)
+    mac_cf("CFRelease", key, 0, 0, 0)
+    return value
+}
+
+proc mac_setting_says(setting, own, cell) {
+    # For one program or one name of a server only: that is no answer for all.
+    if mac_cf_field(setting, "kSecTrustSettingsApplication") != 0 { return MAC_CERT_SAYS_NOTHING }
+    if mac_cf_field(setting, "kSecTrustSettingsPolicyString") != 0 { return MAC_CERT_SAYS_NOTHING }
+    alloc policy := mac_cf_field(setting, "kSecTrustSettingsPolicy")
+    if policy != 0 {
+        alloc about := mac_cf("SecPolicyCopyProperties", policy, 0, 0, 0)
+        if about == 0 { return MAC_CERT_SAYS_NOTHING }
+        alloc oid := mac_cf("CFDictionaryGetValue", about, __peek64(mac_library(LIBC_DLSYM, 0, "kSecPolicyOid" + S_DATA)), 0, 0)
+        alloc tls := __peek64(mac_library(LIBC_DLSYM, 0, "kSecPolicyAppleSSL" + S_DATA))
+        alloc same := oid != 0 and (mac_cf("CFEqual", oid, tls, 0, 0) & 255) != 0
+        mac_cf("CFRelease", about, 0, 0, 0)
+        if not same { return MAC_CERT_SAYS_NOTHING }
+    }
+    alloc result := 1                                         # what it means when it is not there
+    alloc number := mac_cf_field(setting, "kSecTrustSettingsResult")
+    if number != 0 {
+        __poke64(cell, 0)
+        mac_cf("CFNumberGetValue", number, 3, cell, 0)       # kCFNumberSInt32Type
+        result := __peek32(cell)
+    }
+    if result == 3 { return MAC_CERT_REFUSED }
+    if result == 2 or (result == 1 and own) { return MAC_CERT_TRUSTED }     # as a root; a root
+    return MAC_CERT_SAYS_NOTHING
 }
 
 # A program is never made in memory alone (os_exec_image): there is no need.
