@@ -1,0 +1,641 @@
+;;;omg
+
+# std/postgres.omg: databases on a PostgreSQL server.
+#
+#     # (not run)
+#     import "std/postgres" as postgres
+#
+#     alloc db := postgres.connect("postgres://ada:secret@db.example.org/shop")
+#     db.run("CREATE TABLE orders (id serial PRIMARY KEY, name text, total float8)")
+#     db.run("INSERT INTO orders (name, total) VALUES ($1, $2)", ["Ada", 12.5])    # 1
+#     db.query("SELECT name, total FROM orders WHERE total > $1", [10])    # [{name: "Ada", total: 12.5}]
+#     db.close()
+#
+# The calls are those of `std/sqlite`. What a program must know of SQL is not explained here:
+# https://www.postgresql.org/docs/current/sql.html does that.
+#
+# Values never stand in the text of a statement, where a value from somebody else could become a part of
+# it. They go beside it, in a list: the first one for `$1`, the second one for `$2`. There have to be exactly as
+# many as the statement wants. The server finds out which type each place has. Where it cannot,
+# the statement says so: `$1::int`.
+#
+# | PostgreSQL | OMG |
+# | --- | --- |
+# | smallint, integer, bigint | Int |
+# | numeric | Decimal of `std/decimal`: exactly the number that is there. NaN and Infinity are the Float |
+# | real, double precision | Float |
+# | boolean | Bool |
+# | text, varchar, char | String |
+# | bytea | Bytes. A String is a TypeError |
+# | json, jsonb | what `json.parse` makes of it. There a Dict and a List become JSON, and a String is JSON already |
+# | a list of these, such as `int[]` | List |
+# | NULL | `none` |
+# | everything else: date, timestamptz, uuid, ... | the String that PostgreSQL writes, and one that it can read |
+#
+# A cast gives the text of anything: `SELECT price::text`, `SELECT settings::text`. A list makes `IN` for as many values
+# as there are: `WHERE id = ANY($1)`.
+#
+# An error from the server has one of these kinds, and `db.last_error` tells more about it, such as the name
+# of the rule that was broken:
+#
+# | Kind | |
+# | --- | --- |
+# | `DatabaseError.Constraint` | a rule of the database was broken: UNIQUE, NOT NULL, CHECK, a foreign key |
+# | `DatabaseError.Busy` | the same transaction can be tried again: two were in each other's way, or no connection was free in time |
+# | `DatabaseError.Timeout` | the statement took longer than `timeout_ms` |
+# | `DatabaseError.Denied` | a wrong password, or something that this user may not do |
+# | `DatabaseError` alone | everything else, such as wrong SQL or no such table |
+# | `NetError` | the server cannot be reached, or went away in the middle of something. The next statement connects again |
+#
+# What a program itself does wrong is a ValueError or a TypeError.
+#
+# ## In a server
+#
+# In a program with tasks (`std/tasks`, the handlers of `std/http`) all of them use the same database:
+#
+#     # (not run)
+#     alloc db := postgres.connect("postgres://shop@db.example.org/shop", {connections: 20})
+#     app.post("/pay/:id", proc(req) {
+#         db.transaction(proc() {
+#             db.run("UPDATE accounts SET cents = cents - $1 WHERE id = $2", [500, req.params.id])
+#             db.run("INSERT INTO payments (account, cents) VALUES ($1, 500)", [req.params.id])
+#         })
+#         return http.text(200, "paid")
+#     })
+#
+# Behind it are several connections to the server, `connections` at most. Each statement takes one that is free, or
+# makes one, or waits. A transaction keeps its connection until it ends, and what its task does with the database
+# meanwhile belongs to it, also in the tasks of groups that it opens. An `each` keeps its connection too, so ten slow downloads
+# are ten connections.
+#
+# So what a statement sets for its connection only, such as SET and temporary tables, the next one may not find, unless both
+# are in one transaction. For settings there is the option `settings`. In a program without tasks it is always the same connection.
+#
+# When a task is cancelled, or `tasks.within` gives up, the server is told to stop the statement, and its transaction is undone. A
+# connection that broke while nobody used it is replaced without a word. One that breaks in the middle of a statement is a
+# NetError, and only the server knows whether the statement was done.
+#
+# A copy of the program (fork, `std/workers`) makes connections of its own. As JavaScript there are none at all.
+#
+# ## Encrypted connections
+#
+# To another computer everything is encrypted with `std/tls`, and the certificate of the server has to be good and for
+# this name. `sslmode=require`, `verify-ca` and `verify-full` in an address all mean this. For a server that made its certificate
+# itself give the authority with `sslrootcert=FILE`. `sslmode=disable` does without: then everybody on the way can read and change
+# what is said. On this computer nothing is encrypted unless the address says so.
+
+import "decimal.omg" as decimal
+import "dict.omg" as dict
+import "postgres/connection.omg" as connection
+import "postgres/wire.omg" as wire
+import "tasks.omg" as tasks
+import "url.omg" as url
+
+# In a program with tasks a connection that nobody has used for so long is closed.
+alloc _UNUSED := 300_000
+
+alloc _databases := 0                   # so many there were
+
+# --- Connecting ----------------------------------------------------------------------------------
+
+# Connect to a database. `where` is an address as everywhere with PostgreSQL:
+#
+#     postgres://USER:PASSWORD@HOST:PORT/DATABASE?NAME=VALUE&...
+#
+# HOST is "localhost" if left out, PORT 5432, USER who runs the program, and DATABASE as USER. Signs such as `@` and `/` in the
+# password are written as `%40` and `%2F`. For a socket that is a file, `?host=` names its folder:
+# `postgres:///shop?host=/var/run/postgresql`.
+#
+# Behind the `?` there can be `sslmode`, `sslrootcert`, `sslcert`, `sslkey`, `channel_binding`, `application_name`,
+# `connect_timeout` (seconds), and every setting of the server, such as `search_path`.
+#
+# | Option | |
+# | --- | --- |
+# | `user`, `password`, `host`, `port`, `database` | go before what the address says, so that the password does not have to stand there |
+# | `connections` | how many there may be at once, 10 if left out. Together with those of other programs not more than the server allows, usually 100 |
+# | `connect_ms` | how long connecting may take, and waiting for a free connection: 10000 if left out |
+# | `timeout_ms` | how long the server may work on one statement, before there is a DatabaseError.Timeout. As long as it wants if left out |
+# | `name` | what the server calls this program in its lists and logs |
+# | `settings` | settings of the server for each connection: `{search_path: "shop"}` |
+# | `tls` | `true`: encrypt; `false`: do not; or options of `std/tls` for it, such as `{ca: "own.pem"}` |
+# | `on_notice` | a proc that gets what the server remarks: a dict as `last_error` |
+# | `connect` | a proc(host, port) that gives a connection, in place of `net.connect`: through a tunnel, or for a test |
+#
+#     postgres.connect("postgres://localhost:1/shop")  # NetError.Refused
+#     postgres.connect("mysql://localhost/shop")  # ValueError
+proc connect(where: String, options: Dict := {}): Database { return Database(where, options) }
+
+# A name of a table, a column or an index as SQL writes it, whatever is in it. Values do not need this: they go
+# beside the statement.
+#
+#     postgres.quote_name("order")               # "\"order\""
+proc quote_name(name: String): String { return wire.quote_name(name) }
+
+# Where to go and as whom, from the address and the options.
+proc _place(where: String, options: Dict): Dict {
+    alloc o := dict.options(options, {
+        user: "", password: "", host: "", port: 0, database: "", timeout_ms: none, connect_ms: 10000, name: "", settings: {},
+        connections: 10, tls: none, on_notice: none, connect: none
+        }, "postgres.connect")
+    alloc parts := url.parse(where)
+    if not parts.scheme in ["postgres", "postgresql"] { _wrong("the address has to begin with postgres://") }
+    alloc settings := {}
+    alloc user := parts.userinfo
+    alloc password := ""
+    alloc colon := str_find(user, ":")
+    if colon >= 0 {
+        password := url.decode_component(user[colon + 1:])
+        user := user[:colon]
+    }
+    alloc host := parts.host
+    if host[:1] == "[" { host := host[1:length(host) - 1] }
+    alloc found := {user: url.decode_component(user), password: password, host: url.decode_component(host), port: parts.port ?? 5432, database: url.decode_component(parts.path[1:]), name: "", connect_ms: o.connect_ms, tied: "prefer"}
+    alloc secret := none                # none: as usual
+    alloc about := {}                   # for std/tls
+    for [name, value] in url.parse_query_pairs(parts.query) {
+        if name == "sslmode" {
+            alloc modes := {disable: false, allow: none, prefer: none, require: true, "verify-ca": true, "verify-full": true}
+            if not has_key(modes, value) { _wrong(f"there is no sslmode '{value}'") }
+            secret := modes[value]
+        } elif name == "sslrootcert" { if value != "system" { about.ca := value } }
+        elif name == "sslcert" { about.cert := value }
+        elif name == "sslkey" { about.key := value }
+        elif name == "channel_binding" {
+            if not value in ["disable", "prefer", "require"] { _wrong(f"there is no channel_binding '{value}'") }
+            found.tied := value
+        } elif name in _NOT_HERE { _wrong(f"{name} is not possible here") }
+        elif name == "dbname" { found.database := value }
+        elif name == "application_name" { found.name := value }
+        elif name == "connect_timeout" { found.connect_ms := (value == "0" ? 1000000 : _number(value, name)) * 1000 }
+        elif name == "port" { found.port := _number(value, name) }
+        elif name in ["host", "user", "password"] { found[name] := value }
+        else { settings[name] := value }
+    }
+    for name in ["user", "password", "host", "port", "database", "name"] { if o[name] != "" and o[name] != 0 { found[name] := o[name] } }
+    if type_of(o.tls) == 6 {
+        about := {**about, **o.tls}
+        secret := true
+    } elif o.tls != none { secret := o.tls }
+    for [name, value] in [["connections", o.connections], ["connect_ms", found.connect_ms]] {
+        if type_of(value) != 2 or value < 1 { _wrong(f"{name} is a number above 0") }
+    }
+    found.connections := o.connections
+    if found.host == "" { found.host := "localhost" }
+    if found.user == "" { found.user := env_get("USER") ?? env_get("USERNAME") ?? "" }
+    if found.user == "" { _wrong("the address does not say which user it is for") }
+    if found.database == "" { found.database := found.user }
+    for name, value in o.settings { settings[name] := "" + value }
+    if o.timeout_ms != none {
+        if type_of(o.timeout_ms) != 2 or o.timeout_ms < 1 { _wrong("timeout_ms is a number above 0") }
+        settings["statement_timeout"] := "" + o.timeout_ms
+    }
+    found.settings := settings
+    found.timeout_ms := o.timeout_ms
+    found.on_notice := o.on_notice
+    found.connect := o.connect
+    # Nobody else can listen there.
+    found.near := found.host[:1] == "/" or found.host == "localhost" or found.host == "::1" or found.host[:4] == "127."
+    found.tls := (secret == none ? not found.near : secret) ? about : none
+    if found.tls != none and found.host[:1] == "/" { _wrong("a socket that is a file cannot be encrypted") }
+    return found
+}
+
+proc _wrong(what: String) { raise("ValueError", "postgres.connect: " + what) }
+
+# What other programs know in addresses and this one does not. As a setting of the server it would be an error that nobody
+# understands.
+alloc _NOT_HERE := ["sslnegotiation", "sslcrl", "sslcrldir", "sslpassword", "sslcertmode", "requirepeer", "require_auth", "gssencmode", "krbsrvname", "service", "passfile", "hostaddr", "target_session_attrs", "load_balance_hosts"]
+
+proc _number(value: String, name: String): Int {
+    try { return int(value) } except _: ValueError { _wrong(f"{name} has to be a number") }
+}
+
+# --- A database ----------------------------------------------------------------------------------------
+
+# An open database, from `connect`. Its fields:
+#
+# | Field | |
+# | --- | --- |
+# | `last_error` | what the server said when the last error happened, or `none`: `{code, name, message, detail, hint, schema, table, column, columns, constraint, sql, place}`. What it did not say is `none`. `code` is one of https://www.postgresql.org/docs/current/errcodes-appendix.html |
+# | `version` | of the server, such as "16.4" |
+# | `user`, `database` | as whom and where |
+class Database {
+    proc init(where: String, options: Dict := {}) {
+        alloc place := _place(where, options)
+        _databases += 1
+        self.user := place.user
+        self.database := place.database
+        self.last_error := none
+        self._place := place
+        self._key := f"std/postgres {_databases}"       # says which connection a task has, for tasks.value_of
+        self._pid := getpid()
+        self._closed := false
+        self._all := []                 # all connections
+        self._free := []                # those that nobody uses, the one that was used last at the end
+        self._many := 0                 # so many there are, with those that are being made
+        self._line := []                # who waits for one: {told, has, one}
+        self._ears := none              # the connection that hears notifications
+        self._channels := []
+        self._changed := 0
+        # A wrong address or password should be known here.
+        alloc one := _borrow(self)
+        self.version := one.version
+        _put_back(self, one)
+    }
+
+    # All rows that a statement gives, each a dict with the names of the columns as its keys.
+    #
+    #     # (not run)
+    #     db.query("SELECT id, name FROM users WHERE age > $1", [30])    # [{id: 7, name: "Ada"}]
+    #
+    # When two columns have one name, the first has it as its key and the next ones are "id:1", "id:2". `rows` does without
+    # names.
+    #
+    # All rows are in memory at once. `each` has some after the others.
+    proc query(sql: String, values: List := []): [Dict] {
+        return _use(self, proc(c) { return c.rows(sql, values, false) })
+    }
+
+    # As `query`, but each row is a list with the values in the order of the columns.
+    proc rows(sql: String, values: List := []): [List] {
+        return _use(self, proc(c) { return c.rows(sql, values, true) })
+    }
+
+    # The first row, or `none` when there is none. The server sends the others as well: `LIMIT 1` spares it the work.
+    proc one(sql: String, values: List := []): Dict? {
+        return _use(self, proc(c) { return c.first(sql, values, false) })
+    }
+
+    # The first column of the first row, or `none` when there is no row.
+    #
+    #     # (not run)
+    #     db.value("SELECT count(*) FROM users")    # 3
+    proc value(sql: String, values: List := []) {
+        return _use(self, proc(c) { return c.first(sql, values, true) })
+    }
+
+    # Call `work` with one row after the other, each a dict as from `query`. The rows come in parts of about 1 MB, so
+    # there can be more of them than the memory holds. An error in `work` ends it, and goes on.
+    #
+    # `work` can use the database. In a `transaction` that costs nothing; without one, the first other
+    # statement makes this read all the rows that are left into the memory.
+    #
+    #     # (not run)
+    #     db.each("SELECT name FROM users", [], proc(row) { emit row.name })
+    proc each(sql: String, values: List, work: Proc | Dict) {
+        _keep(self, proc(c) { return c.each(sql, values, work) })
+        return none
+    }
+
+    # Run a statement, and return how many rows an INSERT, UPDATE, DELETE or MERGE has changed. For every other
+    # statement it is 0. The number of a row that is new comes with `RETURNING`:
+    #
+    #     # (not run)
+    #     db.run("UPDATE users SET age = $1 WHERE id = $2", [37, 7])    # 1
+    #     db.value("INSERT INTO users (name) VALUES ($1) RETURNING id", ["Bob"])    # 8
+    #
+    # Every statement by itself is a transaction, and the disk of the server has to have it before this
+    # returns. Many of them are much faster in one `transaction`, and still faster with `insert`.
+    proc run(sql: String, values: List := []): Int {
+        return _use(self, proc(c) { return c.run(sql, values) })
+    }
+
+    # Run several statements that stand behind each other, with `;` between them. They have no values. All of
+    # them are one transaction: after an error nothing of them is done, unless the text has a BEGIN and COMMIT of its own.
+    proc script(sql: String) {
+        _use(self, proc(c) { return c.script(sql) })
+        return none
+    }
+
+    # Put many rows into a table at once, and return how many. `columns` says which columns the values of a row are
+    # for, in this order. Either all of them are in the table afterwards or none.
+    #
+    #     # (not run)
+    #     db.insert("orders", ["name", "total"], [["Ada", 12.5], ["Bob", none]])    # 2
+    #
+    # This is the fastest way (COPY). `rows` can be anything that `for` goes through. The table can be `["shop", "orders"]`, with its
+    # schema.
+    proc insert(table: String | [String], columns: [String], rows): Int {
+        return _use(self, proc(c) { return c.insert(table, columns, rows) })
+    }
+
+    # Send what `source` has to a `COPY ... FROM STDIN`, in the form that the statement names, and return how many rows it
+    # were. `source` is anything with `read(most)`, such as an `io.Reader`, or Bytes.
+    #
+    #     # (not run)
+    #     db.copy_in("COPY orders FROM STDIN WITH (FORMAT csv, HEADER)", io.Reader("orders.csv"))    # 5000
+    proc copy_in(sql: String, source: Dict | Bytes): Int {
+        return _use(self, proc(c) { return c.copy_in(sql, source) })
+    }
+
+    # Write what a `COPY ... TO STDOUT` gives to `target`, anything with `write(bytes)`, such as an `io.Writer`, and return how
+    # many rows it were.
+    #
+    #     # (not run)
+    #     db.copy_out("COPY (SELECT * FROM orders) TO STDOUT WITH (FORMAT csv)", file)    # 5000
+    proc copy_out(sql: String, target: Dict): Int {
+        return _use(self, proc(c) { return c.copy_out(sql, target) })
+    }
+
+    # Do all of `work` or nothing: an error in it undoes what it has done to the database, and goes on. Returns what
+    # `work` returns.
+    #
+    #     # (not run)
+    #     db.transaction(proc() {
+    #         db.run("UPDATE accounts SET money = money - $1 WHERE id = 1", [50])
+    #         db.run("UPDATE accounts SET money = money + $1 WHERE id = 2", [50])
+    #     })
+    #
+    # One in another is a savepoint: an error in the inner one undoes only that, if the outer one catches it. After an error
+    # from the server PostgreSQL does nothing more in a transaction, not even read. So a statement that may fail there
+    # belongs into an inner one:
+    #
+    #     # (not run)
+    #     db.transaction(proc() {
+    #         try { db.transaction(proc() { db.run("INSERT INTO names VALUES ($1)", ["Ada"]) }) } except _: DatabaseError.Constraint { }
+    #         db.run("INSERT INTO visits (name) VALUES ($1)", ["Ada"])
+    #     })
+    #
+    # `kind` is how far it is kept apart from others that run at the same time: "read committed", which is usual,
+    # "repeatable read" or "serializable"; and "read only", which can also stand behind one of them. The last two can end with a
+    # DatabaseError.Busy, and then the whole transaction can be tried again.
+    #
+    # In `work` there must be no BEGIN, COMMIT or ROLLBACK: after one, every statement is a DatabaseError until
+    # `work` has ended.
+    proc transaction(work: Proc | Dict, kind: String := "") {
+        return _keep(self, proc(c) { return c.transaction(work, kind) })
+    }
+
+    # A statement that is used many times, with other values each time. The calls above keep the last statements ready as
+    # well, so this is hardly faster. But when the statement is wrong, the error comes here and not later.
+    #
+    #     # (not run)
+    #     alloc find := db.prepare("SELECT * FROM users WHERE id = $1")
+    #     find.one([7])
+    #     find.one([8])
+    proc prepare(sql: String): Statement {
+        _use(self, proc(c) { return c.columns(sql) })
+        return Statement(self, sql)
+    }
+
+    # How many rows the last statement has changed: what `run` returned.
+    proc changes(): Int {
+        return self._changed
+    }
+
+    # The names of the tables that can be used without naming their schema, sorted.
+    proc tables(): [String] {
+        return [row[0] for row in self.rows("SELECT c.relname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'p') AND pg_catalog.pg_table_is_visible(c.oid) AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND c.relpersistence <> 't' ORDER BY c.relname COLLATE \"C\"")]
+    }
+
+    # The same as `postgres.quote_name`, for code that does not know which kind of database it was given.
+    proc quote_name(name: String): String {
+        return quote_name(name)
+    }
+
+    # Hear what is said in a channel from now on, by `notify` or NOTIFY of any program that uses this database. That is done by
+    # a connection of its own, which counts on the server and not for the option `connections`.
+    proc listen(channel: String) {
+        _open_for(self)
+        if channel in self._channels { return none }
+        append(self._channels, channel)
+        if self._ears != none and self._ears.open() { _to_ears(self, proc(c) { c.alone(proc() { c.script("LISTEN " + quote_name(channel)) }) }) } else { _ears(self) }
+        return none
+    }
+
+    # Hear it no more.
+    proc unlisten(channel: String) {
+        _open_for(self)
+        self._channels := [other for other in self._channels if other != channel]
+        if self._ears != none and self._ears.open() { _to_ears(self, proc(c) { c.alone(proc() { c.script("UNLISTEN " + quote_name(channel)) }) }) }
+        return none
+    }
+
+    # Say something in a channel, at most 7,999 bytes. In a transaction it is heard when that is over, and only if it was
+    # not undone.
+    proc notify(channel: String, text: String := "") {
+        self.value("SELECT pg_notify($1, $2)::text", [channel, text])
+        return none
+    }
+
+    # The next thing that was said in the channels of `listen`: `{channel, text, pid}`, with the number of the
+    # server's process that serves who said it. Waits for `ms` milliseconds at most, or for ever, and returns `none`
+    # when nothing was said.
+    #
+    #     # (not run)
+    #     db.listen("orders")
+    #     loop true { emit db.notification().text }
+    #
+    # When the connection breaks this is a NetError. The next call connects again, and what was said in between
+    # is lost: so look first at the table that it was about.
+    proc notification(ms: Int? := none): Dict? {
+        _open_for(self)
+        alloc until := ms == none ? none : clock_ms() + ms
+        if self._ears == none or not self._ears.open() { _ears(self) }
+        return _to_ears(self, proc(c) { return c.said(until) })
+    }
+
+    # Close all connections. What open transactions have done is undone. Closing twice is fine.
+    proc close() {
+        if self._closed { return none }
+        self._closed := true
+        alloc all := self._all
+        self._all := []
+        self._free := []
+        if self._ears != none { append(all, self._ears) }
+        for one in self._line { one.told.send(true) }
+        for one in all { if getpid() == self._pid { one.close() } else { one.leave() } }
+        return none
+    }
+}
+
+# --- Which connection ------------------------------------------------------------------------------------
+
+proc _open_for(db) {
+    if db._closed { raise("ValueError", "postgres: the database is closed") }
+    if db._pid != getpid() {
+        # A copy of the program: what the original has open is not for this one.
+        for one in db._all { one.leave() }
+        if db._ears != none { db._ears.leave() }
+        db._ears := none
+        db._pid := getpid()
+        db._all := []
+        db._free := []
+        db._line := []
+        db._many := 0
+    }
+}
+
+# Do `work` with a connection: that of the transaction or each() around it, or one that nobody uses.
+proc _use(db, work: Proc) {
+    alloc mine := tasks.value_of(db._key)
+    if mine != none { return _noted(db, mine, proc(c) { return c.alone(proc() { return work(c) }) }) }
+    alloc c := _borrow(db)
+    try {
+        alloc out := _noted(db, c, work)
+        if tasks.current() != none and c.open() and not c.idle() {
+            c.undo()
+            raise("ValueError", "postgres: BEGIN in a task, and others would write into that transaction. transaction() is for this")
+        }
+        return out
+    } finally { _put_back(db, c) }
+}
+
+# The same for what calls procs of the program, which then have this connection as well.
+proc _keep(db, work: Proc) {
+    alloc mine := tasks.value_of(db._key)
+    if mine != none { return _noted(db, mine, work) }
+    alloc c := _borrow(db)
+    try { return tasks.with_value(db._key, c, proc() { return _noted(db, c, work) }) } finally { _put_back(db, c) }
+}
+
+proc _noted(db, c, work: Proc) {
+    if db._closed { raise("ValueError", "postgres: the database is closed") }
+    try {
+        alloc out := work(c)
+        db._changed := c.changes()
+        return out
+    } except _: DatabaseError | NetError {
+        if c.last_error != none { db.last_error := c.last_error }
+        raise()
+    }
+}
+
+# A connection that nobody uses: the last one, so that few of them do all the work when there is little.
+proc _borrow(db): connection.Connection {
+    _open_for(db)
+    loop length(db._free) > 0 {
+        alloc c := list_pop(db._free)
+        if c.alive() { return c }
+        _gone(db, c)
+    }
+    if db._many < db._place.connections {
+        db._many += 1
+        return _new(db)
+    }
+    alloc one := {told: tasks.Channel(1), has: false, c: none}
+    alloc good := false
+    append(db._line, one)
+    try {
+        if tasks.current() != none { try { tasks.within(db._place.connect_ms, proc() { one.told.receive() }) } except _: TimeoutError { } }
+        good := true
+    } finally {
+        db._line := [other for other in db._line if other.told != one.told]
+        # Cancelled just when it was its turn.
+        if not good and one.has {
+            if one.c == none { db._many -= 1 _next(db) } else { _put_back(db, one.c) }
+        }
+    }
+    _open_for(db)
+    if not one.has { raise("DatabaseError.Busy", f"postgres: all {db._place.connections} connections are in use, and none was free within {db._place.connect_ms} ms") }
+    return one.c ?? _new(db)
+}
+
+# It is counted already.
+proc _new(db): connection.Connection {
+    alloc good := false
+    try {
+        alloc c := connection.Connection(db._place, clock_ms() + db._place.connect_ms)
+        append(db._all, c)
+        good := true
+        return c
+    } finally {
+        if not good {
+            db._many -= 1
+            _next(db)
+        }
+    }
+}
+
+proc _gone(db, c) {
+    db._all := [other for other in db._all if other.open()]
+    db._many -= 1
+}
+
+# There is room for one more connection, and the first in the line can make it.
+proc _next(db) {
+    if length(db._line) == 0 or db._many >= db._place.connections { return none }
+    db._many += 1
+    _tell(db, none)
+}
+
+proc _tell(db, c) {
+    alloc one := list_pop(db._line, 0)
+    one.c := c
+    one.has := true
+    one.told.send(true)
+}
+
+proc _put_back(db, c) {
+    if db._closed or db._pid != getpid() { return none }
+    if c.open() and tasks.current() != none and not c.idle() { c.close() }
+    if not c.open() {
+        _gone(db, c)
+        return _next(db)
+    }
+    c.since := clock_ms()
+    if length(db._line) > 0 { return _tell(db, c) }
+    append(db._free, c)
+    if tasks.current() != none and db._free[0].since < c.since - _UNUSED {
+        alloc old := list_pop(db._free, 0)
+        old.close()
+        _gone(db, old)
+    }
+    return none
+}
+
+# The connection for notifications, which hears all channels.
+proc _ears(db) {
+    alloc c := connection.Connection({**db._place, timeout_ms: none}, clock_ms() + db._place.connect_ms)
+    c.listens := true
+    alloc good := false
+    try {
+        if length(db._channels) > 0 { c.script(list_join(["LISTEN " + quote_name(name) for name in db._channels], "; ")) }
+        good := true
+    } finally { if not good { c.close() } }
+    if db._ears != none and db._ears.open() { c.close() } else { db._ears := c }
+}
+
+proc _to_ears(db, work) { return _noted(db, db._ears, work) }
+
+# A statement that `Database.prepare` made ready. It has the calls of the database without the text of the
+# statement, which is in the field `sql`.
+class Statement {
+    proc init(db: Database, sql: String) {
+        self.sql := sql
+        self._db := db
+        self._closed := false
+    }
+
+    proc _sql(): String {
+        if self._closed { raise("ValueError", "postgres: the statement is closed") }
+        return self.sql
+    }
+
+    # All rows, each a dict. See `Database.query`.
+    proc query(values: List := []): [Dict] { return self._db.query(self._sql(), values) }
+
+    # All rows, each a list. See `Database.rows`.
+    proc rows(values: List := []): [List] { return self._db.rows(self._sql(), values) }
+
+    # The first row, or `none`. See `Database.one`.
+    proc one(values: List := []): Dict? { return self._db.one(self._sql(), values) }
+
+    # The first column of the first row, or `none`. See `Database.value`.
+    proc value(values: List := []) { return self._db.value(self._sql(), values) }
+
+    # Call `work` with one row after the other. See `Database.each`.
+    proc each(values: List, work: Proc | Dict) { return self._db.each(self._sql(), values, work) }
+
+    # Run it, and return how many rows were changed. See `Database.run`.
+    proc run(values: List := []): Int { return self._db.run(self._sql(), values) }
+
+    # The names of the columns that it gives, also when two are the same. [] for a statement that gives no rows.
+    proc columns(): [String] {
+        alloc sql := self._sql()
+        return _use(self._db, proc(c) { return c.columns(sql) })
+    }
+
+    # Let go of it. Closing twice is fine, and so is closing the database before.
+    proc close() { self._closed := true return none }
+}

@@ -1,0 +1,180 @@
+;;;omg
+
+# std/postgres/wire.omg: the messages of a PostgreSQL server and those for it (protocol 3.0), over
+# whatever has read(most) and write(bytes).
+
+import "../bytes.omg" as bytes
+
+alloc _PIECE := 65536
+alloc _MOST := 1048576
+
+proc u32(v: Int): Bytes { return to_bytes([v >> 24 & 255, v >> 16 & 255, v >> 8 & 255, v & 255]) }
+proc _u16(v: Int): Bytes { return to_bytes([v >> 8 & 255, v & 255]) }
+
+# A text as the protocol wants it, with a zero behind it.
+proc _text(s: String): Bytes { return string_bytes(s + "\0") }
+
+class Wire {
+    alloc buf: Bytes := to_bytes([])
+    alloc at: Int := 0                  # where the next message begins in buf
+    alloc from: Int := 0                # the message that next() has found, without its kind and length
+    alloc to: Int := 0
+
+    proc init(link) {
+        self.link := link
+        self.gone := false              # the server has hung up
+        self._out := []
+    }
+
+    # At least `count` bytes stand behind `at` after this. What has come stays when the time is over.
+    proc _need(count: Int) {
+        alloc have := length(self.buf) - self.at
+        if have >= count { return none }
+        alloc parts := have == 0 ? [] : [self.buf[self.at:]]
+        try {
+            loop have < count {
+                alloc missing := count - have
+                alloc b: Bytes := self.link.read(missing < _PIECE ? _PIECE : (missing > _MOST ? _MOST : missing))
+                if length(b) == 0 {
+                    self.gone := true
+                    raise("NetError.Closed", "postgres: the server has closed the connection")
+                }
+                append(parts, b)
+                have += length(b)
+            }
+        } finally {
+            self.buf := length(parts) == 1 ? parts[0] : bytes.concat(parts)
+            self.at := 0
+        }
+        return none
+    }
+
+    # Wait for the next message and return its kind, the number of a letter.
+    proc next(): Int {
+        self._need(5)
+        alloc b: Bytes := self.buf
+        alloc at := self.at
+        alloc size := b[at + 1] << 24 | b[at + 2] << 16 | b[at + 3] << 8 | b[at + 4]
+        if size < 4 or size > 0x40000000 { raise("NetError", "postgres: what answers there is no PostgreSQL server") }
+        if at + 1 + size > length(b) {
+            self._need(size + 1)
+            at := self.at
+            b := self.buf
+        }
+        self.from := at + 5
+        self.to := at + 1 + size
+        self.at := self.to
+        return b[at]
+    }
+
+    # The text at `at` in the message, up to its zero.
+    proc text(at: Int): String {
+        alloc end := bytes_find(self.buf, 0, at)
+        if end < 0 or end >= self.to { self.wrong() }
+        return bytes_to_string(self.buf[at:end])
+    }
+
+    proc u16(at: Int): Int {
+        if at + 2 > self.to { self.wrong() }
+        return self.buf[at] << 8 | self.buf[at + 1]
+    }
+
+    proc u32(at: Int): Int {
+        if at + 4 > self.to { self.wrong() }
+        return bytes.read_u32_be(self.buf, at)
+    }
+
+    # Has something come that next() has not given yet? Then it need not wait for the beginning of a message.
+    proc more(): Bool { return self.at < length(self.buf) or self.link.waiting(0) }
+
+    proc wrong() { raise("NetError", "postgres: the server sent a message that is not whole") }
+
+    # Add a message to those that flush() sends.
+    proc put(kind: String, parts: [Bytes]) {
+        alloc size := 4
+        for part in parts { size += length(part) }
+        if size > 0x3fffffff { raise("ValueError", "postgres: more than 1 GB cannot be sent at once") }
+        alloc out := self._out
+        append(out, string_bytes(kind))
+        append(out, u32(size))
+        for part in parts { append(out, part) }
+        return none
+    }
+
+    proc flush() {
+        alloc out := self._out
+        self._out := []
+        if length(out) > 0 { self.link.write(bytes.concat(out)) }
+        return none
+    }
+
+    # Forget what has not been sent.
+    proc forget() { self._out := [] }
+}
+
+# --- Messages for the server ------------------------------------------------------------
+
+proc parse(w: Wire, name: String, sql: String) {
+    w.put("P", [_text(name), _text(sql), _u16(0)])
+    w.put("D", [_text("S" + name)])
+}
+
+# `formats` and `results` say for each value, there and back, whether it is written in binary.
+proc bind(w: Wire, portal: String, name: String, formats: Bytes, values: List, results: Bytes) {
+    alloc parts := [_text(portal), _text(name), formats, _u16(length(values))]
+    for value in values {
+        if value == none { append(parts, to_bytes([255, 255, 255, 255])) } else {
+            append(parts, u32(length(value)))
+            append(parts, value)
+        }
+    }
+    append(parts, results)
+    w.put("B", parts)
+}
+
+proc execute(w: Wire, portal: String, most: Int) { w.put("E", [_text(portal), u32(most)]) }
+proc close(w: Wire, what: String, name: String) { w.put("C", [_text(what + name)]) }
+
+# A list of formats: how many, and each.
+proc formats(all: [Int]): Bytes {
+    alloc out := [length(all) >> 8, length(all) & 255]
+    for one in all {
+        append(out, 0)
+        append(out, one)
+    }
+    return to_bytes(out)
+}
+
+# The first message has no kind.
+proc hello(w: Wire, settings: {String}) {
+    alloc parts := [u32(196608)]
+    for name, value in settings {
+        append(parts, _text(name))
+        append(parts, _text(value))
+    }
+    append(parts, to_bytes([0]))
+    alloc all := bytes.concat(parts)
+    w.link.write(bytes.concat([u32(length(all) + 4), all]))
+}
+
+# Asks for TLS. The server says S or N.
+alloc TLS := to_bytes([0, 0, 0, 8, 4, 210, 22, 47])
+
+# Asks for the end of a statement; the number of the connection and its secret follow.
+alloc CANCEL := to_bytes([0, 0, 0, 16, 4, 210, 22, 46])
+
+# --- Names ------------------------------------------------------------------------------
+
+proc quote_name(name: String): String {
+    if str_find(name, "\0") >= 0 or name == "" { raise("ValueError", "postgres.quote_name: this is no name") }
+    alloc parts := []
+    alloc from := 0
+    loop true {
+        alloc at := str_find(name, "\"", from)
+        if at < 0 { break }
+        append(parts, name[from:at])
+        from := at + 1
+    }
+    append(parts, name[from:])
+    return "\"" + list_join(parts, "\"\"") + "\""
+}

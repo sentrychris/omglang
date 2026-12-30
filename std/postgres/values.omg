@@ -1,0 +1,198 @@
+;;;omg
+
+# std/postgres/values.omg: values of OMG as PostgreSQL reads them, and the other way round.
+#
+# The server says for each place in a statement and for each column which type it has, by its number ("oid" in
+# the table pg_type). Those of the system have the same numbers everywhere.
+
+import "../bytes.omg" as bytes
+import "../decimal.omg" as decimal
+import "../json.omg" as json
+import "../json/objects.omg" as objects
+
+alloc _BYTEA := 17
+
+# How a value of a column is read.
+alloc _TEXT := 0
+alloc _INT := 1             # 1, 2, 3 and 4 come in binary
+alloc _BOOL := 2
+alloc _FLOAT := 3
+alloc _BYTES := 4
+alloc _SHORT_FLOAT := 5     # in binary, 0.1 would be 0.10000000149011612
+alloc _JSON := 6
+alloc _LIST := 7
+alloc _OID := 8             # as _INT, but never below 0
+alloc _DECIMAL := 9
+
+alloc _HOW := freeze({"16": 2, "17": 4, "20": 1, "21": 1, "23": 1, "26": 8, "114": 6, "700": 5, "701": 3, "1700": 9, "3802": 6})
+
+# Lists of a type, and the type of what stands in them.
+alloc _LISTS := freeze({
+    "199": 114, "1000": 16, "1001": 17, "1002": 18, "1003": 19, "1005": 21, "1007": 23, "1009": 25, "1014": 1042, "1015": 1043,
+    "1016": 20, "1021": 700, "1022": 701, "1028": 26, "1115": 1114, "1182": 1082, "1183": 1083, "1185": 1184, "1187": 1186,
+    "1231": 1700, "1270": 1266, "2951": 2950, "3807": 3802
+})
+
+proc how(oid: Int): Int {
+    alloc key := "" + oid
+    if has_key(_HOW, key) { return _HOW[key] }
+    return has_key(_LISTS, key) ? _LIST : _TEXT
+}
+
+proc binary(how: Int): Int { return how >= _INT and how <= _BYTES or how == _OID ? 1 : 0 }
+
+# The value `v` for the place `place` (from 1) of the type `oid`: its bytes, or none.
+proc given(v, oid: Int, place: Int): Bytes? {
+    alloc kind := type_of(v)
+    if kind == 0 { return none }
+    if kind == 4 {
+        if oid == _BYTEA { _refuse(place, "bytes, and got a String (string_bytes(text) has those of a text)") }
+        if str_find(v, "\0") >= 0 { raise("ValueError", f"postgres: value {place} has a zero character in it, which PostgreSQL cannot store in a text") }
+        return string_bytes(v)
+    }
+    if kind == 2 or kind == 3 { return string_bytes("" + v) }
+    if kind == 1 { return string_bytes(v ? "true" : "false") }
+    if kind == 6 and objects.is_object(v) { return given(objects.data_of(v, f"postgres: value {place}"), oid, place) }
+    if oid == _BYTEA {
+        if kind == 5 {
+            alloc b := _bytes_or_none(v)
+            if b != none { return b }
+        }
+        _refuse(place, "bytes")
+    }
+    if oid == 114 or oid == 3802 {
+        if kind == 5 or kind == 6 { return string_bytes(json.stringify(v)) }
+    } elif kind == 5 {
+        alloc key := "" + oid
+        if has_key(_LISTS, key) { return string_bytes(_list(v, _LISTS[key], place)) }
+        # A type that the database has made can be a list as well: below 16384 are those of the system.
+        if oid >= 16384 { return string_bytes(_list(v, 0, place)) }
+    }
+    raise("TypeError", f"postgres: value {place} cannot be " + (kind == 5 ? "a List" : (kind == 6 ? "a Dict" : "a Proc")) + " here")
+}
+
+proc _refuse(place: Int, what: String) { raise("TypeError", f"postgres: value {place} has to be {what}") }
+
+proc _bytes_or_none(v: List): Bytes? { try { return to_bytes(v) } except _ { return none } }
+
+# {1,2,NULL}, {"a","b \"c\""}, {{1,2},{3,4}}
+proc _list(v: List, oid: Int, place: Int): String {
+    alloc parts := []
+    for one in v {
+        alloc kind := type_of(one)
+        if kind == 6 and objects.is_object(one) {
+            one := objects.data_of(one, f"postgres: value {place}")
+            kind := type_of(one)
+        }
+        if kind == 0 { append(parts, "NULL") }
+        elif kind == 5 and oid == _BYTEA and _bytes_or_none(one) != none and length(one) > 0 { append(parts, "\"\\\\x" + bytes.to_hex(one) + "\"") }
+        elif (kind == 5 or kind == 6) and (oid == 114 or oid == 3802) { append(parts, _in_quotes(json.stringify(one))) }
+        elif kind == 5 { append(parts, _list(one, oid, place)) }
+        elif kind == 4 {
+            if str_find(one, "\0") >= 0 { raise("ValueError", f"postgres: value {place} has a zero character in it, which PostgreSQL cannot store in a text") }
+            append(parts, _in_quotes(one))
+        }
+        elif kind == 1 { append(parts, one ? "t" : "f") }
+        elif kind == 2 or kind == 3 { append(parts, "" + one) }
+        else { _refuse(place, "a list of values") }
+    }
+    return "{" + list_join(parts, ",") + "}"
+}
+
+proc _in_quotes(s: String): String {
+    alloc out := [34]
+    for c in string_bytes(s) {
+        if c == 34 or c == 92 { append(out, 92) }
+        append(out, c)
+    }
+    append(out, 34)
+    return bytes_to_string(out)
+}
+
+# --- Back -----------------------------------------------------------------------------------
+
+# A column whose value is a text there, read as `how` says.
+proc read(text: String, how: Int, oid: Int) {
+    if how == _TEXT { return text }
+    if how == _JSON { return json.parse(text) }
+    if how == _SHORT_FLOAT or how == _FLOAT { return float(text) }
+    if how == _LIST { return _read_list(text, _LISTS["" + oid]) }
+    if how == _BOOL { return text == "t" }
+    if how == _BYTES { return bytes.from_hex(text[2:]) }
+    if how == _DECIMAL { return text in ["NaN", "Infinity", "-Infinity"] ? float(text) : decimal.of(text) }
+    return int(text)
+}
+
+proc _read_list(text: String, oid: Int): List {
+    alloc b := string_bytes(text)
+    alloc how := how(oid)
+    alloc at := 0
+    # [0:2]={1,2,3} says that it does not begin at 1.
+    if length(b) > 0 and b[0] == 91 { at := bytes_find(b, 61) + 1 }
+    alloc open := []
+    alloc now := []
+    alloc end := length(b)
+    if at >= end or b[at] != 123 { return [] }
+    at += 1
+    loop at < end {
+        alloc c := b[at]
+        if c == 123 {
+            append(open, now)
+            now := []
+            at += 1
+        } elif c == 125 {
+            if length(open) == 0 { return now }
+            alloc outer := list_pop(open)
+            append(outer, now)
+            now := outer
+            at += 1
+        } elif c == 44 { at += 1 } elif c == 34 {
+            alloc one := []
+            at += 1
+            loop at < end and b[at] != 34 {
+                if b[at] == 92 { at += 1 }
+                append(one, b[at])
+                at += 1
+            }
+            at += 1
+            append(now, read(bytes_to_string(one), how, oid))
+        } else {
+            alloc from := at
+            loop at < end and b[at] != 44 and b[at] != 125 { at += 1 }
+            alloc one := bytes_to_string(b[from:at])
+            append(now, one == "NULL" ? none : read(one, how, oid))
+        }
+    }
+    return now
+}
+
+# One line of COPY ... FROM STDIN in its own text format.
+proc line(row: List, oids: [Int]): String {
+    alloc out := []
+    for i, v in row {
+        if v == none { append(out, "\\N") } else {
+            alloc oid := oids[i]
+            alloc b := given(v, oid, i + 1)
+            if oid == _BYTEA { append(out, "\\\\x" + bytes.to_hex(b)) } else {
+                alloc plain := type_of(v) >= 1 and type_of(v) <= 3
+                append(out, plain ? bytes_to_string(b) : _escaped(b))
+            }
+        }
+    }
+    return list_join(out, "\t") + "\n"
+}
+
+proc _escaped(b: Bytes): String {
+    alloc wild := false
+    for c in b { if c == 92 or c < 32 { wild := true break } }
+    if not wild { return bytes_to_string(b) }
+    alloc out := []
+    for c in b {
+        if c == 92 or c == 9 or c == 10 or c == 13 {
+            append(out, 92)
+            c := c == 9 ? 116 : (c == 10 ? 110 : (c == 13 ? 114 : 92))
+        }
+        append(out, c)
+    }
+    return bytes_to_string(out)
+}

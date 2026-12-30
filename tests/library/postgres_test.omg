@@ -1,0 +1,444 @@
+;;;omg
+# std/postgres against a server that is played here, so that it runs everywhere and can say wrong
+# things. A real one is asked in postgres.sh.
+
+import "std/bytes" as bytes
+import "std/crypto" as crypto
+import "std/decimal" as decimal
+import "std/postgres" as postgres
+import "std/postgres/login" as login
+import "std/postgres/values" as values
+import "std/test" as test
+
+alloc t := test.suite("postgres")
+proc told(f: Proc) { try { return f() } except err { return err } }
+proc kind_of(f: Proc): String {
+    alloc said := told(f)
+    if type_of(said) != 4 { return "no error" }
+    alloc at := str_find(said, ": ")
+    return at < 0 ? "no error" : said[:at]
+}
+
+# --- A server ----------------------------------------------------------------------------------
+
+proc message(kind: String, parts: List): Bytes {
+    alloc body := bytes.concat(parts)
+    return bytes.concat([kind, bytes.u32_be(length(body) + 4), body])
+}
+proc u16(n: Int): Bytes { return bytes.u16_be(n) }
+proc u32(n: Int): Bytes { return bytes.u32_be(n) }
+proc failure(fields: Dict): Bytes { return message("E", [bytes.concat([letter + text + "\0" for letter, text in fields]), [0]]) }
+proc columns(all: List): Bytes {
+    alloc parts := [u16(length(all))]
+    for [name, oid] in all { parts := parts + [name + "\0", u32(0), u16(0), u32(oid), u16(0), u32(0), u16(0)] }
+    return message("T", parts)
+}
+proc row(cells: List): Bytes {
+    alloc parts := [u16(length(cells))]
+    for cell in cells { if cell == none { append(parts, [255, 255, 255, 255]) } else { parts := parts + [u32(length(string_or_bytes(cell))), string_or_bytes(cell)] } }
+    return message("D", parts)
+}
+proc string_or_bytes(x): Bytes { return type_of(x) == 4 ? string_bytes(x) : to_bytes(x) }
+proc done(what: String): Bytes { return message("C", [what, [0]]) }
+
+# `answers` says what comes for a statement: {types, columns, rows, done} or {error}. `login` is
+# "none", "scram", "md5", "plain" or a list of messages that are said whatever comes.
+class Server {
+    proc init(answers: Dict, options: Dict := {}) {
+        self.answers := answers
+        self.way := has_key(options, "login") ? options.login : "none"
+        self.piece := has_key(options, "piece") ? options.piece : 1000000
+        self.state := "I"
+        self.out := to_bytes([])
+        self.heard := []                # kinds of the messages that came
+        self.values := []               # the values of each Bind
+        self.statements := {}
+        self.portals := {}
+        self.closed := false
+        self.greeted := false
+        self.settings := {}
+        self.failed := false
+        self.came := to_bytes([])
+        self.scram := {}
+        self.beside := none             # said before every answer
+        self.tls := has_key(options, "tls") ? options.tls : "N"         # what it says when it is asked for that
+    }
+    proc read(most: Int := 65536): Bytes {
+        alloc n := most < self.piece ? most : self.piece
+        alloc b := self.out[:n]
+        self.out := self.out[n:]
+        return b
+    }
+    proc waiting(ms): Bool { return length(self.out) > 0 }
+    proc close() { self.closed := true }
+    proc say(b: Bytes) { self.out := bytes.concat([self.out, b]) }
+    proc write(data: Bytes) {
+        self.came := bytes.concat([self.came, data])
+        loop true {
+            alloc from := self.greeted ? 1 : 0
+            if length(self.came) < from + 4 { return none }
+            alloc size := bytes.read_u32_be(self.came, from)
+            if length(self.came) < from + size { return none }
+            alloc kind := from == 0 ? "" : chr(self.came[0])
+            alloc body := self.came[from + 4:from + size]
+            self.came := self.came[from + size:]
+            if kind == "" and size == 8 {
+                self.say(string_bytes(self.tls))
+                if self.tls != "N" { self.write := proc(data) { } }
+            } elif kind == "" { self.greet(body) } else {
+                append(self.heard, kind)
+                self.answer(kind, body)
+            }
+        }
+    }
+    proc greet(body) {
+        self.greeted := true
+        alloc words := split_zero(body[4:])
+        for i in 0..length(words) // 2 { self.settings[words[2 * i]] := words[2 * i + 1] }
+        if type_of(self.way) == 5 { for one in self.way { self.say(one) } }
+        elif self.way == "scram" { self.say(message("R", [u32(10), "SCRAM-SHA-256-PLUS\0SCRAM-SHA-256\0", [0]])) }
+        elif self.way == "md5" { self.say(message("R", [u32(5), [1, 2, 3, 4]])) }
+        elif self.way == "plain" { self.say(message("R", [u32(3)])) }
+        else { self.welcome() }
+    }
+    proc welcome() {
+        self.say(message("R", [u32(0)]))
+        self.say(message("S", ["server_version\0", "16.4 (Ubuntu)\0"]))
+        self.say(message("K", [u32(7), u32(8)]))
+        self.ready()
+    }
+    proc ready() {
+        self.failed := false
+        self.say(message("Z", [self.state]))
+    }
+    proc fail(fields) {
+        self.failed := true
+        if self.state == "T" { self.state := "E" }
+        self.say(failure(fields))
+    }
+    proc answer(kind: String, body: Bytes) {
+        if self.beside != none and kind != "p" { self.say(self.beside) }
+        if kind == "p" { return self.password(body) }
+        if kind == "S" { return self.ready() }
+        if self.failed and kind != "Q" { return none }
+        alloc words := split_zero(body)
+        if kind == "Q" {
+            alloc sql := words[0]
+            alloc a := has_key(self.answers, sql) ? self.answers[sql] : {done: sql}
+            if has_key(a, "error") { self.fail(a.error) } else {
+                if has_key(a, "columns") { self.say(columns(a.columns)) }
+                if has_key(a, "rows") { for one in a.rows { self.say(row(one)) } }
+                if sql[:5] == "BEGIN" { self.state := "T" }
+                if sql == "COMMIT" or sql == "ROLLBACK" { self.state := "I" }
+                if sql[:8] == "ROLLBACK" and sql != "ROLLBACK" { self.state := "T" }
+                if has_key(a, "copy") { return self.say(a.copy) }
+                self.say(done(a.done))
+            }
+            return self.ready()
+        }
+        if kind == "P" {
+            if not has_key(self.answers, words[1]) { return self.fail({S: "ERROR", V: "ERROR", C: "42601", M: "syntax error", P: "3"}) }
+            self.statements[words[0]] := self.answers[words[1]]
+            self.say(message("1", []))
+        } elif kind == "D" {
+            alloc a := self.statements[words[0][1:]]
+            alloc types := has_key(a, "types") ? a.types : []
+            self.say(message("t", [u16(length(types))] + [u32(oid) for oid in types]))
+            self.say(has_key(a, "columns") ? columns(a.columns) : message("n", []))
+        } elif kind == "B" {
+            if not has_key(self.statements, words[1]) { return self.fail({V: "ERROR", C: "26000", M: "prepared statement does not exist"}) }
+            alloc a := self.statements[words[1]]
+            self.portals[words[0]] := {answer: a, at: 0}
+            self.say(message("2", []))
+            alloc at := length(string_bytes(words[0])) + length(string_bytes(words[1])) + 2
+            alloc given := []
+            at += 2 + 2 * bytes.read_u16_be(body, at)
+            alloc many := bytes.read_u16_be(body, at)
+            at += 2
+            for _ in 0..many {
+                alloc size := bytes.read_u32_be(body, at)
+                at += 4
+                if size == 0xffffffff { append(given, none) } else {
+                    append(given, body[at:at + size])
+                    at += size
+                }
+            }
+            append(self.values, given)
+        } elif kind == "E" {
+            alloc portal := self.portals[words[0]]
+            alloc a := portal.answer
+            if has_key(a, "error") { return self.fail(a.error) }
+            alloc most := bytes.read_u32_be(body, length(body) - 4)
+            alloc sent := 0
+            alloc rows := has_key(a, "rows") ? a.rows : []
+            loop portal.at < length(rows) {
+                if most > 0 and sent == most { return self.say(message("s", [])) }
+                self.say(row(rows[portal.at]))
+                portal.at += 1
+                sent += 1
+            }
+            if a.done == "" { self.say(message("I", [])) } else { self.say(done(a.done)) }
+        } elif kind == "C" { self.say(message("3", [])) }
+        elif kind == "c" { self.say(done("COPY 2")) self.ready() }
+        elif kind == "f" { self.fail({V: "ERROR", C: "57014", M: "COPY from stdin failed"}) self.ready() }
+    }
+    # What a server does in SCRAM. The password is "pencil", or what `real` says.
+    proc password(body: Bytes) {
+        if self.way == "md5" {
+            if bytes_to_string(body) == "md5" + crypto.hash_hex("md5", string_bytes(crypto.hash_hex("md5", "pencilada")) + [1, 2, 3, 4]) + "\0" { return self.welcome() }
+            return self.fail({V: "FATAL", C: "28P01", M: "password authentication failed"})
+        }
+        if self.way == "plain" { return self.welcome() }
+        if not has_key(self.scram, "first") {
+            alloc at := bytes_find(body, 0) + 5
+            self.scram.first := bytes_to_string(body[at + 3:])
+            self.scram.nonce := self.scram.first[str_find(self.scram.first, "r=") + 2:] + "server"
+            self.scram.said := f"r={self.scram.nonce},s={bytes.base64_encode("salt")},i=4096"
+            return self.say(message("R", [u32(11), self.scram.said]))
+        }
+        alloc last := bytes_to_string(body)
+        alloc cut := str_find(last, ",p=")
+        alloc all := f"{self.scram.first},{self.scram.said},{last[:cut]}"
+        alloc salted := crypto.pbkdf2("sha256", "pencil", "salt", 4096, 32)
+        alloc client := crypto.hmac("sha256", salted, "Client Key")
+        if bytes.base64_encode(bytes.xor(client, crypto.hmac("sha256", crypto.sha256(client), all))) != last[cut + 3:] {
+            return self.fail({V: "FATAL", C: "28P01", M: "password authentication failed"})
+        }
+        alloc proof := bytes.base64_encode(crypto.hmac("sha256", crypto.hmac("sha256", salted, "Server Key"), all))
+        self.say(message("R", [u32(12), "v=" + proof]))
+        self.welcome()
+    }
+}
+proc split_zero(b: Bytes): [String] {
+    alloc out := []
+    alloc from := 0
+    loop true {
+        alloc to := bytes_find(b, 0, from)
+        if to < 0 { return out }
+        alloc one := ""
+        try { one := bytes_to_string(b[from:to]) } except _ { }
+        append(out, one)
+        from := to + 1
+    }
+}
+# These servers, one for each connection that is made. Then nobody answers any more.
+proc playing(servers: [Server]): Proc {
+    alloc left := servers[:]
+    return proc(host, port) {
+        if length(left) == 0 { raise("NetError.Refused", "nobody is there") }
+        return list_pop(left, 0)
+    }
+}
+proc open(server: Server, options: Dict := {}): postgres.Database { return postgres.connect("postgres://ada:pencil@127.0.0.1/shop", {connect: playing([server]), **options}) }
+
+# --- Login --------------------------------------------------------------------------------------------
+
+alloc s := Server({}, {login: "scram"})
+alloc db := open(s, {name: "till", timeout_ms: 500, settings: {search_path: "x"}})
+t.eq(db.version, "16.4", "logged in")
+t.eq(s.settings, {user: "ada", database: "shop", client_encoding: "UTF8", DateStyle: "ISO", application_name: "till", search_path: "x", statement_timeout: "500"}, "what the server was told")
+db.close()
+t.eq([s.heard[-1], s.closed], ["X", true], "and said goodbye")
+t.eq(kind_of(proc() { return db.value("x") }), "ValueError", "closed")
+db.close()
+
+alloc wrong := Server({}, {login: "scram"})
+t.eq(kind_of(proc() { return postgres.connect("postgres://ada:pen@127.0.0.1/shop", {connect: playing([wrong])}) }), "DatabaseError.Denied", "a wrong password")
+t.eq(wrong.closed, true, "closes the connection")
+t.eq(open(Server({}, {login: "md5"})).user, "ada", "md5")
+t.eq(open(Server({}, {login: "plain"})).user, "ada", "a password as it is, on this computer")
+proc by(where: String, login): String { return kind_of(proc() { return postgres.connect(where, {connect: playing([Server({}, {login: login})])}) }) }
+t.eq(by("postgres://ada:pencil@far.example/shop?sslmode=disable", "plain"), "DatabaseError.Denied", "never over a network")
+t.eq(by("postgres://ada:pencil@far.example/shop?sslmode=disable", "scram"), "no error", "the others can go there")
+t.eq(by("postgres://ada@127.0.0.1/shop", "scram"), "DatabaseError.Denied", "no password")
+t.eq(by("postgres://ada:pencil@127.0.0.1/shop", [message("R", [u32(7)])]), "SystemError.Unsupported", "a login that is not there")
+t.eq(by("postgres://ada:pencil@127.0.0.1/shop", [message("R", [u32(10), "SCRAM-SHA-512\0", [0]])]), "SystemError.Unsupported", "nor this one")
+
+# Servers that only say that they are one.
+alloc sasl := message("R", [u32(10), "SCRAM-SHA-256\0", [0]])
+for said in ["r=mine,s=c2FsdA==,i=4096", "s=c2FsdA==,i=4096", "e=other-error", "", "r=x,s=!,i=y"] { t.eq(by("postgres://ada:pencil@127.0.0.1/shop", [sasl, message("R", [u32(11), said])]), "NetError", "scram: " + said) }
+t.eq(by("postgres://ada:pencil@127.0.0.1/shop", [sasl, message("R", [u32(0)]), message("Z", ["I"])]), "NetError", "a login that ends before the proof")
+t.eq(by("postgres://ada:pencil@127.0.0.1/shop", [string_bytes("HTTP/1.1 400 Bad Request\r\n")]), "NetError", "a web server")
+t.eq(by("postgres://ada:pencil@127.0.0.1/shop", []), "NetError.Closed", "one that says nothing")
+
+
+# The numbers of RFC 7677, section 3
+alloc scram := login.Scram("pencil", "rOprNGfwEbeRWgbNEkqO")
+t.eq(scram.first(), "n,,n=,r=rOprNGfwEbeRWgbNEkqO", "scram: the first words")
+
+# --- Addresses --------------------------------------------------------------------------------------------
+
+proc place(where: String, options: Dict := {}): List {
+    alloc d := postgres.connect(where, {connect: playing([Server({})]), **options})
+    return [d.user, d.database]
+}
+t.eq(place("postgres://ada@localhost"), ["ada", "ada"], "a database called as the user")
+t.eq(place("postgresql://a%40b:x%2Fy@[::1]:5433/d%20b"), ["a@b", "d b"], "signs that are written as numbers")
+t.eq(place("postgres:///shop?user=eve&host=/tmp&connect_timeout=3&port=99"), ["eve", "shop"], "a folder")
+t.eq(place("postgres://ada@localhost/shop", {user: "eve", database: "till"}), ["eve", "till"], "options go first")
+for where in ["http://localhost/x", "shop", "postgres://ada@localhost/x?port=y", "postgres://ada@localhost:port/x", "postgres://ada%00@localhost/x"] {
+    t.eq(kind_of(proc() { return place(where) }), "ValueError", where)
+}
+for options in [{colour: 1}, {timeout_ms: 0}, {connections: 0}, {connect_ms: "1"}] { t.eq(kind_of(proc() { return place("postgres://ada@localhost/x", options) }), "ValueError", "" + options) }
+t.eq(kind_of(proc() { return place("postgres://ada@far.example/x") }), "NetError.Tls", "a far server that does not encrypt")
+for [where, options] in [["ada@far.example/x?sslmode=prefer", {}], ["ada@localhost/x?sslmode=require", {}], ["ada@localhost/x", {tls: true}], ["ada@localhost/x?sslmode=disable", {tls: {}}]] {
+    t.eq(kind_of(proc() { return place("postgres://" + where, options) }), "NetError.Tls", "that has to be encrypted: " + where)
+    # Nothing that is said before the encryption can be taken for the server's word.
+    for said in ["S", "S" + bytes_to_string(message("R", [u32(0)])), "E", ""] {
+        t.eq(str_find(kind_of(proc() { return postgres.connect("postgres://" + where, {connect: playing([Server({}, {tls: said})]), **options}) }), "NetError"), 0, "and the server says " + length(said) + " bytes")
+    }
+}
+for [where, options] in [["ada@far.example/x?sslmode=disable", {}], ["ada@far.example/x", {tls: false}], ["ada@localhost/x", {}], ["ada@127.0.0.1/x?sslmode=prefer", {}]] {
+    t.eq(kind_of(proc() { return place("postgres://" + where, options) }), "no error", "without encryption: " + where)
+}
+
+# --- Statements ---------------------------------------------------------------------------------------------
+
+alloc all := [["a", 23], ["b", 25], ["a", 16], ["c", 701], ["d", 17], ["e", 1007], ["f", 3802], ["g", 1700], ["h", 21], ["i", 20], ["a:1", 26], ["j", 700]]
+alloc one_row := [[255, 255, 255, 254], "é\n", [1], [0x3f, 0xb9, 0x99, 0x99, 0x99, 0x99, 0x99, 0x9a], [0, 255], "{1,NULL,{3}}", "{\"x\": [1, null]}", "1.10", [128, 0], [128, 0, 0, 0, 0, 0, 0, 0], [255, 255, 255, 255], "0.1"]
+alloc answers := {
+    all: {columns: all, rows: [one_row, list_repeat(none, 12)], done: "SELECT 2"},
+    many: {columns: [["n", 25]], rows: [["" + i] for i in 0..250], done: "SELECT 250"},
+    add: {types: [23, 25, 17, 1009, 114, 701, 16], done: "INSERT 0 3"},
+    make: {done: "CREATE TABLE"}, "": {done: ""}, late: {error: {V: "ERROR", C: "57014", M: "canceling statement due to statement timeout"}},
+    double: {error: {S: "FEHLER", V: "ERROR", C: "23505", M: "doppelt", D: "Key (name)=(Ada) already exists.", s: "public", t: "users", n: "users_name_key"}},
+    deadlock: {error: {V: "ERROR", C: "40P01", M: "deadlock detected"}}, stop: {error: {V: "FATAL", C: "57P01", M: "terminating connection"}},
+    "SELECT \"a\", \"b\" FROM \"t\"": {columns: [["a", 23], ["b", 17]], done: "SELECT 0"},
+    "COPY \"t\" (\"a\", \"b\") FROM STDIN": {copy: message("G", [[0], u16(2), u16(0), u16(0)])},
+    two: {columns: [["n", 23]], rows: [[[0, 0, 0, 1]], [[0, 0, 0, 2]]], done: "SELECT 2"}
+}
+proc fresh(options: Dict := {}): List {
+    alloc server := Server(answers, options)
+    return [server, open(server)]
+}
+for piece in [1000000, 1, 7] {
+    [s, db] := fresh({piece: piece})
+    alloc got := db.query("all")[0]
+    t.eq(dict_keys(got), ["a", "b", "a:2", "c", "d", "e", "f", "g", "h", "i", "a:1", "j"], f"names, {piece} bytes at once")
+    t.eq([got[key] for key in got], [-2, "é\n", true, 0.1, [0, 255], [1, none, [3]], {x: [1, none]}, decimal.of("1.1"), -32768, 0 - 9223372036854775807 - 1, 4294967295, 0.1], "kinds of values")
+    t.eq(db.rows("all")[1], list_repeat(none, 12), "NULL")
+    t.eq([db.one("two"), db.value("two"), db.value("make"), db.one("make"), db.rows("")], [{n: 1}, 1, none, none, []], "one and value")
+    t.eq([db.run("add", [1, "x", [1, 2], ["a\"", none, "b\\"], {k: [1]}, 2.5, true]), db.run("two"), db.run("make")], [3, 0, 0], "how many were changed")
+}
+t.eq(s.values[-3], [string_bytes(x) for x in ["1", "x", "\u0001\u0002", "{\"a\\\"\",NULL,\"b\\\\\"}", "{\"k\":[1]}", "2.5", "true"]], "values on their way")
+t.eq(length([1 for kind in s.heard if kind == "P"]), 5, "a statement is made ready once")
+t.eq(kind_of(proc() { return db.run("add", [1]) }), "ValueError", "too few values")
+t.eq(kind_of(proc() { return db.run("make", [1]) }), "ValueError", "too many")
+t.eq(kind_of(proc() { return db.run("add", [1, "x", "text", [], {}, 1, true]) }), "TypeError", "a text is no bytes")
+t.eq(kind_of(proc() { return db.run("add", [{}, "x", [1], [], {}, 1, true]) }), "TypeError", "a dict is no number")
+t.eq(kind_of(proc() { return db.run("add", [1, "\0", [1], [], {}, 1, true]) }), "ValueError", "a zero")
+t.eq(db.value("two"), 1, "and it goes on")
+alloc find := db.prepare("two")
+t.eq([find.sql, find.columns(), find.rows(), find.value()], ["two", ["n"], [[1], [2]], 1], "a prepared statement")
+find.close()
+find.close()
+t.eq(kind_of(proc() { return find.value() }), "ValueError", "that is closed")
+
+# The server has forgotten it.
+s.statements := {}
+t.eq([db.value("two"), db.value("two")], [1, 1], "a statement that is gone is made ready anew")
+
+# --- Errors ---------------------------------------------------------------------------------------------------
+
+t.eq(told(proc() { return db.run("nonsense") }), "DatabaseError: postgres: syntax error (character 3 of the statement)", "wrong SQL")
+t.eq(kind_of(proc() { return db.run("double") }), "DatabaseError.Constraint", "a rule")
+alloc last := db.last_error
+t.eq([last.code, last.name, last.message, last.detail, last.schema, last.table, last.column, last.constraint, last.sql, last.place], ["23505", "unique_violation", "doppelt", "Key (name)=(Ada) already exists.", "public", "users", none, "users_name_key", "double", none], "what the server said")
+t.eq([kind_of(proc() { return db.run("late") }), kind_of(proc() { return db.run("deadlock") }), db.value("two")], ["DatabaseError.Timeout", "DatabaseError.Busy", 1], "others")
+t.eq([kind_of(proc() { return db.run("stop") }), kind_of(proc() { return db.run("two") }), s.closed], ["NetError.Closed", "NetError.Refused", true], "the server stops")
+
+# What is cut off, at every byte.
+s := Server(answers)
+db := open(s)
+db.run("two")
+s.out := to_bytes([])
+s.answer("B", bytes.concat(["\0omg1\0", u16(0), u16(0), u16(0)]))
+s.answer("E", bytes.concat(["\0", u32(0)]))
+s.answer("S", to_bytes([]))
+alloc whole := s.out
+alloc odd := []
+for size in 0..length(whole) {
+    alloc mute := Server(answers)
+    alloc other := open(mute)
+    other.run("two")
+    mute.answer := proc(kind, body) { mute.out := whole[:size] }
+    alloc kind := kind_of(proc() { return other.rows("two") })
+    if kind != "NetError.Closed" or not mute.closed { append(odd, [size, kind]) }
+}
+t.eq(odd[:3], [], "an answer that is cut off")
+odd := []
+for i in 0..length(whole) {
+    for value in [0, 1, 127, 255] {
+        alloc bent := whole[:]
+        bent[i] := value
+        alloc mad := Server(answers)
+        alloc its := open(mad)
+        its.run("two")
+        mad.answer := proc(kind, body) { if kind == "S" { mad.out := bent[:] } }
+        kind := kind_of(proc() { return its.rows("two") })
+        if not kind in ["no error", "NetError", "NetError.Closed", "ValueError"] { append(odd, [i, value, kind]) }
+    }
+}
+t.eq(odd[:3], [], "an answer with a wrong byte")
+
+# --- Rows in parts ------------------------------------------------------------------------------------------------
+
+[s, db] := fresh()
+alloc seen := []
+db.each("many", [], proc(row) { append(seen, row.n) })
+t.eq([length(seen), seen[249], length([1 for kind in s.heard if kind == "E"])], [250, "249", 2], "each")
+seen := []
+db.each("many", [], proc(row) { append(seen, [row.n, db.value("two")]) })
+t.eq([length(seen), seen[249]], [250, ["249", 1]], "each with other statements in between")
+t.eq(length([1 for kind in s.heard if kind == "E"]), 254, "for which the rest is read at once")
+seen := []
+db.transaction(proc() { db.each("many", [], proc(row) { if row.n == "0" { append(seen, db.value("two")) } append(seen, row.n) }) })
+t.eq([length(seen), length([1 for kind in s.heard if kind == "E"])], [251, 257], "in a transaction it stays there")
+seen := []
+t.eq(kind_of(proc() { db.each("many", [], proc(row) { append(seen, row.n) if row.n == "120" { raise("ValueError", "enough") } }) }), "ValueError", "each that ends early")
+t.eq([length(seen), db.value("two")], [121, 1], "and it goes on")
+
+# --- Transactions ---------------------------------------------------------------------------------------------------
+
+[s, db] := fresh()
+t.eq(db.transaction(proc() { db.run("add", [1, "", [], [], [], 1, true]) return "done" }), "done", "a transaction")
+t.eq(s.state, "I", "is over")
+t.eq(kind_of(proc() { db.transaction(proc() { db.run("double") }) }), "DatabaseError.Constraint", "one that fails")
+t.eq([s.state, db.last_error.code], ["I", "23505"], "is undone, and the error is still there")
+t.eq(told(proc() { db.transaction(proc() { try { db.run("double") } except _ { } }) }), "DatabaseError: postgres: the transaction has failed before, and nothing of it was done: doppelt", "an error that was hushed up")
+db.transaction(proc() {
+    try { db.transaction(proc() { db.run("double") }) } except _: DatabaseError.Constraint { }
+    db.run("two")
+})
+t.eq(kind_of(proc() { db.transaction(proc() { db.run("two") db.script("COMMIT") db.run("two") }) }), "DatabaseError", "COMMIT behind its back")
+t.eq(db.value("two"), 1, "and it goes on")
+for kind in ["nonsense", "read", " read only", "read only read only"] { t.eq(kind_of(proc() { db.transaction(proc() { }, kind) }), "ValueError", "no kind: " + kind) }
+
+# --- Many rows at once ----------------------------------------------------------------------------------------------------
+
+[s, db] := fresh()
+alloc copied := []
+alloc plain := s.answer
+s.answer := proc(kind, body) { if kind == "d" { append(copied, bytes_to_string(body)) } plain(kind, body) }
+t.eq(db.insert("t", ["a", "b"], [[1, [0, 255]], [none, none]]), 2, "insert")
+t.eq(copied, ["1\t\\\\x00ff\n\\N\t\\N\n"], "its lines")
+t.eq([kind_of(proc() { return db.insert("t", ["a", "b"], [[1]]) }), kind_of(proc() { return db.insert("t", [], []) }), db.value("two")], ["ValueError", "ValueError", 1], "rows that do not fit")
+t.eq(values.line(["a\tb\n\r\\", true, 1.5, "\u0001", [1, "x"]], [25, 16, 701, 25, 1009]), "a\\tb\\n\\r\\\\\ttrue\t1.5\t\u0001\t{1,\"x\"}\n", "a line")
+
+# --- What is said in between -------------------------------------------------------------------------------------------------
+
+alloc notices := []
+s := Server(answers)
+db := open(s, {on_notice: proc(e) { append(notices, e.message) }})
+s.beside := bytes.concat([message("N", ["VWARNING\0C01000\0Mcareful\0", [0]]), message("S", ["server_version\0", "17.1\0"]), message("A", [u32(5), "orders\0new\0"])])
+t.eq([length(db.rows("two")), db.value("two")], [2, 1], "answers with others in between")
+t.eq([notices[0], length(notices) > 1], ["careful", true], "which are heard")
+alloc ear := Server({"LISTEN \"orders\"": {done: "LISTEN"}, "": {done: ""}})
+db := postgres.connect("postgres://ada@localhost/shop", {connect: playing([Server(answers), ear])})
+db.listen("orders")
+ear.say(message("A", [u32(5), "orders\0new\0"]))
+ear.say(message("A", [u32(5), "orders\0\0"]))
+t.eq([db.notification(0), db.notification(0), db.notification(0)], [{channel: "orders", text: "new", pid: 5}, {channel: "orders", text: "", pid: 5}, none], "notifications")
+
+t.eq([postgres.quote_name("a\"b"), kind_of(proc() { return postgres.quote_name("\0") })], ["\"a\"\"b\"", "ValueError"], "names")
+t.finish()

@@ -1,0 +1,197 @@
+;;;omg
+# std/postgres in a program with many tasks, and what happens when somebody gives up or something breaks. The first argument is the
+# address of a real server, the second one a folder, and the third one "copies" where fork() is there.
+
+import "std/errors" as errors
+import "std/postgres" as postgres
+import "std/tasks" as tasks
+import "std/test" as test
+
+alloc where := args[1]
+alloc t := test.suite("many tasks")
+proc kind_of(f: Proc): String { try { f() } except err { return errors.kind(err) } return "no error" }
+
+alloc watch := postgres.connect(where, {name: "watch"})
+watch.script("DROP TABLE IF EXISTS accounts; CREATE TABLE accounts (id int PRIMARY KEY, cents bigint); INSERT INTO accounts SELECT n, 1000 FROM generate_series(1, 20) AS n; DROP TABLE IF EXISTS log; CREATE TABLE log (what text)")
+# How many connections with this name the server has, and how many of them do something.
+proc many(name: String): Int { return watch.value("SELECT count(*) FROM pg_stat_activity WHERE application_name = $1", [name]) }
+proc busy(name: String): Int { return watch.value("SELECT count(*) FROM pg_stat_activity WHERE application_name = $1 AND state <> 'idle'", [name]) }
+# Wait until `is_so` holds, at most five seconds.
+proc soon(is_so: Proc): Bool {
+    for _ in 0..500 {
+        if is_so() { return true }
+        sleep_ms(10)
+    }
+    return false
+}
+
+alloc db := postgres.connect(where, {name: "pool", connections: 5})
+t.eq([many("pool"), db.value("SELECT 1"), db.value("SELECT 1"), many("pool")], [1, 1, 1, 1], "one connection is enough for one at a time")
+proc me(): Int { return db.value("SELECT pg_backend_pid()") }
+
+proc for_ever() { loop true { yield ["half"] } }
+
+# --- Many at once -------------------------------------------------------------------------------------------------------
+
+proc pay(from: Int, to: Int) {
+    db.transaction(proc() {
+        # In the order of their numbers, so that no two wait for each other.
+        db.rows("SELECT id FROM accounts WHERE id = ANY($1) ORDER BY id FOR UPDATE", [[from, to]])
+        db.run("UPDATE accounts SET cents = cents - 5 WHERE id = $1", [from])
+        tasks.pause()
+        db.run("UPDATE accounts SET cents = cents + 5 WHERE id = $1", [to])
+        if from == 7 { raise("ValueError", "not from this one") }
+    })
+}
+alloc most := 0
+tasks.group(proc(g) {
+    for i in 0..200 { g.start(proc() { try { pay(i % 20 + 1, (i * 7 + 3) % 20 + 1) } except _: ValueError { } }) }
+    for _ in 0..5 {
+        g.start(proc() {
+            alloc n := db.value("SELECT count(*) FROM pg_stat_activity WHERE application_name = 'pool'")
+            if n > most { most := n }
+        })
+    }
+})
+t.eq(db.rows("SELECT sum(cents), min(cents) FILTER (WHERE id = 7) >= 1000 FROM accounts"), [[20000, true]], "nothing is lost, and what failed was undone")
+t.check(most > 1 and most <= 5, f"no more connections than allowed, and more than one: {most}")
+t.eq(tasks.map([i for i in 0..50], proc(i) { return db.value("SELECT $1::int", [i]) }), [i for i in 0..50], "everyone gets the own answer")
+
+tasks.group(proc(g) {
+    db.transaction(proc() {
+        alloc mine := me()
+        db.run("INSERT INTO log VALUES ('mine')")
+        t.eq(tasks.map([1, 2, 3, 4, 5, 6], proc(i) { return [me(), db.value("SELECT count(*) FROM log")] }), list_repeat([mine, 1], 6), "the tasks of a group in a transaction belong to it")
+        alloc other := g.start(proc() { return [me() == mine, db.value("SELECT count(*) FROM log")] })
+        t.eq(other.result(), [false, 0], "other tasks do not")
+        alloc seen := []
+        db.each("SELECT n FROM generate_series(1, 300) AS n", [], proc(row) { if row.n % 100 == 0 { append(seen, me() == mine) } })
+        t.eq(seen, [true, true, true], "nor is an each() anywhere else")
+    })
+    alloc seen := 0
+    db.each("SELECT n FROM generate_series(1, 2000) AS n", [], proc(row) { if row.n % 500 == 0 { for x in tasks.map([1, 2, 3], proc(i) { return db.value("SELECT $1::int", [i]) }) { seen += x } } })
+    t.eq(seen, 24, "asking while each() reads")
+})
+
+t.eq(tasks.group(proc(g) { return kind_of(proc() { db.run("BEGIN") }) }), "ValueError", "BEGIN by hand in a task")
+t.eq(watch.value("SELECT count(*) FROM pg_stat_activity WHERE state LIKE 'idle in%'"), 0, "is undone")
+db.run("BEGIN")
+db.run("INSERT INTO log VALUES ('by hand')")
+db.run("ROLLBACK")
+db.run("CREATE TEMPORARY TABLE own (a int)")
+t.eq(db.value("SELECT count(*) FROM own") + db.value("SELECT count(*) FROM log WHERE what = 'by hand'"), 0, "a program without tasks can do that")
+
+# --- Too few, and giving up ----------------------------------------------------------------------------------------------
+
+alloc one := postgres.connect(where, {name: "one", connections: 1, connect_ms: 150})
+tasks.group(proc(g) {
+    alloc free := tasks.Channel(1)
+    alloc has := tasks.Channel(1)
+    g.start(proc() { one.transaction(proc() { has.send(true) free.receive() }) })
+    has.receive()
+    t.eq(kind_of(proc() { one.value("SELECT 1") }), "DatabaseError.Busy", "no connection is free")
+    # Somebody who gives up while waiting takes nothing along.
+    t.eq(kind_of(proc() { tasks.within(20, proc() { one.value("SELECT 1") }) }), "TimeoutError", "somebody gives up")
+    alloc next := g.start(proc() { return one.value("SELECT 2") })
+    tasks.pause()
+    free.send(true)
+    t.eq(next.result(), 2, "the next one gets it")
+})
+for i in 0..60 {
+    # The moment moves through everything that a statement does.
+    try { tasks.within(i // 10, proc() { tasks.map([1, 2, 3], proc(n) { for _ in 0..5 { one.transaction(proc() { one.run("INSERT INTO log VALUES ('half')") one.run("DELETE FROM log WHERE what = 'half'") }) } }) }) } except _: TimeoutError { }
+}
+t.eq([one.value("SELECT count(*) FROM log WHERE what = 'half'"), one.value("SELECT 3")], [0, 3], "whenever somebody gives up, no half transaction stays and it goes on")
+t.check(soon(proc() { return many("one") == 1 }), "and one connection is left")
+
+alloc from := clock_ms()
+t.eq(kind_of(proc() { tasks.within(100, proc() { db.value("SELECT pg_sleep(30)::text") }) }), "TimeoutError", "nobody waits any more")
+t.check(clock_ms() - from < 3000, "that takes no longer")
+t.check(soon(proc() { return busy("pool") == 0 }), "and the server stops as well")
+t.eq(kind_of(proc() {
+    tasks.within(100, proc() {
+        db.transaction(proc() {
+            db.run("UPDATE accounts SET cents = 0")
+            db.value("SELECT pg_sleep(30)::text")
+        })
+    })
+}), "TimeoutError", "in a transaction")
+t.eq(db.value("SELECT sum(cents) FROM accounts"), 20000, "it is undone, and its rows are free")
+t.eq(tasks.within(3000, proc() { return db.run("UPDATE accounts SET cents = cents") }), 20, "for everybody")
+t.eq(kind_of(proc() { tasks.within(100, proc() { db.transaction(proc() { db.run("UPDATE accounts SET cents = 0") sleep_ms(3000) }) }) }), "TimeoutError", "between two statements")
+t.eq(db.value("SELECT sum(cents) FROM accounts"), 20000, "that is undone too")
+t.eq(kind_of(proc() { tasks.within(100, proc() { db.each("SELECT n FROM generate_series(1, 100000) AS n", [], proc(row) { sleep_ms(5) }) }) }), "TimeoutError", "in the middle of each()")
+t.eq(kind_of(proc() { tasks.within(50, proc() { db.insert("log", ["what"], for_ever()) }) }), "TimeoutError", "in the middle of insert()")
+t.eq(db.value("SELECT count(*) FROM log WHERE what = 'half'"), 0, "nothing of it is there")
+t.check(soon(proc() { return busy("pool") == 0 }), "nothing goes on")
+
+# --- Connections that break -------------------------------------------------------------------------------------------------
+
+proc cut(name: String) {
+    watch.rows("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1", [name])
+    t.check(soon(proc() { return many(name) == 0 }), "the server ends all connections")
+}
+tasks.group(proc(g) { for _ in 0..5 { g.start(proc() { db.value("SELECT pg_sleep(0.05)::text") }) } })
+t.eq(many("pool"), 5, "five of them")
+cut("pool")
+t.eq(tasks.map([i for i in 0..20], proc(i) { return db.value("SELECT $1::int", [i]) }), [i for i in 0..20], "nobody notices")
+tasks.group(proc(g) {
+    alloc late := g.start(proc() { return kind_of(proc() { db.transaction(proc() { db.run("INSERT INTO log VALUES ('cut')") db.value("SELECT pg_sleep(30)::text") }) }) })
+    t.check(soon(proc() { return busy("pool") == 1 }), "one is at work")
+    cut("pool")
+    t.eq(late.result(), "NetError.Closed", "in the middle it is an error")
+})
+t.eq([db.last_error.code, db.value("SELECT count(*) FROM log WHERE what = 'cut'")], ["57P01", 0], "and the next one connects again")
+
+db.listen("news")
+db.listen("Other News")
+db.notify("news", "a")
+db.notify("Other News", "b")
+db.notify("nobody", "x")
+t.eq([db.notification(5000).text, db.notification(5000).text, db.notification(10)], ["a", "b", none], "two channels")
+cut("pool")
+t.eq(kind_of(proc() { db.notification(100) }), "NetError.Closed", "who listens is told")
+t.eq(db.notification(0), none, "and listens again")
+db.notify("Other News", "c")
+db.unlisten("news")
+db.notify("news", "d")
+t.eq([db.notification(5000).text, db.notification(50)], ["c", none], "to the same channels")
+tasks.group(proc(g) {
+    alloc next := g.start(proc() { return db.notification().text })
+    tasks.pause()
+    db.listen("more")
+    db.notify("more", "e")
+    t.eq(next.result(), "e", "another channel while somebody waits")
+})
+
+# --- Copies of the program, and the end ----------------------------------------------------------------------------------------
+
+if args[3] == "copies" {
+    alloc mine := me()
+    alloc child := fork()
+    if child == 0 {
+        try { file_write(file_open(args[2] + "/copy", "w"), f"{me() != mine} {db.value("SELECT sum(cents) FROM accounts")} {kind_of(proc() { db.listen("copy") })}") } except err { file_write(file_open(args[2] + "/copy", "w"), err) }
+        db.close()
+        exit(0)
+    }
+    process_wait(child, 10000)
+    t.eq(read_file(args[2] + "/copy"), "true 20000 no error", "a copy connects itself")
+    t.eq([me() == mine, db.value("SELECT 1")], [true, 1], "and the original keeps its connection")
+}
+
+tasks.group(proc(g) {
+    alloc has := tasks.Channel(1)
+    alloc slow := g.start(proc() { return kind_of(proc() { one.transaction(proc() { has.send(true) sleep_ms(50) one.value("SELECT 1") }) }) })
+    has.receive()
+    alloc waits := g.start(proc() { return kind_of(proc() { one.value("SELECT 1") }) })
+    tasks.pause()
+    one.close()
+    t.eq([slow.result(), waits.result()], ["ValueError", "ValueError"], "close() while others are at work")
+})
+t.check(soon(proc() { return many("one") == 0 }), "closes all of them")
+db.close()
+db.close()
+t.eq([kind_of(proc() { db.value("SELECT 1") }), kind_of(proc() { db.notification(0) })], ["ValueError", "ValueError"], "closed")
+t.check(soon(proc() { return many("pool") == 0 }), "with the one that listens")
+watch.script("DROP TABLE accounts; DROP TABLE log")
+t.finish()

@@ -1,0 +1,1039 @@
+;;;omg
+
+# std/postgres/connection.omg: one connection to a PostgreSQL server, and all that is said on it. std/postgres has
+# several of them for the tasks of a program.
+#
+# Who has got a connection from there has it alone. Only `work` of transaction() and each() can use it as well, and so can the
+# tasks of groups that `work` opens. These take turns: see std/tasks/turns.omg.
+
+import "../bytes.omg" as bytes
+import "../crypto.omg" as crypto
+import "../net.omg" as net
+import "../tasks.omg" as tasks
+import "../tasks/turns.omg" as turns
+import "../tls.omg" as tls
+import "../tls/x509.omg" as x509
+import "login.omg" as login
+import "values.omg" as values_of
+import "wire.omg" as wire
+
+# So many statements are kept ready at most: twice this.
+alloc _KEEP := 50
+
+# A longer text is not kept.
+alloc _KEEP_LENGTH := 20000
+
+# About so many bytes each() asks for at once.
+alloc _BATCH := 1000000
+
+# How much longer than timeout_ms the server may say nothing, before it counts as gone.
+alloc _GRACE := 5000
+
+# Kinds of messages, by their letters.
+alloc _AUTH := 82               # R
+alloc _BIND_DONE := 50          # 2
+alloc _BYTES_IN := 71           # G
+alloc _BYTES_OUT := 72          # H
+alloc _COLUMNS := 84            # T
+alloc _DATA := 100              # d
+alloc _DONE := 67               # C
+alloc _EMPTY := 73              # I
+alloc _ERROR := 69              # E
+alloc _KEY := 75                # K
+alloc _NO_COLUMNS := 110        # n
+alloc _NOTICE := 78             # N
+alloc _PLACES := 116            # t
+alloc _READY := 90              # Z
+alloc _ROW := 68                # D
+alloc _SAID := 65               # A
+alloc _SETTING := 83            # S
+alloc _SUSPENDED := 115         # s
+
+# What the server says about itself behind _READY: it is in no transaction, in one, in one that has failed.
+alloc _IDLE := 73
+alloc _FAILED := 69
+
+# Where an exchange with the server stands: over; it has to answer; it has answered, but was not told
+# that this was all.
+alloc _OVER := 0
+alloc _WAITING := 1
+alloc _OPEN := 2
+
+# So long it may take to tell the server that a statement is no longer wanted, or to undo a transaction, when the task
+# that did it was cancelled.
+alloc _LAST_WORDS := 3000
+
+# After so long without a word, whoever waits for notifications asks whether the server is still there.
+alloc _ASK := 60_000
+
+alloc _count_of_all := 0
+
+# A connection. `place` is what std/postgres knows about where to go and as whom, and `until` the moment of clock_ms() by
+# which it has to be there.
+class Connection {
+    proc init(place: Dict, until: Int) {
+        _count_of_all += 1
+        self.version := ""
+        self.last_error := none
+        self.since := 0                 # for std/postgres: when it was used last
+        self._place := place
+        self._pid := getpid()
+        self._link := none
+        self._wire := none
+        self._gone := false             # not closed by this program
+        self._key := none               # what the server wants to hear before it stops a statement: its number and a secret
+        self._stage := _OVER
+        self._state := _IDLE
+        self._synced := false
+        self._sql := none
+        self._depth := 0
+        self._lost := none
+        self._names := 0
+        self._new := {}
+        self._old := {}
+        self._reading := []
+        self._said := []
+        self.listens := false           # keep what is said in channels, for said()
+        self._changed := 0
+        self._turns := turns.Turns(f"std/postgres/connection {_count_of_all}", place.connect_ms)
+        alloc prepared := login.prepared(place.password)
+        try { self._connect(prepared, until) } except _: DatabaseError.Denied {
+            # Only with SCRAM is a password prepared, and not every one can be.
+            if prepared == place.password { raise() }
+            self._connect(place.password, until)
+        }
+    }
+
+    proc _connect(password, until) {
+        alloc link := _dial(self._place, until)
+        alloc good := false
+        self._link := link
+        self._wire := wire.Wire(link)
+        try {
+            _login(self, password)
+            link.deadline := none
+            link.timeout_ms := self._place.timeout_ms == none ? none : self._place.timeout_ms + _GRACE
+            good := true
+        } finally {
+            if not good {
+                self._link := none
+                link.close()
+            }
+        }
+    }
+
+    # Is the server still there? A server that was stopped has said good-bye by now, and one that nobody can reach any more is
+    # found by the statement.
+    proc alive(): Bool {
+        if self._link == none { return false }
+        try { loop self._link.waiting(0) { _aside(self, self._wire.next()) } } except _: NetError | DatabaseError {
+            self._cut()
+            return false
+        }
+        return true
+    }
+
+    proc open(): Bool { return self._link != none }
+
+    # Is it in no transaction, ready for whoever comes next?
+    proc idle(): Bool { return self._state == _IDLE and self._stage == _OVER }
+
+    # Do `work` while no other task uses this connection.
+    proc alone(work: Proc) {
+        return self._turns.alone(work, proc() {
+            raise("DatabaseError.Busy", "postgres: another task of this program works in the same transaction, and has not ended in time")
+        })
+    }
+
+    # --- What std/postgres says about these holds here too -----------------------------------------
+
+    proc rows(sql: String, values: List, as_list: Bool): List {
+        alloc it := _take(self, sql, values)
+        try { return _all(self, it, values, as_list) } finally { _give(self) }
+    }
+
+    proc first(sql: String, values: List, only_value: Bool) {
+        alloc it := _take(self, sql, values)
+        try { return _first(self, it, values, only_value) } finally { _give(self) }
+    }
+
+    proc run(sql: String, values: List): Int {
+        alloc it := _take(self, sql, values)
+        try {
+            alloc how := _execute(self, it, values)
+            loop how == _ROW { how := _next(self) }
+            _finish(self, how)
+            return self._changed
+        } finally { _give(self) }
+    }
+
+    proc script(sql: String) {
+        _ready(self)
+        try { _simple(self, sql) } finally { _give(self) }
+        return none
+    }
+
+    # The names of the columns.
+    proc columns(sql: String): [String] {
+        alloc it := _take(self, sql, none)
+        _give(self)
+        return it.names[:]
+    }
+
+    proc changes(): Int { return self._changed }
+
+    # `work` can use the connection too, so this has the turn only while it asks for more rows.
+    proc each(sql: String, values: List, work: Proc | Dict) {
+        alloc one := self.alone(proc() {
+            alloc it := _take(self, sql, values)
+            alloc good := false
+            try {
+                alloc one := _portal(self, it, values)
+                good := true
+                return one
+            } finally { if not good { _give(self) } }
+        })
+        alloc good := false
+        try {
+            loop true {
+                alloc rows := one.rows
+                one.rows := []
+                for row in rows { work(row) }
+                if length(one.rows) > 0 { continue }
+                if one.done { break }
+                self.alone(proc() {
+                    # Somebody else may have read them meanwhile.
+                    if one.done { return none }
+                    _usable(self)
+                    _fetch(self, one, one.many)
+                })
+            }
+            good := true
+        } finally {
+            self._reading := [other for other in self._reading if other.portal != one.portal]
+            if self._link != none {
+                if good { self.alone(proc() { _no_portal(self, one) }) }
+                # While another task is asking something, that will end it.
+                elif self._turns.level() != self._turns.open { wire.close(self._wire, "P", one.portal) }
+                else { _last_words(self, proc() { self.alone(proc() { _no_portal(self, one) }) }) }
+            }
+        }
+        return none
+    }
+
+    proc insert(table: String | [String], columns: [String], rows): Int {
+        if length(columns) == 0 { raise("ValueError", "postgres.insert: there are no columns") }
+        alloc into := type_of(table) == 4 ? wire.quote_name(table) : list_join([wire.quote_name(part) for part in table], ".")
+        alloc names := list_join([wire.quote_name(name) for name in columns], ", ")
+        # Which types they have, without running it.
+        alloc it := _take(self, f"SELECT {names} FROM {into}", [])
+        try {
+            if self._stage == _OPEN { _sync(self) }
+            _copy_begin(self, f"COPY {into} ({names}) FROM STDIN", _BYTES_IN)
+            alloc lines := []
+            alloc size := 0
+            try {
+                for row in rows {
+                    if length(row) != length(columns) { raise("ValueError", f"postgres.insert: a row has {length(row)} values for {length(columns)} columns") }
+                    alloc line := values_of.line(row, it.oids)
+                    append(lines, line)
+                    size += length(line)
+                    if size > 65536 {
+                        if not _copy_put(self, string_bytes(list_join(lines, ""))) { break }
+                        lines := []
+                        size := 0
+                    }
+                }
+                if size > 0 { _copy_put(self, string_bytes(list_join(lines, ""))) }
+            } except _ {
+                _copy_stop(self)
+                raise()
+            }
+            return _copy_end(self)
+        } finally { _give(self) }
+    }
+
+    proc copy_in(sql: String, source: Dict | Bytes): Int {
+        _ready(self)
+        try {
+            _copy_begin(self, sql, _BYTES_IN)
+            try {
+                if type_of(source) == 5 {
+                    alloc at := 0
+                    loop at < length(source) and _copy_put(self, source[at:at + 65536]) { at += 65536 }
+                } else {
+                    loop true {
+                        alloc piece := to_bytes(source.read(65536))
+                        if length(piece) == 0 or not _copy_put(self, piece) { break }
+                    }
+                }
+            } except _ {
+                _copy_stop(self)
+                raise()
+            }
+            return _copy_end(self)
+        } finally { _give(self) }
+    }
+
+    proc copy_out(sql: String, target: Dict): Int {
+        _ready(self)
+        try {
+            _copy_begin(self, sql, _BYTES_OUT)
+            loop true {
+                alloc how := _next(self)
+                if how == _DONE { break }
+                if how == _DATA {
+                    alloc w := self._wire
+                    target.write(w.buf[w.from:w.to])
+                }
+            }
+            _count(self)
+            _until_ready(self)
+            return self._changed
+        } finally { _give(self) }
+    }
+
+    proc transaction(work: Proc | Dict, kind: String) {
+        alloc begin := _begin(kind)
+        return self.alone(proc() { return self._transaction(work, begin) })
+    }
+
+    proc _transaction(work, begin) {
+        _ready(self)
+        alloc depth := self._depth
+        # Somebody can also have begun one with run("BEGIN").
+        alloc inner := depth > 0 or self._state != _IDLE
+        try { _simple(self, inner ? f"SAVEPOINT omg_{depth}" : begin) } finally { _give(self) }
+        self._depth := depth + 1
+        alloc good := false
+        try {
+            alloc result := work()
+            _ready(self)
+            if self._state == _FAILED {
+                raise("DatabaseError", "postgres: the transaction has failed before, and nothing of it was done: " + (self.last_error == none ? "" : self.last_error.message))
+            }
+            self._depth := depth
+            try { _simple(self, inner ? f"RELEASE omg_{depth}" : "COMMIT") } finally { _give(self) }
+            good := true
+            return result
+        } finally {
+            # Not `except`: that does not see that a task is cancelled.
+            if not good { self._undo(inner, depth) }
+            self._depth := depth
+            if depth == 0 { self._lost := none }
+        }
+    }
+
+    proc _undo(inner, depth) {
+        if self._link == none or self._pid != getpid() or self._lost != none or self._state == _IDLE { return none }
+        alloc error := self.last_error
+        _last_words(self, proc() { _simple(self, inner ? f"ROLLBACK TO omg_{depth}; RELEASE omg_{depth}" : "ROLLBACK") })
+        self.last_error := error
+    }
+
+    # Undo the transaction that somebody began with run("BEGIN") and forgot.
+    proc undo() { self._undo(false, 0) }
+
+    # The next thing that was said in a channel, or none when nothing was said until the moment `until`.
+    proc said(until: Int?): Dict? {
+        alloc heard := clock_ms()       # when we knew last that the server is there
+        loop length(self._said) == 0 {
+            _usable(self)
+            alloc left := until == none ? _ASK : until - clock_ms()
+            if left < 0 { left := 0 }
+            # Others can use the connection while this waits.
+            alloc came := self._link.waiting(left < _ASK ? left : _ASK)
+            if self._link == none { continue }
+            if came {
+                self.alone(proc() { if self._link != none and self._wire.more() { _hear(self) } })
+            } elif until != none and clock_ms() >= until { return none } elif clock_ms() - heard >= _ASK { self.alone(proc() { _still_there(self) }) } else { continue }
+            heard := clock_ms()
+        }
+        return list_pop(self._said, 0)
+    }
+
+    # Close it. What an open transaction has done is undone. Closing twice is fine.
+    proc close() {
+        alloc link := self._link
+        self._gone := false
+        if link == none { return none }
+        if self._stage == _WAITING { return self._cut(false) }
+        self._link := none
+        try {
+            self._wire.forget()
+            self._wire.put("X", [])
+            self._wire.flush()
+        } except _: NetError { } finally { link.close() }
+        return none
+    }
+
+    # In a copy of the program: only the handle goes away, and nothing is said. It would be said for the original.
+    proc leave() {
+        if self._link == none { return none }
+        try { tcp_close(self._link.handle) } except _ { }
+        self._link := none
+        return none
+    }
+
+    # Nobody knows any more what the server will say next.
+    proc _cut(gone: Bool := true) {
+        alloc link := self._link
+        if link == none { return none }
+        self._link := none
+        self._gone := gone
+        try {
+            if self._stage == _WAITING and not self._wire.gone { _last_words(self, proc() { _stop(self) }) }
+        } finally { link.close() }
+        return none
+    }
+}
+
+proc _begin(kind: String): String {
+    alloc all := {
+        "": "BEGIN", "read committed": "BEGIN ISOLATION LEVEL READ COMMITTED", "repeatable read": "BEGIN ISOLATION LEVEL REPEATABLE READ",
+        "serializable": "BEGIN ISOLATION LEVEL SERIALIZABLE"
+    }
+    alloc only := kind == "read only" or kind[-10:] == " read only"
+    alloc level := kind == "read only" ? "" : (only ? kind[:-10] : kind)
+    if not has_key(all, level) or only and kind[-10:] == " read only" and level == "" { raise("ValueError", f"postgres.transaction: there is no kind '{kind}'") }
+    return all[level] + (only ? " READ ONLY" : "")
+}
+
+# Do what has to be done also when the task was cancelled, and give up soon when the server does not answer.
+proc _last_words(c, work) {
+    try {
+        if tasks.current() == none { work() } else { tasks.shielded(_LAST_WORDS, work) }
+    } except _: NetError | DatabaseError | TimeoutError {
+        alloc link := c._link
+        c._link := none
+        c._gone := true
+        if link != none { link.close() }
+    }
+}
+# --- Talking with the server -----------------------------------------------------------------------------
+#
+# Inside, a statement is a dict:
+#
+#   sql       its text
+#   name      what the server calls it
+#   types     the types of its values, by their numbers
+#   formats   which of them go there in binary, as a message says it
+#   names     the names of its columns
+#   keys      the same for the dict of a row, each only once
+#   oids      the types of the columns
+#   hows      how each of them is read
+#   results   which of them come in binary, as a message says it
+#
+# _take() begins every call and _give() ends it, whatever has happened between them.
+
+proc _usable(db) {
+    if db._pid != getpid() { raise("ValueError", "postgres: this program is a copy, and the original is in the middle of a transaction or an each()") }
+    if db._link == none { raise(db._gone ? "NetError.Closed" : "ValueError", db._gone ? "postgres: the connection to the server is gone" : "postgres: the database is closed") }
+    if db._lost != none { raise("DatabaseError", "postgres: the transaction is over, " + db._lost) }
+}
+
+# The same for a new statement. An each() around it has rows left on the server, and they stay there in a transaction only.
+proc _ready(db) {
+    _usable(db)
+    if db._stage == _WAITING { raise("ValueError", "postgres: this connection is in the middle of insert, copy_in or copy_out, and what they call cannot use it") }
+    if length(db._reading) > 0 and db._state == _IDLE {
+        for one in db._reading { if not one.done { _fetch(db, one, 0) } }
+    }
+}
+
+# When a call is over, also after an error.
+proc _give(db) {
+    if db._link == none { return none }
+    if db._stage == _OPEN and length(db._reading) == 0 {
+        try { _sync(db) } finally { if db._stage == _WAITING { db._cut() } }
+    }
+    if db._stage == _WAITING { db._cut() }
+    return none
+}
+
+# The statement for a text, ready to run. Those that were used are kept. New ones go to _new. When that is full it
+# takes the place of _old, and what was not used since the last time goes away.
+proc _take(db, sql: String, values: List?): Dict {
+    _ready(db)
+    alloc it := none
+    if has_key(db._new, sql) { it := db._new[sql] } elif has_key(db._old, sql) {
+        it := db._old[sql]
+        dict_delete(db._old, sql)
+        _keep(db, it)
+    }
+    if it == none {
+        it := _prepare(db, sql)
+        if length(sql) <= _KEEP_LENGTH { _keep(db, it) } else { wire.close(db._wire, "S", it.name) }
+    }
+    if values != none and length(values) != length(it.types) {
+        if db._stage == _OPEN and length(db._reading) == 0 { _sync(db) }
+        raise("ValueError", f"postgres: the statement wants {length(it.types)} values, and there are {length(values)}")
+    }
+    return it
+}
+
+proc _keep(db, it) {
+    if length(db._new) >= _KEEP {
+        # The server hears of it with the next statement.
+        for _, gone in db._old { wire.close(db._wire, "S", gone.name) }
+        db._old := db._new
+        db._new := {}
+    }
+    db._new[it.sql] := it
+}
+
+proc _prepare(db, sql: String): Dict {
+    if str_find(sql, "\0") >= 0 { raise("ValueError", "postgres: a statement cannot have a zero character in it") }
+    db._names += 1
+    alloc it := {sql: sql, name: f"omg{db._names}", types: [], formats: none, names: [], keys: [], oids: [], hows: none, results: none}
+    alloc w := db._wire
+    wire.parse(w, it.name, sql)
+    w.put("H", [])
+    _send(db)
+    db._sql := sql
+    alloc good := false
+    try {
+        loop true {
+            alloc how := _next(db)
+            if how == _PLACES {
+                it.types := [w.u32(w.from + 2 + 4 * i) for i in 0..w.u16(w.from)]
+            } elif how == _COLUMNS {
+                _columns(w, it)
+                break
+            } elif how == _NO_COLUMNS { break }
+        }
+        db._stage := _OPEN
+        good := true
+    } finally { if not good and db._stage == _WAITING { db._cut() } }
+    it.formats := wire.formats([type == 17 ? 1 : 0 for type in it.types])
+    it.hows := to_bytes([values_of.how(oid) for oid in it.oids])
+    it.results := wire.formats([values_of.binary(how) for how in it.hows])
+    return it
+}
+
+proc _columns(w, it) {
+    alloc count := w.u16(w.from)
+    alloc at := w.from + 2
+    for _ in 0..count {
+        alloc name := w.text(at)
+        at += length(string_bytes(name)) + 1
+        append(it.names, name)
+        append(it.oids, w.u32(at + 6))
+        at += 18
+    }
+    alloc seen := {}
+    alloc first := {}
+    for name in it.names { seen[name] := 0 }
+    for name in it.names {
+        alloc key := name
+        if has_key(first, name) {
+            loop has_key(seen, key) {
+                seen[name] += 1
+                key := name + ":" + seen[name]
+            }
+            seen[key] := 0
+        }
+        first[key] := true
+        append(it.keys, key)
+    }
+}
+
+proc _send(db) {
+    db._stage := _WAITING
+    db._wire.flush()
+}
+
+# The next message that belongs to what was asked. An error of the server is raised here, when it is ready for the next
+# statement.
+proc _next(db): Int {
+    loop true {
+        alloc how := db._wire.next()
+        # Most of them are rows.
+        if how == _ROW or how == _DATA { return how }
+        if how == _ERROR { _fail(db) }
+        if not _aside(db, how) { return how }
+    }
+}
+
+# What the server says beside its answers, at any time. True when it was that.
+proc _aside(db, how: Int): Bool {
+    alloc w := db._wire
+    if how == _NOTICE {
+        if db._place.on_notice != none { db._place.on_notice(_error(w, none)) }
+        return true
+    }
+    if how == _SETTING {
+        alloc name := w.text(w.from)
+        if name == "server_version" { db.version := _word(w.text(w.from + length(string_bytes(name)) + 1)) }
+        return true
+    }
+    if how == _SAID {
+        alloc channel := w.text(w.from + 4)
+        if db.listens { append(db._said, {channel: channel, text: w.text(w.from + 5 + length(string_bytes(channel))), pid: w.u32(w.from)}) }
+        return true
+    }
+    # A server that is told to stop says so also when nobody asks it anything.
+    if how == _ERROR { _fail(db) }
+    # A statement or a portal was closed, or made ready.
+    return how == 51 or how == 49
+}
+
+proc _word(s: String): String {
+    alloc at := str_find(s, " ")
+    return at < 0 ? s : s[:at]
+}
+
+# Send what has been put together, and say that this was all.
+proc _sync(db) {
+    db._wire.put("S", [])
+    db._synced := true
+    _send(db)
+    _until_ready(db)
+}
+
+proc _until_ready(db) {
+    loop _next(db) != _READY { }
+    _is_ready(db)
+}
+
+proc _is_ready(db) {
+    db._state := db._wire.buf[db._wire.from]
+    db._stage := _OVER
+    db._synced := false
+    if db._depth > 0 and db._lost == none and db._state == _IDLE { db._lost := "there was a COMMIT or ROLLBACK in it" }
+}
+
+# Several statements in one text, without values. What they give is not read.
+proc _simple(db, sql: String) {
+    if str_find(sql, "\0") >= 0 { raise("ValueError", "postgres: a statement cannot have a zero character in it") }
+    alloc w := db._wire
+    w.put("Q", [string_bytes(sql + "\0")])
+    db._synced := true
+    db._sql := sql
+    _send(db)
+    loop true {
+        alloc how := _next(db)
+        if how == _READY { break }
+        if how == _DONE { _count(db) }
+        if how == _BYTES_IN or how == _BYTES_OUT { _no_copy(db, how, true) }
+    }
+    _is_ready(db)
+}
+
+# Send the values, and wait for the first row or the end: what _next() gave.
+proc _execute(db, it, values: List): Int {
+    alloc w := db._wire
+    alloc again := db._stage == _OVER and db._state == _IDLE
+    _bind(db, it, values, "")
+    wire.execute(w, "", 0)
+    w.put("S", [])
+    db._synced := true
+    db._sql := it.sql
+    _send(db)
+    if not again { return _after_bind(db) }
+    try { return _after_bind(db) } except err: DatabaseError {
+        # A table has other columns now, or somebody has said DISCARD ALL: make it ready anew.
+        alloc code := db.last_error == none ? "" : db.last_error.code
+        if db._link == none or not (code == "26000" or code == "0A000" and str_find(err, "cached plan") >= 0) { raise() }
+    }
+    dict_delete(db._new, it.sql)
+    if db.last_error.code == "0A000" { wire.close(w, "S", it.name) }
+    alloc fresh := _take(db, it.sql, values)
+    for name in ["name", "types", "formats", "names", "keys", "oids", "hows", "results"] { it[name] := fresh[name] }
+    return _execute(db, it, values)
+}
+
+proc _after_bind(db): Int {
+    alloc how := _next(db)
+    return how == _BIND_DONE ? _next(db) : how
+}
+
+proc _bind(db, it, values: List, portal: String) {
+    alloc types := it.types
+    alloc all := [values_of.given(v, types[i], i + 1) for i, v in values]
+    wire.bind(db._wire, portal, it.name, it.formats, all, it.results)
+}
+
+# After the last row: `how` is what came then.
+proc _finish(db, how: Int) {
+    if how == _DONE { _count(db) }
+    elif how == _EMPTY { db._changed := 0 }
+    elif how == _BYTES_IN or how == _BYTES_OUT { _no_copy(db, how, false) }
+    _until_ready(db)
+}
+
+# INSERT 0 5, UPDATE 3, SELECT 10, CREATE TABLE
+proc _count(db) {
+    alloc said := db._wire.text(db._wire.from)
+    db._changed := 0
+    if said[:7] in ["INSERT ", "UPDATE ", "DELETE "] or said[:6] == "MERGE " or said[:5] == "COPY " {
+        alloc at := length(said)
+        loop said[at - 1] != " " { at -= 1 }
+        db._changed := int(said[at:])
+    }
+}
+
+proc _no_copy(db, how: Int, simple: Bool) {
+    if how == _BYTES_IN {
+        db._wire.put("f", [string_bytes("no data\0")])
+        # The first one was not heard.
+        if not simple { db._wire.put("S", []) }
+        _send(db)
+        try { _until_ready(db) } except _: DatabaseError { }
+    } else {
+        loop _next(db) != _READY { }
+        _is_ready(db)
+    }
+    raise("ValueError", "postgres: use " + (how == _BYTES_IN ? "insert or copy_in" : "copy_out") + " for this statement")
+}
+
+# --- Rows ------------------------------------------------------------------------------------------------
+
+proc _row(w: Dict, it: Dict, as_list: Bool) {
+    alloc b: Bytes := w.buf
+    alloc hows: Bytes := it.hows
+    alloc keys := it.keys
+    alloc at: Int := w.from + 2
+    alloc end: Int := w.to
+    alloc out := as_list ? [] : {}
+    for i, how in hows {
+        if at + 4 > end { w.wrong() }
+        alloc size := b[at] << 24 | b[at + 1] << 16 | b[at + 2] << 8 | b[at + 3]
+        at += 4
+        alloc v := none
+        if size < 0x80000000 {
+            alloc to := at + size
+            if to > end { w.wrong() }
+            if how == 0 { v := bytes_to_string(b[at:to]) }
+            elif how == 1 or how == 8 {
+                # 2, 4 or 8 bytes, the first with the sign
+                alloc n := how == 1 and b[at] > 127 ? -1 : 0
+                loop at < to {
+                    n := n << 8 | b[at]
+                    at += 1
+                }
+                v := n
+            }
+            elif how == 2 { v := b[at] == 1 }
+            elif how == 3 {
+                alloc n := 0
+                loop at < to {
+                    n := n << 8 | b[at]
+                    at += 1
+                }
+                v := bits_to_float(n)
+            }
+            elif how == 4 { v := b[at:to] }
+            else { v := values_of.read(bytes_to_string(b[at:to]), how, it.oids[i]) }
+            at := to
+        }
+        if as_list { append(out, v) } else { out[keys[i]] := v }
+    }
+    return out
+}
+
+proc _all(db, it, values, as_list): List {
+    alloc how := _execute(db, it, values)
+    alloc out := []
+    alloc w := db._wire
+    loop how == _ROW {
+        append(out, _row(w, it, as_list))
+        how := _next(db)
+    }
+    _finish(db, how)
+    return out
+}
+
+proc _first(db, it, values, only_value) {
+    alloc how := _execute(db, it, values)
+    alloc out := none
+    if how == _ROW { out := _row(db._wire, it, only_value) }
+    loop how == _ROW { how := _next(db) }
+    _finish(db, how)
+    return only_value and out != none ? (length(out) == 0 ? none : out[0]) : out
+}
+
+# The rows of an each() are read through a portal, which gives as many as it is asked for.
+#
+#   portal    its name
+#   rows      those that have come
+#   done      there are no more on the server
+#   many      how many to ask for
+proc _portal(db, it, values): Dict {
+    db._names += 1
+    alloc one := {it: it, portal: f"omg{db._names}", rows: [], done: false, many: 100}
+    _bind(db, it, values, one.portal)
+    append(db._reading, one)
+    alloc good := false
+    try {
+        _fetch(db, one, one.many)
+        good := true
+    } finally { if not good { list_pop(db._reading) } }
+    return one
+}
+
+proc _no_portal(db, one) {
+    if db._stage == _WAITING { return none }
+    if not one.done { wire.close(db._wire, "P", one.portal) }
+    if length(db._reading) == 0 or db._state != _IDLE { _sync(db) }
+}
+
+proc _fetch(db, one, many: Int) {
+    alloc w := db._wire
+    wire.execute(w, one.portal, many)
+    w.put("H", [])
+    db._sql := one.it.sql
+    alloc size := 0
+    try {
+        _send(db)
+        alloc how := _after_bind(db)
+        alloc rows := one.rows
+        loop how == _ROW {
+            size += w.to - w.from
+            append(rows, _row(w, one.it, false))
+            how := _next(db)
+        }
+        one.done := how != _SUSPENDED
+        if how == _DONE { _count(db) }
+        if how == _BYTES_IN or how == _BYTES_OUT { _no_copy(db, how, false) }
+        db._stage := _OPEN
+    } finally { if db._stage == _WAITING { db._cut() } }
+    if not one.done and size > 0 {
+        many := many * _BATCH // size
+        one.many := many < 1 ? 1 : (many > 10000 ? 10000 : many)
+    }
+}
+
+# --- Rows by the thousand -------------------------------------------------------------------------------------
+
+proc _copy_begin(db, sql: String, wanted: Int) {
+    if str_find(sql, "\0") >= 0 { raise("ValueError", "postgres: a statement cannot have a zero character in it") }
+    db._wire.put("Q", [string_bytes(sql + "\0")])
+    db._synced := true
+    db._sql := sql
+    _send(db)
+    alloc how := _next(db)
+    if how == wanted { return none }
+    if how == _BYTES_IN or how == _BYTES_OUT { _no_copy(db, how, true) }
+    loop how != _READY { how := _next(db) }
+    _is_ready(db)
+    raise("ValueError", "postgres: this is no COPY " + (wanted == _BYTES_IN ? "FROM STDIN" : "TO STDOUT"))
+}
+
+# False when the server wants no more, because something was wrong.
+proc _copy_put(db, data: Bytes): Bool {
+    db._wire.put("d", [data])
+    db._wire.flush()
+    return not db._link.waiting(0)
+}
+
+proc _copy_end(db): Int {
+    db._wire.put("c", [])
+    db._wire.flush()
+    loop true {
+        alloc how := _next(db)
+        if how == _DONE { _count(db) }
+        if how == _READY { break }
+    }
+    _is_ready(db)
+    return db._changed
+}
+
+# The program could not go on: the server forgets what it has.
+proc _copy_stop(db) {
+    if db._link == none or db._stage != _WAITING { return none }
+    alloc error := db.last_error
+    db._wire.put("f", [string_bytes("the program has given up\0")])
+    db._wire.flush()
+    try { _until_ready(db) } except _: DatabaseError { }
+    db.last_error := error
+}
+
+# --- Errors -----------------------------------------------------------------------------------------------------
+
+alloc _NAMES := freeze({
+    "23000": "integrity_constraint_violation", "23001": "restrict_violation", "23502": "not_null_violation", "23503": "foreign_key_violation",
+    "23505": "unique_violation", "23514": "check_violation", "23P01": "exclusion_violation", "22001": "string_data_right_truncation",
+    "22003": "numeric_value_out_of_range", "22012": "division_by_zero", "22P02": "invalid_text_representation", "25006": "read_only_sql_transaction",
+    "25P02": "in_failed_sql_transaction", "28000": "invalid_authorization_specification", "28P01": "invalid_password", "3D000": "invalid_catalog_name",
+    "40001": "serialization_failure", "40P01": "deadlock_detected", "42501": "insufficient_privilege", "42601": "syntax_error",
+    "42703": "undefined_column", "42883": "undefined_function", "42P01": "undefined_table", "42P07": "duplicate_table", "53100": "disk_full",
+    "53300": "too_many_connections", "55P03": "lock_not_available", "57014": "query_canceled", "57P01": "admin_shutdown",
+    "57P03": "cannot_connect_now", "P0001": "raise_exception"
+})
+
+# The fields of an error or a notice, each behind a letter.
+proc _error(w, sql: String?): Dict {
+    alloc said := {}
+    alloc at := w.from
+    loop at < w.to and w.buf[at] != 0 {
+        alloc text := w.text(at + 1)
+        said[chr(w.buf[at])] := text
+        at += length(string_bytes(text)) + 2
+    }
+    alloc of := proc(letter) { return has_key(said, letter) ? said[letter] : none }
+    alloc code := of("C") ?? ""
+    alloc place := of("P")
+    alloc column := of("c")
+    return {
+        code: code, name: has_key(_NAMES, code) ? _NAMES[code] : none, message: of("M") ?? "", detail: of("D"), hint: of("H"),
+        schema: of("s"), table: of("t"), column: column, columns: column == none ? [] : [column], constraint: of("n"), sql: sql,
+        place: place == none ? none : int(place) - 1, severity: of("V") ?? of("S") ?? "ERROR"
+    }
+}
+
+proc _kind_of(code: String): String {
+    if code[:2] == "23" { return "DatabaseError.Constraint" }
+    if code in ["40001", "40P01", "55P03", "53300"] { return "DatabaseError.Busy" }
+    if code == "57014" { return "DatabaseError.Timeout" }
+    if code[:2] == "28" or code == "42501" { return "DatabaseError.Denied" }
+    if code[:2] == "08" or code in ["57P01", "57P02", "57P03"] { return "NetError.Closed" }
+    return "DatabaseError"
+}
+
+# Raise what the server has just said, when it is ready for the next statement.
+proc _fail(db) {
+    alloc error := _error(db._wire, db._sql)
+    alloc fatal := error.severity == "FATAL" or error.severity == "PANIC"
+    if fatal {
+        db._stage := _OVER              # there is nothing left to stop
+        db._cut()
+    } else {
+        if not db._synced {
+            # What was put together for later is still right.
+            db._wire.put("S", [])
+            db._synced := true
+            _send(db)
+        }
+        loop true {
+            alloc how := db._wire.next()
+            if how == _READY { break }
+            if how != _ERROR { _aside(db, how) }
+        }
+        _is_ready(db)
+    }
+    db.last_error := error
+    raise(_kind_of(error.code), "postgres: " + error.message + (error.place == none ? "" : f" (character {error.place + 1} of the statement)"))
+}
+
+# --- Coming and going -----------------------------------------------------------------------------------------------
+
+# A connection to the server on which nothing was said yet, encrypted if it has to be.
+proc _dial(place: Dict, until: Int) {
+    alloc where := place.host[:1] == "/" ? f"unix:{place.host}/.s.PGSQL.{place.port}" : place.host
+    alloc link := place.connect == none ? net.connect(where, place.port, {deadline: until}) : place.connect(where, place.port)
+    link.timeout_ms := none
+    link.deadline := until
+    if place.tls == none { return link }
+    alloc good := false
+    try {
+        link.write(wire.TLS)
+        # Not one byte more: what a stranger puts behind it would count as said by the server.
+        alloc said := link.read(1)
+        if length(said) == 0 { raise("NetError.Closed", "postgres: the server has closed the connection") }
+        if said[0] != 83 { raise("NetError.Tls", f"postgres: the server at {place.host} does not encrypt. In a network that you trust, say sslmode=disable") }
+        alloc secure := none
+        try { secure := tls.start(link, place.host, {**place.tls, timeout_ms: none, deadline: until}) } except err: NetError.Tls {
+            raise("NetError.Tls", err[str_find(err, ": ") + 2:] + (has_key(place.tls, "ca") ? "" : ". If the server has a certificate of its own, name its authority: sslrootcert=FILE in the address, or the option tls: {ca: FILE}"))
+        }
+        good := true
+        return secure
+    } finally { if not good { link.close() } }
+}
+
+# Tell the server that nobody waits any more for what this connection has asked. That goes over a connection of its own.
+proc _stop(db) {
+    if db._key == none { return none }
+    alloc link := _dial(db._place, clock_ms() + _LAST_WORDS)
+    try {
+        link.write(bytes.concat([wire.CANCEL, db._key]))
+        # It does not answer, and hangs up when it has passed that on.
+        link.read(1)
+    } finally { link.close() }
+}
+
+# What has come while nobody had asked.
+proc _hear(db) {
+    db._link.deadline := clock_ms() + _GRACE
+    try { loop db._wire.more() { _aside(db, db._wire.next()) } } except _: NetError {
+        db._cut()
+        raise()
+    } finally { if db._link != none { db._link.deadline := none } }
+}
+
+proc _still_there(db) {
+    db._link.deadline := clock_ms() + _GRACE
+    try { db.script("") } finally { if db._link != none { db._link.deadline := none } }
+}
+
+# What ties a login to the certificate of the server ("tls-server-end-point", RFC 5929): a digest of it, by the
+# method with which it was signed.
+proc _tie(link): Bytes? {
+    alloc c := link.info.certificate
+    if c == none { return none }
+    alloc parsed := x509.parse(c)
+    if parsed == none { return none }
+    return crypto.hash(parsed.sig_hash in ["sha384", "sha512"] ? parsed.sig_hash : "sha256", c)
+}
+
+# --- Login ---------------------------------------------------------------------------------------------------------
+
+proc _login(db, password: String) {
+    alloc place := db._place
+    alloc w := db._wire
+    db._synced := true                  # nothing more has to be sent after an error
+    db._sql := none
+    alloc settings := {user: place.user, database: place.database, client_encoding: "UTF8", DateStyle: "ISO"}
+    if place.name != "" { settings.application_name := place.name }
+    for name, value in place.settings { settings[name] := value }
+    for name, value in settings { if str_find(name + value, "\0") >= 0 { raise("ValueError", f"postgres.connect: there is a zero character in {name}") } }
+    db._stage := _WAITING
+    wire.hello(w, settings)
+    alloc scram := none
+    alloc passed := false
+    alloc tied := false                 # the login holds for this encrypted connection only
+    loop true {
+        alloc how := _next(db)
+        if how == _READY { break }
+        if how == _KEY { db._key := w.buf[w.from:w.to] }
+        if how != _AUTH { continue }
+        alloc wants := w.u32(w.from)
+        if wants == 0 {
+            # Who began to prove that it knows the password has to end it.
+            if scram != none and not passed { raise("NetError", "postgres: the server cannot be trusted: it stopped in the middle of the login") }
+            if place.tied == "require" and not tied { raise("NetError", "postgres: channel_binding=require, and the server does not offer that") }
+            continue
+        }
+        if wants in [3, 5, 10] and place.password == "" { raise("DatabaseError.Denied", f"postgres: the server wants a password for {place.user}, and there is none") }
+        if wants == 10 {
+            alloc known := []
+            alloc at := w.from + 4
+            loop at < w.to and w.buf[at] != 0 {
+                append(known, w.text(at))
+                at += length(known[-1]) + 1
+            }
+            alloc tie := place.tls == none or place.tied == "disable" ? none : _tie(db._link)
+            tied := tie != none and "SCRAM-SHA-256-PLUS" in known
+            if not tied and not "SCRAM-SHA-256" in known { raise("SystemError.Unsupported", f"postgres: the server knows only these logins: {list_join(known, ", ")}") }
+            scram := login.Scram(password, none, tied ? tie : none, tie != none)
+            alloc first := string_bytes(scram.first())
+            w.put("p", [string_bytes(tied ? "SCRAM-SHA-256-PLUS\0" : "SCRAM-SHA-256\0"), wire.u32(length(first)), first])
+        } elif wants == 11 and scram != none {
+            # That takes long on purpose, and is not the server's fault.
+            alloc from := clock_ms()
+            w.put("p", [string_bytes(scram.answer(bytes_to_string(w.buf[w.from + 4:w.to])))])
+            db._link.deadline += clock_ms() - from
+        } elif wants == 12 and scram != none {
+            scram.check(bytes_to_string(w.buf[w.from + 4:w.to]))
+            passed := true
+        } elif wants == 5 {
+            w.put("p", [string_bytes(login.md5(place.user, place.password, w.buf[w.from + 4:w.from + 8]) + "\0")])
+        } elif wants == 3 {
+            # Whoever listens on the way would have it.
+            if not place.near and place.tls == none { raise("DatabaseError.Denied", "postgres: the server wants the password as it is, and the connection is not encrypted") }
+            w.put("p", [string_bytes(place.password + "\0")])
+        } else { raise("SystemError.Unsupported", f"postgres: the server wants a login of a kind that is not there ({wants})") }
+        w.flush()
+    }
+    _is_ready(db)
+}

@@ -1,0 +1,101 @@
+;;;omg
+
+# std/postgres/login.omg: how a program shows a PostgreSQL server that it knows the password, without
+# sending it (SCRAM-SHA-256, RFC 5802 and 7677; MD5 for old ones).
+
+import "../bytes.omg" as bytes
+import "../crypto.omg" as crypto
+import "../unicode.omg" as unicode
+
+# "md5" and a digest of the digest of password and name.
+proc md5(user: String, password: String, salt: Bytes): String {
+    alloc first := crypto.hash_hex("md5", password + user)
+    return "md5" + crypto.hash_hex("md5", string_bytes(first) + salt)
+}
+
+# One login by SCRAM-SHA-256, with a password as from prepared(). `tie` is what ties it to an encrypted connection
+# ("-PLUS"), and `could` whether we could have done that when the server does not offer it: a server that did will see
+# that somebody on the way has hidden it.
+#
+#     first()          what the program says first
+#     answer(said)     what it says to the first answer of the server
+#     check(said)      looks whether the server knows the password as well: a stranger does not
+class Scram {
+    proc init(password: String, nonce: String? := none, tie: Bytes? := none, could: Bool := false) {
+        self.password := password
+        self.nonce := nonce ?? bytes.base64_encode(random_bytes(18))
+        self._proof := ""
+        self._tie := tie ?? to_bytes([])
+        self._head := tie != none ? "p=tls-server-end-point,," : (could ? "y,," : "n,,")
+    }
+
+    proc first(): String { return self._head + "n=,r=" + self.nonce }
+
+    proc answer(said: String): String {
+        alloc parts := _parts(said)
+        if has_key(parts, "e") or not (has_key(parts, "r") and has_key(parts, "s") and has_key(parts, "i")) { _refuse("its answer makes no sense") }
+        alloc turns := 0
+        alloc salt := none
+        try {
+            turns := int(parts.i)
+            salt := bytes.base64_decode(parts.s)
+        } except _: ValueError { _refuse("its answer makes no sense") }
+        if length(parts.r) <= length(self.nonce) or parts.r[:length(self.nonce)] != self.nonce { _refuse("it did not repeat what it was sent") }
+        # A server that wants millions of turns only wants to keep the program busy.
+        if turns < 1 or turns > 10000000 { _refuse(f"it asks for {turns} turns") }
+        alloc salted := _salted(self.password, salt, turns)
+        alloc last := f"c={bytes.base64_encode(string_bytes(self._head) + self._tie)},r={parts.r}"
+        alloc all := "n=,r=" + self.nonce + "," + said + "," + last
+        alloc client := crypto.hmac("sha256", salted, "Client Key")
+        alloc proof := bytes.xor(client, crypto.hmac("sha256", crypto.sha256(client), all))
+        self._proof := bytes.base64_encode(crypto.hmac("sha256", crypto.hmac("sha256", salted, "Server Key"), all))
+        return last + ",p=" + bytes.base64_encode(proof)
+    }
+
+    proc check(said: String) {
+        alloc parts := _parts(said)
+        if self._proof == "" or not has_key(parts, "v") or not crypto.constant_time_eq(parts.v, self._proof) { _refuse("it does not know the password itself") }
+        return none
+    }
+}
+
+# That takes long on purpose, and is the same for each connection to a server: the last one is kept.
+alloc _last := {}
+proc _salted(password: String, salt: Bytes, turns: Int): Bytes {
+    alloc for_what := [password, salt, turns]
+    if not has_key(_last, "for_what") or _last.for_what != for_what {
+        _last.key := crypto.pbkdf2("sha256", password, salt, turns, 32)
+        _last.for_what := for_what
+    }
+    return _last.key
+}
+
+proc _refuse(why: String) { raise("NetError", "postgres: the server cannot be trusted: " + why) }
+
+proc _parts(said: String): {String} {
+    alloc out := {}
+    alloc from := 0
+    loop from <= length(said) {
+        alloc to := str_find(said, ",", from)
+        if to < 0 { to := length(said) }
+        if to - from >= 2 and said[from + 1] == "=" { out[said[from]] := said[from + 2:to] }
+        from := to + 1
+    }
+    return out
+}
+
+# A password in the one form that both sides count with (SASLprep, RFC 4013). The server does the same when a password is
+# set, but takes it as it is when it has a character that Unicode did not know in 2002, or that is not allowed there. So
+# who logs in tries this one, and then the password as it is if that is another one.
+proc prepared(password: String): String {
+    if length(string_bytes(password)) == length(password) { return password }        # ASCII only
+    alloc out := []
+    for c in password {
+        alloc n := ascii(c)
+        # Other blanks are a blank, and some characters nothing.
+        if n == 0xA0 or n == 0x1680 or n >= 0x2000 and n <= 0x200B or n == 0x202F or n == 0x205F or n == 0x3000 { append(out, " ") }
+        elif n in [0xAD, 0x34F, 0x1806, 0x180B, 0x180C, 0x180D, 0x200C, 0x200D, 0x2060, 0xFEFF] or n >= 0xFE00 and n <= 0xFE0F { continue }
+        else { append(out, c) }
+    }
+    return unicode.normalize(list_join(out, ""), "NFKC")
+}

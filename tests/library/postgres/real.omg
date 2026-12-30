@@ -1,0 +1,150 @@
+;;;omg
+# std/postgres with a real server, whose address is the first argument. The second is the folder for files.
+# postgres.sh starts one.
+
+import "std/csv" as csv
+import "std/decimal" as decimal
+import "std/errors" as errors
+import "std/io" as io
+import "std/postgres" as postgres
+import "std/random" as random
+import "std/test" as test
+
+alloc where := args[1]
+alloc t := test.suite("a real server")
+proc kind_of(f: Proc): String { try { f() } except err { return errors.kind(err) } return "no error" }
+
+alloc db := postgres.connect(where, {name: "omg-test"})
+t.check(int(db.version[:2]) >= 9, "PostgreSQL " + db.version)
+db.script("DROP SCHEMA IF EXISTS shop CASCADE; CREATE SCHEMA shop; SET search_path = shop; CREATE TABLE users (id serial PRIMARY KEY, name text UNIQUE NOT NULL, age int CHECK (age > 0)); CREATE TABLE orders (id serial PRIMARY KEY, by_whom int REFERENCES users DEFERRABLE INITIALLY DEFERRED, total float8)")
+t.eq(db.tables(), ["orders", "users"], "tables")
+
+# --- Values, there and back ---------------------------------------------------------------------
+
+alloc whole := [0, 1, -1, 32767, -32768, 2147483647, -2147483648, 9223372036854775807, 0 - 9223372036854775807 - 1]
+alloc floats := [0.0, 0.1, -1.5, 1e300, 5e-324, 1.7976931348623157e308, 1e308 * 10.0, 0.0 - 1e308 * 10.0, 12345678.9]
+alloc texts := ["", "é漢😀", "a'b\"c\\d", "\n\t\r", "NULL", "{}", ",", " ", "\u0001"]
+alloc blobs := [to_bytes([]), to_bytes([0, 255, 92, 39]), bytes_repeat(7, 300000)]
+for [type, some] in [["int8", whole], ["float8", floats], ["text", texts], ["bytea", blobs], ["bool", [true, false]], ["varchar", texts]] {
+    t.eq([db.value(f"SELECT $1::{type}", [x]) for x in some], some, type)
+    t.eq(db.value(f"SELECT $1::{type}", [none]), none, type + ", NULL")
+    if type != "bytea" { t.eq(db.value(f"SELECT $1::{type}[]", [some]), some, type + "[]") }
+}
+t.eq([db.value("SELECT $1::int2", [-7]), db.value("SELECT $1::int4", [-7]), db.value("SELECT $1::float4", [0.1]), db.value("SELECT $1::oid", [4294967295])], [-7, -7, 0.1, 4294967295], "short ones")
+t.eq(db.value("SELECT $1::bytea[]", [blobs[1:]]), blobs[1:], "bytea[]")
+t.eq(db.value("SELECT $1::int[]", [[[1, 2], [3, none]]]), [[1, 2], [3, none]], "lists in a list")
+t.eq(db.value("SELECT '[0:1][5:6]={{1,2},{3,4}}'::int[]"), [[1, 2], [3, 4]], "a list that begins elsewhere")
+t.eq(db.value("SELECT $1::jsonb", [{a: [1, 2.5, none, "é\"\\"], b: {}}]), {a: [1, 2.5, none, "é\"\\"], b: {}}, "jsonb")
+t.eq(db.value("SELECT $1::jsonb::text", [[1, "x"]]), "[1, \"x\"]", "JSON as a text")
+t.eq(db.value("SELECT $1::json[]", [[{a: 1}, [1]]]), [{a: 1}, [1]], "json[]")
+t.eq(db.rows("SELECT 'NaN'::float8::text, DATE '2024-02-29', TIMESTAMP '2024-02-29 12:30:00.5', INTERVAL '1 day', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid, '10.0.0.1'::inet, '(1,2)'::point, 'x'::char(3)"), [["NaN", "2024-02-29", "2024-02-29 12:30:00.5", "1 day", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "10.0.0.1", "(1,2)", "x  "]], "others are texts")
+alloc d := decimal.of
+t.eq(db.value("SELECT $1::numeric + $2::numeric", [d("0.1"), "0.2"]), d("0.3"), "numeric counts exactly")
+t.eq(db.value("SELECT sum(x) FROM unnest($1::numeric[]) AS x", [[d("1.10"), 2, d("-0.0000000000000000000000000001")]]).fixed(2), "3.10", "a sum")
+alloc numbers := [d("0"), d("-1"), d("1e40"), d("1e-40"), d("123456789012345678901234567890.123456789"), none]
+t.eq(db.value("SELECT $1::numeric[]", [numbers]), numbers, "numeric[]")
+t.eq(["" + x for x in db.value("SELECT ARRAY['NaN', 'Infinity', '-Infinity']::numeric[]")], ["nan", "inf", "-inf"], "what is no number")
+t.eq(db.value("SELECT $1::jsonb", [{price: d("1.50")}]), {price: "1.5"}, "an object in JSON")
+class Colour { proc init(name) { self.name := name } proc to_data() { return self.name } }
+t.eq(db.value("SELECT $1::text", [Colour("red")]), "red", "an object says what is written for it")
+t.eq(kind_of(proc() { db.value("SELECT $1::text", [t]) }), "TypeError", "one that does not say")
+db.script("CREATE TYPE mood AS ENUM ('good', 'so so')")
+t.eq(db.value("SELECT $1::mood[]::text", [["so so", "good"]]), "{\"so so\",good}", "a list of a type of one's own")
+t.eq(db.rows("SELECT n FROM generate_series(1, 5) AS n WHERE n = ANY($1)", [[2, 4, 9]]), [[2], [4]], "ANY")
+
+# --- Errors -----------------------------------------------------------------------------------------
+
+t.eq(db.value("INSERT INTO users (name, age) VALUES ($1, $2) RETURNING id", ["Ada", 36]), 1, "RETURNING")
+t.eq(kind_of(proc() { db.run("INSERT INTO users (name) VALUES ('Ada')") }), "DatabaseError.Constraint", "UNIQUE")
+t.eq([db.last_error.code, db.last_error.table, db.last_error.constraint, db.last_error.schema], ["23505", "users", "users_name_key", "shop"], "its rule")
+t.eq(kind_of(proc() { db.run("INSERT INTO users (age) VALUES (3)") }), "DatabaseError.Constraint", "NOT NULL")
+t.eq(db.last_error.columns, ["name"], "its column")
+t.eq(kind_of(proc() { db.run("INSERT INTO users (name, age) VALUES ('Bob', -3)") }), "DatabaseError.Constraint", "CHECK")
+t.eq(kind_of(proc() { db.run("INSERT INTO orders (by_whom) VALUES (99)") }), "DatabaseError.Constraint", "a foreign key that is looked at in the end")
+t.eq(kind_of(proc() { db.run("SELECT * FROM nothing") }), "DatabaseError", "no such table")
+t.eq([db.last_error.name, db.last_error.place], ["undefined_table", 14], "where in the statement")
+t.eq(kind_of(proc() { db.run("SET ROLE nobody_at_all") }), "DatabaseError", "no such role")
+t.eq([kind_of(proc() { db.run("COPY users FROM STDIN") }), kind_of(proc() { db.run("COPY users TO STDOUT") }), kind_of(proc() { db.script("COPY users FROM STDIN") }), kind_of(proc() { db.copy_in("SELECT 1", to_bytes([])) })], list_repeat("ValueError", 4), "COPY in the wrong place")
+t.eq(db.value("SELECT count(*) FROM users"), 1, "it goes on after all of them")
+
+alloc slow := postgres.connect(where, {timeout_ms: 200})
+t.eq(kind_of(proc() { slow.value("SELECT pg_sleep(20)::text") }), "DatabaseError.Timeout", "a statement that takes too long")
+t.eq(slow.value("SELECT 1"), 1, "and the next one")
+
+# --- Transactions -------------------------------------------------------------------------------------
+
+t.eq(kind_of(proc() { db.transaction(proc() { db.run("DELETE FROM users") raise("ValueError", "no") }) }), "ValueError", "undone")
+db.transaction(proc() {
+    db.run("UPDATE users SET age = 37")
+    try { db.transaction(proc() { db.run("INSERT INTO users (name) VALUES ('Ada')") }) } except _: DatabaseError.Constraint { }
+    db.run("INSERT INTO users (name) VALUES ('Bob')")
+})
+t.eq(db.rows("SELECT name, age FROM users ORDER BY name"), [["Ada", 37], ["Bob", none]], "one in another")
+t.eq(kind_of(proc() { db.transaction(proc() { db.run("INSERT INTO orders (by_whom) VALUES (99)") }) }), "DatabaseError.Constraint", "an error at the end")
+t.eq(kind_of(proc() { db.transaction(proc() { db.run("INSERT INTO orders (total) VALUES (1)") }, "read only") }), "DatabaseError", "read only")
+alloc second := postgres.connect(where, {settings: {search_path: "shop"}})
+alloc tries := 0
+t.eq(kind_of(proc() {
+    db.transaction(proc() {
+        db.value("SELECT sum(age) FROM users")
+        second.transaction(proc() { second.value("SELECT sum(age) FROM users") second.run("INSERT INTO users (name, age) VALUES ('Eve', 1)") }, "serializable")
+        db.run("INSERT INTO users (name, age) VALUES ('Mallory', 2)")
+        }, "serializable")
+    }), "DatabaseError.Busy", "two that saw what the other changed")
+t.eq(db.value("SELECT count(*) FROM users"), 3, "only one of them was done")
+second.run("SET lock_timeout = 50")
+db.transaction(proc() {
+    db.run("UPDATE users SET age = 1 WHERE name = 'Ada'")
+    t.eq(kind_of(proc() { second.run("UPDATE users SET age = 2 WHERE name = 'Ada'") }), "DatabaseError.Busy", "a row that another one has")
+})
+
+# --- Tables that change ----------------------------------------------------------------------------------
+
+db.script("CREATE TABLE plans (a int); INSERT INTO plans VALUES (1)")
+t.eq(db.query("SELECT * FROM plans"), [{a: 1}], "a table")
+second.script("ALTER TABLE plans ADD COLUMN b text DEFAULT 'new'")
+t.eq(db.query("SELECT * FROM plans"), [{a: 1, b: "new"}], "with another column")
+db.run("DISCARD ALL")
+db.run("SET search_path = shop")
+t.eq(db.query("SELECT * FROM plans"), [{a: 1, b: "new"}], "after DISCARD ALL")
+
+# --- Many rows ----------------------------------------------------------------------------------------------
+
+alloc dice := random.Source(5)
+alloc letters := ["a", "\t", "\n", "\\", "é", "\r", ".", "N", "\"", ",", " ", "\u0001"]
+db.script("CREATE TABLE many (id int, name text, total float8, data bytea, tags text[], told jsonb, ok bool)")
+alloc sent := [[i, dice.chance(0.1) ? none : list_join([dice.pick(letters) for _ in 0..dice.between(0, 5)], ""), dice.between(0, 1000) / 7.0, dice.chance(0.5) ? none : random_bytes(dice.between(0, 9)), [dice.pick(letters), none], {a: dice.pick(letters)}, dice.chance(0.5)] for i in 0..3000]
+t.eq(db.insert(["shop", "many"], ["id", "name", "total", "data", "tags", "told", "ok"], sent), 3000, "insert")
+t.eq(db.rows("SELECT * FROM many ORDER BY id") == sent, true, "the same rows come back")
+alloc seen := []
+db.each("SELECT id FROM many ORDER BY id", [], proc(row) { append(seen, row.id) if row.id == 500 { db.value("SELECT 1") } })
+t.eq(seen, [i for i in 0..3000], "each")
+t.eq(kind_of(proc() { db.insert("many", ["id"], [[i < 2000 ? i : "x"] for i in 0..100000]) }), "DatabaseError", "a wrong value among many")
+t.eq(kind_of(proc() { db.insert("many", ["id"], [[1], [1, 2]]) }), "ValueError", "a row that is too long")
+t.eq(db.value("SELECT count(*) FROM many"), 3000, "nothing of them is there")
+
+alloc file := io.Writer(args[2] + "/many.csv")
+t.eq(db.copy_out("COPY (SELECT id, name, total FROM many ORDER BY id) TO STDOUT WITH (FORMAT csv, NULL 'none', FORCE_QUOTE (name))", file), 3000, "copy_out")
+file.close()
+alloc table := csv.parse(read_file(args[2] + "/many.csv"))
+t.eq([row[1] for row in table] == [row[1] ?? "none" for row in sent], true, "csv reads what PostgreSQL writes")
+db.run("CREATE TABLE copied (id int, name text, total float8)")
+t.eq(db.copy_in("COPY copied FROM STDIN WITH (FORMAT csv, NULL 'none')", io.Reader(args[2] + "/many.csv")), 3000, "copy_in")
+t.eq(db.value("SELECT count(*) FROM copied JOIN many USING (id) WHERE copied.name IS NOT DISTINCT FROM many.name AND copied.total = many.total"), 3000, "the same")
+
+# --- What others say -------------------------------------------------------------------------------------------
+
+db.listen("Some channel")
+second.notify("Some channel", "héllo")
+second.transaction(proc() { second.notify("Some channel", "two") })
+t.eq([db.notification(5000).text, db.notification(5000).text, db.notification(30), db.notification(0)], ["héllo", "two", none, none], "notifications")
+db.unlisten("Some channel")
+
+# --- The end ------------------------------------------------------------------------------------------------------
+
+second.run("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'omg-test'")
+t.eq([kind_of(proc() { db.value("SELECT 1") }), kind_of(proc() { db.value("SELECT 1") })], ["NetError.Closed", "NetError.Closed"], "the server ends a connection")
+second.script("DROP SCHEMA shop CASCADE")
+second.close()
+t.eq(kind_of(proc() { second.value("SELECT 1") }), "ValueError", "closed")
+t.finish()
