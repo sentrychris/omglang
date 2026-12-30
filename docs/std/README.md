@@ -75,12 +75,12 @@ this kind. In the pages a module has the name of its file: `str.trim` is `trim` 
 | [`std/html`](html.md) | HTML, read as a browser reads it. |
 | [`std/xml`](xml.md) | XML, read and written: feeds, maps of sites, drawings, answers of older services, and the files inside of documents. |
 | [`std/template`](template.md) | Texts with places to fill in, for web pages, mails and configuration files. |
-| [`std/tar`](tar.md) | Archives as tar makes them: folders and files in one file, for backups, packages and containers. |
 
-## Data made smaller
+## Archives, and data made smaller
 
 | Module | What it is for |
 | --- | --- |
+| [`std/tar`](tar.md) | Archives as tar makes them: folders and files in one file, for backups, packages and containers. |
 | [`std/gzip`](gzip.md) | Files made smaller as gzip does it (RFC 1952), which every system and every web server understands. |
 | [`std/zstd`](zstd.md) | Files made smaller as zstd does it (Zstandard, RFC 8878): newer than gzip, and faster for the same size, above all where they are unpacked. |
 | [`std/zlib`](zlib.md) | Making bytes smaller, with a sum behind them (RFC 1950), as PNG and PDF files and Git have it. |
