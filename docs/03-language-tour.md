@@ -453,6 +453,36 @@ proc show(x) {
 emit [show({name: "Ada"}), show(7), show(none), show([])]     # ["Ada", "number 7", "nothing", "something else"]
 ```
 
+A proc or a class that works with values of any type, but always the same one, has a *type parameter*. It stands in
+`< >` behind the name, and is a type in everything below:
+
+```omg
+class Stack<T> {
+    alloc items: [T] := []
+    proc push(x: T) { append(self.items, x) }
+    proc pop(): T? { return self.items == [] ? none : list_pop(self.items) }
+}
+proc first<T>(items: [T], fits: proc(T): Bool): T? {
+    for x in items { if fits(x) { return x } }
+    return none
+}
+proc larger<N: Int | Float>(a: N, b: N): N { return a > b ? a : b }
+
+alloc numbers: Stack<Int> := Stack()
+numbers.push(3)
+emit numbers.pop()                                                      # 3
+emit first(["Ada", "Linus"], proc(name) { return length(name) > 3 })    # Linus
+emit larger(2.5, 1.5)                                                   # 2.5
+```
+
+`Stack<Int>` is a stack of Ints, and `first` gives a String for a list of Strings. What stands behind the colon, as in
+`<N: Int | Float>`, is what the type has to be. Names for types and interfaces can have type parameters
+as well: `type Maybe<T> := T | None`. Nobody writes them in a call: it is `Stack()` and
+`first(names, f)`, and what they are is seen from the values.
+
+These are for [`omg --check`](07-debugging.md#static-checking), which finds `numbers.push("four")` before the
+program runs. While it runs, only what stands behind the colon is tested.
+
 Types are never needed, but what is written holds. This raises a
 TypeError that names the parameter, at the call and not three calls later:
 
@@ -469,7 +499,7 @@ items included. It also knows what operators and builtins take, so it
 finds `length(5)` in a program that has no types at all.
 
 Two decision records say why it is this way: [the first types](adr/0013-optional-types.md) and
-[types for whole programs](adr/0075-types-for-whole-programs.md), of which the first three steps are built.
+[types for whole programs](adr/0075-types-for-whole-programs.md).
 
 ### Generators: one value after the other
 

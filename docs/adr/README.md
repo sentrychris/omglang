@@ -78,7 +78,7 @@ replaced it.
 | [71](0071-copies-on-windows.md) | Copies of a program on Windows: started anew, with the memory of the first | accepted; built, tested in Wine |
 | [72](0072-several-programs-in-one-file.md) | Several programs in one file, which looks at its name | accepted; built, tested |
 | [74](0074-a-manual-that-is-run.md) | A guide from the first line on, and a manual whose examples are run | accepted; built, two pages about the web wait for the library |
-| [75](0075-types-for-whole-programs.md) | Types for whole programs: names, procs, fields, interfaces, type parameters | accepted; all but type parameters are built |
+| [75](0075-types-for-whole-programs.md) | Types for whole programs: names, procs, fields, interfaces, type parameters | accepted; built, tested; the library does not use type parameters yet |
 | [76](0076-tasks.md) | Many things at once: tasks that change places where they wait, and copies for more processors | accepted; coroutines are built, tasks are not |
 | [77](0077-one-style-for-the-library.md) | One style for the standard library | accepted |
 | [78](0078-databases.md) | Databases: SQLite through its own library, PostgreSQL by its protocol | accepted; SQLite is built, tested on Linux |
