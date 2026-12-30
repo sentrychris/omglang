@@ -84,6 +84,20 @@ macOS `--window` changes nothing, so the line can stay the same.
 pixels (512 or 1024 are made smaller), or an `.ico`, which goes in as it is. A program for the terminal can have one too.
 From a PNG `omg` makes the sizes that Windows asks for, from 16 to 256 pixels.
 
+### Giving it to others
+
+A program that a browser has downloaded is asked about by Windows the first time: "Windows protected your PC", and under
+*More info* there is *Run anyway*. That goes for every program without a signature, whatever it is written in. To say who made it you need a
+certificate for signing code, which costs money, and Microsoft's `signtool`:
+
+```powershell
+signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /sha1 THUMBPRINT game.exe
+```
+
+What `omg --build` writes can be signed like any other program, also with `--icon` and `--debug`, and so can
+`omg.exe`. Sign last: the signature is about the finished file. (Tried on Windows Server 2025 with a certificate of
+our own, without a time stamp. Defender, which looked through seven programs and `omg.exe` there, found nothing.)
+
 ## Rebuilding the toolchain
 
 After changing anything in `src\`:
