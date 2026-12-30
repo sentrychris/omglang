@@ -14,6 +14,9 @@ omg-code --help                               # the options, which are those of 
 It is in the releases for Linux, macOS and Windows, beside `omg`, and on OMG OS. Nothing else has to be installed. For
 languages other than OMG it uses what is there, as VS Code does: language servers, debuggers, `git`, shells.
 
+**Not finished.** Still missing are the colours of syntax and colour themes, snippets and debugging, also where this page or
+[ADR 112](../../docs/adr/0112-a-code-editor-like-vs-code.md) speak of them. It has been tested on Linux x86-64 only.
+
 ## First steps
 
 `F1` or `Ctrl+Shift+P` has every command by its name, with its key beside it. `Ctrl+P` opens a file by some letters of its
