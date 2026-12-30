@@ -87,7 +87,7 @@ happens. When it can get to its end, as when a loop has found nothing, that is r
 File "shop.omg", line 30: the result of place_of() must be Int, but it can end without a return
 ```
 
-`--check` knows that `loop true` without a `break` has no end, and which procs only raise an error. Where
+`--check` knows that `loop true` without a `break` has no end, and which procs and methods only raise an error. Where
 you know better, write what you know at the end: `raise("ValueError", "no such unit")`. After a
 `match` without `else` whose cases all return it says nothing.
 
