@@ -15,6 +15,7 @@ and the packages use the same code.
 | `std/tls/engine.omg`, `client.omg`, `server.omg` | TLS without a network: bytes in, bytes out |
 | `std/tls/trust.omg` | Whom to believe: authorities, names, revoked certificates |
 | `std/crypto/steps.omg`, `curve25519.omg`, `p256.omg`, `rsa.omg` and so on | Curves and RSA, as rows of steps for `_omg_numbers` ([ADR 123](../adr/0123-secrets-in-constant-steps.md)) |
+| `std/crypto/stored.omg`, `der.omg`, `pem.omg`, `locked.omg` | Keys in files, for `std/keys` and `std/tls/keys.omg` ([ADR 131](../adr/0131-keys-and-tokens.md)) |
 | `std/fetch/wire.omg` | HTTP from the side of a client, `std/http/reading.omg` and `loop.omg` from that of a server |
 | `std/websocket/engine.omg` | Frames, without a network |
 | `tools/lib/http.omg`, `inflate.omg`, `tools/browser/tls.omg` and others | Only hand on the old names |

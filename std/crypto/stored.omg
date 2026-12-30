@@ -1,0 +1,249 @@
+;;;omg
+
+# std/crypto/stored.omg: keys as they are kept in files: PEM (RFC 7468) around DER, in the forms of PKCS #1, PKCS #8,
+# SEC 1 and X.509. A part of std/crypto, for std/keys and std/tls.
+#
+#     alloc s := stored.read_secret(read_file("key.pem"), none)       # or a ValueError that says why not
+#     s.kind                                            # "rsa", "p256", "p384", "p521", "ed25519" or "x25519"
+#
+# A secret key is {kind, secret, public}, both bytes, but for RSA `secret` is what rsa.secret_key gives, `public` is n, and
+# {e, pss, parts} come with it: pss says that it is for PSS only, and parts are all the numbers of the key.
+# A public one is {kind, public}, for RSA with e, pss, which is "" for a key that may sign in both ways, and
+# `ready`, which is what rsa.public_key gives.
+
+import "../crypto.omg" as crypto
+import "curve25519.omg" as curve25519
+import "der.omg" as der
+import "locked.omg" as locked
+import "p256.omg" as p256
+import "p384.omg" as p384
+import "p521.omg" as p521
+import "pem.omg" as pem
+import "rsa.omg" as rsa
+
+# The bytes of a number on the curve.
+alloc SIZES := {p256: 32, p384: 48, p521: 66}
+
+alloc _RSA := "1.2.840.113549.1.1.1"
+alloc _RSA_PSS := "1.2.840.113549.1.1.10"
+alloc _EC := "1.2.840.10045.2.1"
+alloc _CURVES := {"1.2.840.10045.3.1.7": "p256", "1.3.132.0.34": "p384", "1.3.132.0.35": "p521"}
+alloc _PLAIN := {"1.3.101.112": "ed25519", "1.3.101.110": "x25519"}
+alloc _KNOWN := "RSA, P-256, P-384, P-521, Ed25519 and X25519 are"
+
+# Where the sums of a curve are done.
+proc curve_of(kind: String) { return kind == "p256" ? p256 : kind == "p384" ? p384 : p521 }
+
+# Whether this is the label of a secret key, of whatever kind.
+proc is_secret(label: String): Bool { return str_find(label, "PRIVATE KEY") >= 0 }
+
+# What `reader` makes of b. Whatever is wrong with the bytes is a ValueError with a sentence.
+proc whole(reader, b) {
+    try {
+        return reader(b)
+    } except e: ValueError {
+        raise("ValueError", str_find(e, "broken DER") >= 0 ? "the key is damaged" : e[length("ValueError: "):])
+    } except _: IndexError | TypeError | KeyError {
+        raise("ValueError", "the key is damaged")
+    }
+}
+
+proc _bare(b: [Int]): [Int] {
+    alloc from := 0
+    loop from < length(b) - 1 and b[from] == 0 { from += 1 }
+    return b[from:]
+}
+
+# --- reading --------------------------------------------------------------------------
+
+# The first secret key in a PEM text.
+proc read_secret(text: String, password: String?): Dict {
+    for [label, from, to] in pem.blocks(text) {
+        if not is_secret(label) { continue }
+        alloc body := text[from:to]
+        if str_find(body, "Proc-Type:") >= 0 { raise("ValueError", "it is locked with a password in the old way of openssl, which is weak (openssl pkcs8 -topk8 -in OLD -out NEW writes it anew)") }
+        alloc b := pem.unbase64(string_bytes(body))
+        match label {
+            case "PRIVATE KEY" { return whole(_pkcs8, b) }
+            case "RSA PRIVATE KEY" { return whole(proc(b) { return _pkcs1(b, false) }, b) }
+            case "EC PRIVATE KEY" { return whole(proc(b) { return _sec1(b, "") }, b) }
+            case "ENCRYPTED PRIVATE KEY" {
+                if password == none { raise("ValueError", "it is locked with a password, and none is given") }
+                return whole(_pkcs8, whole(proc(b) { return locked.open(b, password) }, b))
+            }
+            else { raise("ValueError", f"it is a key of a kind that is not known here ({label})") }
+        }
+    }
+    raise("ValueError", "there is no secret key in it")
+}
+
+proc _pkcs8(b): Dict {
+    alloc all := der.inside(b, der.only(b, 0x30), 0x30)
+    alloc kind := der.inside(b, all[1], 0x30)
+    alloc id := der.oid(b, kind[0][1], kind[0][2])
+    if all[0][0] != 2 or all[2][0] != 4 { der.broken() }
+    alloc body := b[all[2][1]:all[2][2]]
+    if id == _RSA or id == _RSA_PSS { return _pkcs1(body, id == _RSA_PSS) }
+    if id == _EC { return _sec1(body, length(kind) > 1 ? _curve(b, kind[1]) : "") }
+    if has_key(_PLAIN, id) {
+        alloc t := der.only(body, 4)
+        return secret_of(_PLAIN[id], body[t[1]:t[2]])
+    }
+    raise("ValueError", f"it is a key of a kind that is not known here ({id}); {_KNOWN}")
+}
+
+proc _curve(b, t: [Int]): String {
+    alloc id := t[0] == 6 ? der.oid(b, t[1], t[2]) : "one that is described and not named"
+    if not has_key(_CURVES, id) { raise("ValueError", f"it is on a curve that is not known here ({id}); P-256, P-384 and P-521 are") }
+    return _CURVES[id]
+}
+
+proc _pkcs1(b, pss: Bool): Dict {
+    alloc parts := der.inside(b, der.only(b, 0x30), 0x30)
+    if length(parts) != 9 { der.broken() }
+    alloc numbers := {}
+    for i, name in ["version", "n", "e", "d", "p", "q", "dp", "dq", "qi"] { numbers[name] := _bare(der.whole(b, parts[i])) }
+    return rsa_secret(numbers, pss)
+}
+
+# A secret key from its numbers: n, e, d, p, q, dp, dq and qi, bytes with the highest first.
+proc rsa_secret(numbers: Dict, pss: Bool): Dict {
+    alloc secret := rsa.secret_key(numbers)
+    if secret.bits < 2048 { raise("ValueError", f"it has {secret.bits} bits, and nobody accepts fewer than 2048 for RSA") }
+    return {kind: "rsa", secret: secret, public: numbers.n, e: numbers.e, pss: pss, parts: numbers}
+}
+
+# `curve` is "" when the key itself has to say it.
+proc _sec1(b, curve: String): Dict {
+    alloc parts := der.inside(b, der.only(b, 0x30), 0x30)
+    if parts[1][0] != 4 { der.broken() }
+    for part in parts[2:] { if part[0] == 0xA0 and curve == "" { curve := _curve(b, der.elements(b, part[1], part[2])[0]) } }
+    if curve == "" { raise("ValueError", "it does not say on which curve it is") }
+    alloc secret := b[parts[1][1]:parts[1][2]]
+    alloc size: Int := SIZES[curve]
+    # some programs leave out zeros in front, or write one too many
+    loop length(secret) > size and secret[0] == 0 { secret := secret[1:] }
+    if length(secret) > size { der.broken() }
+    return secret_of(curve, bytes_repeat(0, size - length(secret)) + secret)
+}
+
+# A secret key of a curve from its bytes alone.
+proc secret_of(kind: String, b: [Int]): Dict {
+    if has_key(SIZES, kind) { return {kind: kind, secret: b, public: curve_of(kind).public_key(b)} }
+    if length(b) != 32 { raise("ValueError", f"a secret key for {kind} has 32 bytes, not {length(b)}") }
+    return {kind: kind, secret: b, public: kind == "ed25519" ? curve25519.public_key(b) : curve25519.agree_public(b)}
+}
+
+# What stands in a "SubjectPublicKeyInfo", the form in which certificates and "PUBLIC KEY" have a public key.
+proc read_public(b): Dict {
+    alloc [kind, bits] := der.inside(b, der.only(b, 0x30), 0x30)
+    alloc ways := der.inside(b, kind, 0x30)
+    alloc id := der.oid(b, ways[0][1], ways[0][2])
+    if bits[0] != 3 or bits[2] - bits[1] < 2 or b[bits[1]] != 0 { der.broken() }
+    alloc body := b[bits[1] + 1:bits[2]]
+    if id == _RSA { return rsa_public_of(body, "") }
+    if id == _RSA_PSS and length(ways) == 1 { return rsa_public_of(body, "any") }
+    if id == _EC and length(ways) > 1 { return public_of(_curve(b, ways[1]), body) }
+    if has_key(_PLAIN, id) { return public_of(_PLAIN[id], body) }
+    raise("ValueError", f"it is a key of a kind that is not known here ({id}); {_KNOWN}")
+}
+
+# The one that a certificate is about. Nobody has looked whether the certificate is good.
+proc read_certificate(b): Dict {
+    alloc all := der.inside(b, der.only(b, 0x30), 0x30)
+    alloc parts := der.inside(b, all[0], 0x30)
+    # the version comes first, but for the oldest ones
+    alloc t := parts[parts[0][0] == 0xA0 ? 6 : 5]
+    return read_public(b[t[3]:t[2]])
+}
+
+# "RSA PUBLIC KEY": the two numbers alone.
+proc rsa_public_of(b, pss: String): Dict {
+    alloc parts := der.inside(b, der.only(b, 0x30), 0x30)
+    if length(parts) != 2 { der.broken() }
+    return rsa_public(der.whole(b, parts[0]), der.whole(b, parts[1]), pss)
+}
+
+proc rsa_public(n: [Int], e: [Int], pss: String): Dict {
+    alloc key := rsa.public_key(n, e)
+    if key.bits < 2048 { raise("ValueError", f"it has {key.bits} bits, and RSA is not safe with fewer than 2048") }
+    return {kind: "rsa", public: _bare(n), e: _bare(e), pss: pss, ready: key}
+}
+
+# The first public key in a PEM text.
+proc find_public(text: String): Dict {
+    alloc secret := false
+    for [label, from, to] in pem.blocks(text) {
+        alloc reader := none
+        match label {
+            case "PUBLIC KEY" { reader := read_public }
+            case "RSA PUBLIC KEY" { reader := proc(b) { return rsa_public_of(b, "") } }
+            case "CERTIFICATE" { reader := read_certificate }
+            else { secret := secret or is_secret(label) }
+        }
+        if reader != none { return whole(reader, pem.unbase64(string_bytes(text[from:to]))) }
+    }
+    raise("ValueError", secret ? "this is a secret key: read_secret(...).public() is the half to give away" : "there is no public key in it")
+}
+
+# A public key of a curve from its bytes alone: a point (4, x and y) or 32 bytes.
+proc public_of(kind: String, b: [Int]): Dict {
+    alloc good := has_key(SIZES, kind) ? length(b) == 2 * SIZES[kind] + 1 and curve_of(kind).is_point(b) : length(b) == 32
+    if not good and has_key(SIZES, kind) and length(b) == SIZES[kind] + 1 { raise("ValueError", "this is the short form of a point, with x only: here it is 4, x and y") }
+    if not good { raise("ValueError", f"this is no public key for {kind}") }
+    return {kind: kind, public: b}
+}
+
+# --- writing --------------------------------------------------------------------------
+
+proc _kind(key: Dict): [Int] {
+    alloc kind: String := key.kind
+    if kind == "rsa" { return key.pss == true or key.pss == "any" ? der.sequence([der.oid_of(_RSA_PSS)]) : der.sequence([der.oid_of(_RSA), der.element(5, to_bytes([]))]) }
+    for id, name in _PLAIN { if name == kind { return der.sequence([der.oid_of(id)]) } }
+    for id, name in _CURVES { if name == kind { return der.sequence([der.oid_of(_EC), der.oid_of(id)]) } }
+    raise("ValueError", f"there is no kind of key '{kind}'")
+}
+
+# The "SubjectPublicKeyInfo" of a key as above.
+proc public_part(key: Dict): [Int] {
+    return der.sequence([_kind(key), der.bits(key.kind == "rsa" ? der.sequence([der.number(key.public), der.number(key.e)]) : key.public)])
+}
+
+proc written_public(key: Dict): String { return pem.written("PUBLIC KEY", public_part(key)) }
+
+# A secret key as text (PKCS #8 in PEM), locked if there is a password.
+proc written(key: Dict, password: String? := none): String {
+    alloc inner := none
+    if key.kind == "rsa" {
+        inner := der.sequence([der.number([0]), *[der.number(key.parts[name]) for name in ["n", "e", "d", "p", "q", "dp", "dq", "qi"]]])
+    } elif has_key(SIZES, key.kind) {
+        inner := der.sequence([der.number([1]), der.octets(key.secret), der.element(0xA1, der.bits(key.public))])
+    } else { inner := der.octets(key.secret) }
+    alloc b := der.sequence([der.number([0]), _kind(key), der.octets(inner)])
+    return password == none ? pem.written("PRIVATE KEY", b) : pem.written("ENCRYPTED PRIVATE KEY", locked.close(b, password))
+}
+
+# --- signatures of the curves ---------------------------------------------------------
+
+# r and s of ECDSA, each as long as the curve's numbers, as the DER that most have.
+proc packed(size: Int, both: [Int]): [Int] { return der.sequence([der.number(both[:size]), der.number(both[size:])]) }
+
+# The two numbers in such a signature: a sequence of just those, and nothing after it. The same numbers
+# written in any other way than DER's are not a signature.
+proc numbers_of(signature: [Int]): [List] {
+    alloc top := der.only(signature, 0x30)
+    alloc both := der.elements(signature, top[1], top[2], 2)
+    if length(both) != 2 { der.broken() }
+    return [der.whole(signature, both[0]), der.whole(signature, both[1])]
+}
+
+# And back to both as long as the curve wants them, or `none` if one is too large for it.
+proc unpacked(size: Int, signature: [Int]): [Int]? {
+    alloc out := to_bytes([])
+    for whole_one in numbers_of(signature) {
+        alloc b := _bare(whole_one)
+        if length(b) > size { return none }
+        out := out + bytes_repeat(0, size - length(b)) + b
+    }
+    return out
+}
