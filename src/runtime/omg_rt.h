@@ -307,7 +307,16 @@ static inline size_t omg_str_len(Value v) { return v.v.s->len; }
  * (omg_collect). */
 #define OMG_BIG_BLOCK 4096
 #define OMG_BIG_FIRST ((int64_t)8 << 20)
-static int omg_cycles_due = 0;      /* look at the next place where it may be done */
+static int omg_cycles_due = 0;      /* look at the next place where it may be done: */
+enum {
+    OMG_DUE_YOUNG = 1,              /* a search of the young */
+    OMG_DUE_ALL = 2,                /* one of all, in steps */
+    OMG_DUE_GROWN = 4,              /* that too, if one of the young did not bring enough */
+    OMG_DUE_STEP = 8                /* the next step */
+};
+static int omg_step_kind = 0;       /* what the search in steps is doing now, or 0 */
+static int64_t omg_step_left = 0;   /* how much there is still to do in this step */
+static int64_t omg_step_due = 0;    /* larger blocks that were asked for since its last step */
 static int64_t omg_big_bytes = 0;
 static int64_t omg_big_limit = OMG_BIG_FIRST;
 
@@ -317,7 +326,10 @@ OMG_NORETURN static void omg_no_memory(void);
 /* A block that had `was` bytes, or 0, has `now` bytes, or 0. */
 static inline void omg_block(size_t was, size_t now) {
     if (was >= OMG_BIG_BLOCK) omg_big_bytes -= (int64_t)was;
-    if (now >= OMG_BIG_BLOCK && (omg_big_bytes += (int64_t)now) >= omg_big_limit) omg_cycles_due = 1;
+    if (now >= OMG_BIG_BLOCK) {
+        if ((omg_big_bytes += (int64_t)now) >= omg_big_limit) omg_cycles_due |= OMG_DUE_GROWN;
+        if (omg_step_kind) omg_step_due += (int64_t)now;
+    }
 }
 
 /* The size of the block with the text of s (see omg_str_extend). */
@@ -460,43 +472,88 @@ static int64_t omg_ticks(void) {
 
 /* Every list, dict and closure, for omg_collect: its address, with what it
  * is in the low bits. A node knows its place here, so that it can be taken
- * out when it is freed: the last one takes that place. */
-enum { OMG_NODE_LIST, OMG_NODE_DICT, OMG_NODE_CLOSURE, OMG_NODE_BITS = 3 };
-#define OMG_NODES_FIRST 40000
+ * out when it is freed. The old ones come first, up to omg_old, and never
+ * move: a place there that is free again has OMG_NODE_NONE and says which is
+ * the next free one. After them come the young, and when one of these is
+ * freed, the last one takes its place. */
+enum { OMG_NODE_LIST, OMG_NODE_DICT, OMG_NODE_CLOSURE, OMG_NODE_NONE, OMG_NODE_BITS = 3 };
 /* A node's place: in each kind it follows the count, which is first. */
 #define OMG_AT(node) (((uint32_t *)((node) & ~(uintptr_t)OMG_NODE_BITS))[1])
+#ifdef OMG_SEARCH_EVERY     /* for tests: at every so many chances, due or not */
+static unsigned omg_chances = 0;
+#define OMG_YOUNG_MOST 500
+#else
+#define OMG_YOUNG_MOST 16384        /* search the young after so many more */
+#endif
+#define OMG_OLD_FIRST 65536         /* and all when so many of the old may be garbage */
 static uintptr_t *omg_nodes = NULL;
 static uint32_t omg_nodes_len = 0, omg_nodes_cap = 0;
-static uint32_t omg_nodes_limit = OMG_NODES_FIRST;
-static uint32_t omg_nodes_most = 1u << 20;  /* search whether there was time or not */
-static int64_t omg_search_ms = 0;           /* when the last search was, */
-static int omg_search_poor = 0;             /* and whether it found little */
+static uint32_t omg_nodes_limit = OMG_YOUNG_MOST;
+static uint32_t omg_old = 0;                /* where the young begin, */
+static uint32_t omg_old_free = 0;           /* 1 more than a free place before that, */
+static uint32_t omg_old_used = 0;           /* how many are not free, */
+static uint32_t omg_old_limit = OMG_OLD_FIRST;
+static uint32_t omg_old_most = OMG_OLD_FIRST * 4;   /* and never more without a search */
+static uint32_t omg_seen = 0;               /* the young before this were in a search */
+static int64_t omg_whole_ms = 0;            /* when the last search of all was over, */
+static int omg_whole_poor = 0;              /* and whether it found little */
+static int omg_search_poor = 0;             /* how many of the young found little, up to 3, */
+static int omg_search_skip = 0;             /* and how many to leave out for that */
 
 OMG_NOINLINE static void omg_nodes_grow(void) {
-    /* They are counted with 32 bits, which is enough for 100 GB of the smallest. */
-    int many = omg_nodes_cap >= 1u << 31;
+    /* They are counted with 31 bits, which is enough for 100 GB of the smallest. */
+    int many = omg_nodes_cap >= 1u << 30;
     omg_nodes_cap = omg_nodes_cap ? omg_nodes_cap * 2 : 1024;
     if (!many) omg_nodes = (uintptr_t *)realloc(omg_nodes, omg_nodes_cap * sizeof(uintptr_t));
     if (many || !omg_nodes) omg_no_memory();
 }
 
-/* There are as many nodes as the last search set for the next. When that
- * one found little, there must also have been time enough: a search takes
- * 60 to 100 ns for a node, and it waits 1 us for each of them, so that all
- * the searches in vain cost no more than a tenth of the time. */
+/* There is more that is old than there should be without a search of all. When
+ * the last of these found little, there must also have been ten times as much
+ * time as it takes, so that a program that only grows does not spend much on
+ * them. But 4 times as much as the last one left is never without a search. */
+static void omg_old_due(void) {
+    int64_t passed = omg_whole_poor ? omg_ticks() - omg_whole_ms : 0;
+    if (omg_whole_poor && passed >= 0 && passed < omg_old_used >> 10 && omg_old_used < omg_old_most)
+        omg_old_limit = omg_old_used + omg_old_used / 4;
+    else
+        omg_cycles_due |= OMG_DUE_ALL;
+}
+
+static inline void omg_node_to(uint32_t at, uintptr_t node) {
+    omg_nodes[at] = node;
+    OMG_AT(node) = at;
+}
+
+/* The young before `end` are old from now on. They fill the free places, and
+ * others of the young the ones that they leave. */
+static void omg_nodes_age(uint32_t end) {
+    omg_old_used += end - omg_old;
+    while (omg_old_free && end > omg_old) {
+        uint32_t at = omg_old_free - 1;
+        omg_old_free = (uint32_t)(omg_nodes[at] >> 2);
+        omg_node_to(at, omg_nodes[--end]);
+        if (--omg_nodes_len != end) omg_node_to(end, omg_nodes[omg_nodes_len]);
+    }
+    omg_old = end;
+    omg_seen = omg_nodes_len;
+    omg_nodes_limit = omg_nodes_len + OMG_YOUNG_MOST;
+    if (omg_old_used > omg_old_limit) omg_old_due();
+}
+
 OMG_NOINLINE static void omg_nodes_many(void) {
-    int64_t passed = omg_search_poor ? omg_ticks() - omg_search_ms : 0;
-    if (omg_search_poor && passed >= 0 && passed < omg_nodes_len >> 10 && omg_nodes_len < omg_nodes_most) {
-        omg_nodes_limit += omg_nodes_limit / 4;
-        if (omg_nodes_limit > omg_nodes_most) omg_nodes_limit = omg_nodes_most;
+    if (omg_search_skip > 0) {
+        omg_search_skip--;
+        omg_nodes_age(omg_nodes_len);
     } else {
-        omg_cycles_due = 1;
+        omg_cycles_due |= OMG_DUE_YOUNG;
+        omg_nodes_limit = UINT32_MAX;       /* until it was done */
     }
 }
 
 static inline uint32_t omg_node_add(const void *node, int kind) {
-    if (omg_nodes_len == omg_nodes_cap) omg_nodes_grow();
     if (omg_nodes_len >= omg_nodes_limit) omg_nodes_many();
+    if (omg_nodes_len == omg_nodes_cap) omg_nodes_grow();
     omg_nodes[omg_nodes_len] = (uintptr_t)node | (uintptr_t)kind;
     return omg_nodes_len++;
 }
@@ -2525,8 +2582,7 @@ typedef struct OmgList {
 } OmgList;
 
 static void omg_collect(void);
-#ifdef OMG_SEARCH_EVERY     /* for tests: at every so many chances, due or not */
-static unsigned omg_chances = 0;
+#ifdef OMG_SEARCH_EVERY
 #define OMG_MAY_SEARCH() do { if (++omg_chances % OMG_SEARCH_EVERY == 0) omg_collect(); } while (0)
 #else
 #define OMG_MAY_SEARCH() do { if (omg_cycles_due) omg_collect(); } while (0)
@@ -4179,10 +4235,14 @@ static void omg_free_later(Value v) {
 
 /* Take a node out of omg_nodes. */
 static inline void omg_node_gone(uint32_t at) {
+    if (at < omg_old) {
+        omg_nodes[at] = (uintptr_t)omg_old_free << 2 | OMG_NODE_NONE;
+        omg_old_free = at + 1;
+        omg_old_used--;
+        return;
+    }
     uintptr_t last = omg_nodes[--omg_nodes_len];
-    if (at == omg_nodes_len) return;
-    omg_nodes[at] = last;
-    OMG_AT(last) = at;
+    if (at != omg_nodes_len) omg_node_to(at, last);
 }
 
 /* Free an object without references, and drop what it holds. */
@@ -4243,23 +4303,40 @@ OMG_NOINLINE static void omg_free_object(Value v) {
 /* === Values that hold each other ==========================================
  * Two objects that hold each other keep a count of 1 each when nobody else
  * holds them any more. omg_collect finds them, as rt_collect does in
- * x64/core.omg, where it is explained:
- *
- *   1. From the count of each node it takes away what other nodes hold.
- *      What is left is held from outside. A node that holds no other is
- *      marked as a leaf: there is nothing to follow.
- *   2. From each node with something left it follows what that holds, marks
- *      all it comes to, and gives back the counts on the way.
- *   3. What has no mark is freed.
+ * x64/core.omg, where it is explained: the young nodes often and in one go,
+ * and all of them seldom, in small steps with the program going on in between
+ * (docs/adr/0110-the-search-goes-in-small-steps.md).
  *
  * It runs only where generated code is about to make a list, a dict or a
  * cell, when omg_cycles_due says so: there no function of the runtime is in
- * the middle of changing one. */
+ * the middle of changing one, and all that holds a value has a count for it. */
 #define OMG_MARKED (1 << 30)
-#define OMG_LEAF   (1u << 31)       /* in a node's `at`, which follows its count */
+#define OMG_LEAF   (1u << 31)       /* in a node's `at`, which follows its count, */
+#define OMG_GARBAGE UINT32_MAX      /* and this, when it is about to be freed */
+
+#ifdef OMG_SEARCH_EVERY             /* everything is large sooner */
+#define OMG_LARGE_NODE 20
+#define OMG_STEP_ITEMS 3
+#define OMG_RING_ITEMS 2
+#define OMG_RING_SMALL 5
+#define OMG_TOGETHER_MOST (omg_chances % 3 == 0 ? OMG_TOGETHER : 1u)
+#else
+#define OMG_LARGE_NODE 1000         /* one with more items is not looked into by a search of the young */
+#define OMG_STEP_ITEMS 1000         /* so many items of a node at a time, */
+#define OMG_RING_ITEMS 50           /* and so many while rings are looked for */
+#define OMG_RING_SMALL 1000u
+#define OMG_TOGETHER_MOST OMG_TOGETHER
+#endif
+#define OMG_TOGETHER 1000u
+#define OMG_TOGETHER_UNITS 8000
+#define OMG_STEP_EVERY 300          /* a step comes each time that so many nodes were made, */
+#define OMG_STEP_UNITS 30000        /* with so many units of 10 ns, */
+#define OMG_STEP_MOST 60000         /* and up to so many when large blocks were asked for */
+
+static int *omg_node_count(uintptr_t node) { return (int *)(node & ~(uintptr_t)OMG_NODE_BITS); }
 
 /* The values that a node holds: a row of them, `step` bytes apart. */
-static Value *omg_node_holds(uintptr_t node, int *n, size_t *step) {
+static inline Value *omg_node_holds(uintptr_t node, int *n, size_t *step) {
     void *p = (void *)(node & ~(uintptr_t)OMG_NODE_BITS);
     *step = sizeof(Value);
     switch (node & OMG_NODE_BITS) {
@@ -4270,14 +4347,23 @@ static Value *omg_node_holds(uintptr_t node, int *n, size_t *step) {
             *n = ((OmgDict *)p)->used;
             *step = sizeof(OmgDictEntry);
             return *n ? &((OmgDict *)p)->entries[0].val : NULL;
-        default:
+        case OMG_NODE_CLOSURE:
             *n = ((OmgClosure *)p)->cap_count;
             return ((OmgClosure *)p)->captured;
+        default:
+            *n = 0;
+            return NULL;
     }
 }
 
 static inline int omg_is_node(Value v) {
     return v.tag == OMG_LIST || v.tag == OMG_DICT || v.tag == OMG_CLOSURE;
+}
+
+static int omg_is_large(uintptr_t node) {
+    int n; size_t step;
+    omg_node_holds(node, &n, &step);
+    return n > OMG_LARGE_NODE;
 }
 
 #define OMG_EACH_HELD(node, held) \
@@ -4287,53 +4373,131 @@ static inline int omg_is_node(Value v) {
 
 /* Nearly all the time of a search is spent waiting for memory, so ask for
  * it some nodes ahead: first for a node, then for what it holds. */
-static inline void omg_node_soon(uint32_t i) {
-    if (i + 16 >= omg_nodes_len) return;
+static inline void omg_node_soon(uint32_t i, uint32_t end) {
+    if (i + 16 >= end) return;
     __builtin_prefetch((void *)omg_nodes[i + 16]);
-    uintptr_t node = omg_nodes[i + 8];
     int n; size_t step;
-    __builtin_prefetch(omg_node_holds(node, &n, &step));
+    __builtin_prefetch(omg_node_holds(omg_nodes[i + 8], &n, &step));
 }
 
-/* Add `by` for everything that nodes hold, and say which are leaves.
+/* Something holds a node and has no count for it. Then nothing can be told from
+ * the counts: never look again. */
+static int omg_miscounted = 0;
+static void omg_search_no_more(void) {
+#ifdef OMG_SEARCH_EVERY
+    fprintf(stderr, "a count is too small\n");
+    abort();
+#endif
+    omg_miscounted = 1;
+    omg_old_limit = omg_nodes_limit = UINT32_MAX;
+    omg_big_limit = INT64_MAX;
+}
+
+/* --- The young ones, in one go -------------------------------------------
+ *
+ *   1. From the count of each node it takes away what other young nodes
+ *      hold. What is left is held from outside. A node that holds no other is
+ *      marked as a leaf: there is nothing to follow. A large one is not looked
+ *      into, and counts as held from outside.
+ *   2. From each node with something left it follows what that holds, marks
+ *      all it comes to, and gives back the counts on the way.
+ *   3. What has no mark is freed. */
+
+/* Add `by` for everything that young nodes hold, and say which are leaves.
  * Returns whether each count was large enough. */
-static int omg_recount_all(int by) {
+static int omg_recount_young(int by) {
     int right = 1;
-    for (uint32_t i = 0; i < omg_nodes_len; i++) {
+    for (uint32_t i = omg_old; i < omg_nodes_len; i++) {
         uint32_t leaf = OMG_LEAF;
-        omg_node_soon(i);
+        omg_node_soon(i, omg_nodes_len);
+        if (omg_is_large(omg_nodes[i])) {
+            *omg_node_count(omg_nodes[i]) += by < 0 ? OMG_MARKED : -OMG_MARKED;
+            continue;
+        }
         OMG_EACH_HELD(omg_nodes[i], held) {
-            if (!omg_is_node(*held)) continue;
+            if (!omg_is_node(*held) || OMG_AT((uintptr_t)held->v.rc) < omg_old) continue;
             leaf = 0;
             if ((*held->v.rc += by) < 0) right = 0;
         }
-        OMG_AT(omg_nodes[i]) = i | leaf;
+        OMG_AT(omg_nodes[i]) = by < 0 ? i | leaf : i;
     }
     return right;
 }
 
-OMG_NOINLINE static void omg_collect(void) {
-    omg_cycles_due = 0;
-    int64_t big = omg_big_bytes;
-    if (!omg_recount_all(-1)) {
-        /* Something holds a node and has no count for it. Then nothing can
-         * be told from the counts: put them back, and never look again. */
-#ifdef OMG_SEARCH_EVERY
-        fprintf(stderr, "a count is too small\n");
-        abort();
-#endif
-        omg_recount_all(1);
-        for (uint32_t i = 0; i < omg_nodes_len; i++) OMG_AT(omg_nodes[i]) = i;
-        omg_nodes_limit = UINT32_MAX;
-        omg_big_limit = INT64_MAX;
+/* Take apart a node that nobody holds any more, but for the node itself.
+ * `young`: it is one of those that omg_search_young has found. */
+static void omg_node_empty(uintptr_t node, int young) {
+    void *p = (void *)(node & ~(uintptr_t)OMG_NODE_BITS);
+    {
+        int n; size_t step;
+        omg_node_holds(node, &n, &step);
+        omg_step_left -= 10 + (int64_t)n * 5;
+    }
+    {
+        /* The others that go with it are all taken apart too, and those that stay
+         * have no count for it any more. */
+        OMG_EACH_HELD(node, held) {
+            if (!young || held->tag == OMG_STR || held->tag == OMG_BYTES ||
+                (omg_is_node(*held) && OMG_AT((uintptr_t)held->v.rc) < omg_old)) omg_dec(*held);
+        }
+    }
+    switch (node & OMG_NODE_BITS) {
+        case OMG_NODE_LIST: {
+            OmgList *l = (OmgList *)p;
+            omg_block((size_t)l->cap * sizeof(Value), 0);
+            if (l->cap > 0) free(l->items);
+            l->len = l->cap = 0;
+            l->items = NULL;
+            break;
+        }
+        case OMG_NODE_DICT: {
+            OmgDict *d = (OmgDict *)p;
+            for (int k = 0; k < d->used; k++) free(d->entries[k].key);
+            omg_block((size_t)d->cap * sizeof(OmgDictEntry), 0);
+            free(d->entries);
+            free(d->index);
+            d->len = d->used = d->cap = 0;
+            d->entries = NULL;
+            d->index = NULL;
+            d->mask = 0;
+            break;
+        }
+        default: {
+            OmgClosure *c = (OmgClosure *)p;
+            omg_captured_free(c);
+            c->captured = NULL;
+            c->cap_count = 0;
+            break;
+        }
+    }
+}
+
+/* The C library may put off the work on small blocks that are freed until somebody asks
+ * for a larger one, and then do it for all of them at once: half a second for some
+ * millions. So one is asked for after each step. */
+static void omg_blocks_settle(void) {
+    void *volatile block = malloc(2048);
+    free(block);
+}
+
+/* `usual`: it is done because of the nodes that were made. */
+static void omg_search_young(int usual) {
+    if (omg_seen > omg_nodes_len) omg_seen = omg_nodes_len;
+    if (omg_seen < omg_old) omg_seen = omg_old;
+    uint32_t n = omg_nodes_len, first = omg_old;
+    uintptr_t *wait = (uintptr_t *)malloc((size_t)(n - first) * sizeof(uintptr_t) + 1);
+    if (!wait) {                            /* The program goes on without a search. */
+        omg_nodes_limit = n + OMG_YOUNG_MOST;
         return;
     }
-    uint32_t n = omg_nodes_len;
-    uintptr_t *wait = (uintptr_t *)malloc((size_t)n * sizeof(uintptr_t) + 1);
-    if (!wait) omg_no_memory();
-    for (uint32_t i = 0; i < n; i++) {
-        /* The count comes first in every node. */
-        int *rc = (int *)(omg_nodes[i] & ~(uintptr_t)OMG_NODE_BITS);
+    if (!omg_recount_young(-1)) {
+        omg_recount_young(1);
+        free(wait);
+        omg_search_no_more();
+        return;
+    }
+    for (uint32_t i = first; i < n; i++) {
+        int *rc = omg_node_count(omg_nodes[i]);
         if (*rc == 0 || *rc >= OMG_MARKED) continue;
         *rc += OMG_MARKED;
         if (OMG_AT(omg_nodes[i]) & OMG_LEAF) continue;
@@ -4342,7 +4506,7 @@ OMG_NOINLINE static void omg_collect(void) {
         while (top > 0) {
             uintptr_t node = wait[--top];
             OMG_EACH_HELD(node, held) {
-                if (!omg_is_node(*held)) continue;
+                if (!omg_is_node(*held) || OMG_AT((uintptr_t)held->v.rc) < first) continue;
                 if (++*held->v.rc >= OMG_MARKED) continue;
                 *held->v.rc += OMG_MARKED;
                 if (OMG_AT((uintptr_t)held->v.rc) & OMG_LEAF) continue;
@@ -4352,59 +4516,581 @@ OMG_NOINLINE static void omg_collect(void) {
         }
     }
     /* What to free goes to `wait`, and the others move together. */
-    uint32_t kept = 0, gone = 0;
-    for (uint32_t i = 0; i < n; i++) {
-        void *p = (void *)(omg_nodes[i] & ~(uintptr_t)OMG_NODE_BITS);
-        if (*(int *)p < OMG_MARKED) { wait[gone++] = omg_nodes[i]; continue; }
-        *(int *)p -= OMG_MARKED;
-        OMG_AT(omg_nodes[i]) = kept;
-        omg_nodes[kept++] = omg_nodes[i];
+    uint32_t kept = first, gone = 0, seen = first;
+    for (uint32_t i = first; i < n; i++) {
+        uintptr_t node = omg_nodes[i];
+        int *rc = omg_node_count(node);
+        if (*rc < OMG_MARKED) {
+            OMG_AT(node) = OMG_GARBAGE;
+            wait[gone++] = node;
+            continue;
+        }
+        *rc -= OMG_MARKED;
+        omg_node_to(kept++, node);
+        if (i < omg_seen) seen = kept;
     }
     omg_nodes_len = kept;
-    for (uint32_t i = 0; i < gone; i++) {
-        void *p = (void *)(wait[i] & ~(uintptr_t)OMG_NODE_BITS);
-        {
-            /* What is no node goes; the nodes are all in `wait` too, or stay. */
-            OMG_EACH_HELD(wait[i], held) {
-                if (held->tag == OMG_STR || held->tag == OMG_BYTES) omg_dec(*held);
-            }
-        }
-        switch (wait[i] & OMG_NODE_BITS) {
-            case OMG_NODE_LIST:
-                omg_block((size_t)((OmgList *)p)->cap * sizeof(Value), 0);
-                if (((OmgList *)p)->cap > 0) free(((OmgList *)p)->items);
-                break;
-            case OMG_NODE_DICT: {
-                OmgDict *d = (OmgDict *)p;
-                for (int k = 0; k < d->used; k++) free(d->entries[k].key);
-                omg_block((size_t)d->cap * sizeof(OmgDictEntry), 0);
-                free(d->entries);
-                free(d->index);
-                break;
-            }
-            default:
-                omg_captured_free((OmgClosure *)p);
-                break;
-        }
-        free(p);
-    }
+    omg_seen = seen;
+    kept -= first;
+    /* An old one can go with them, and take some of the young with it. */
+    for (uint32_t i = 0; i < gone; i++) omg_node_empty(wait[i], 1);
+    for (uint32_t i = 0; i < gone; i++) free((void *)(wait[i] & ~(uintptr_t)OMG_NODE_BITS));
     free(wait);
-    /* The next search comes when there are twice as many nodes as now (see
-     * omg_nodes_many), and at most 8 times, or 8 million more. */
-    omg_search_poor = gone <= kept / 8;
-    if (omg_search_poor) omg_search_ms = omg_ticks();
-    uint64_t limit = kept < OMG_NODES_FIRST ? OMG_NODES_FIRST + (uint64_t)kept : (uint64_t)kept * 2;
-    uint64_t most = kept < (8u << 20) / 7 ? (uint64_t)kept * 8 : (uint64_t)kept + (8u << 20);
-    if (most < limit) most = limit;
-    if (most < 1u << 20) most = 1u << 20;
-    omg_nodes_limit = limit > UINT32_MAX ? UINT32_MAX : (uint32_t)limit;
-    omg_nodes_most = most > UINT32_MAX ? UINT32_MAX : (uint32_t)most;
+    if (gone) omg_blocks_settle();
+    if (usual && gone > kept) {
+        omg_search_poor = omg_search_skip = 0;
+    } else if (usual) {
+        if (omg_search_poor < 3) omg_search_poor++;
+        omg_search_skip = (1 << omg_search_poor) - 1;
+    }
+    omg_nodes_age(omg_seen < omg_nodes_len ? omg_seen : omg_nodes_len);
+}
+
+/* --- All of them, in steps ------------------------------------------------
+ *
+ * What the steps have read may be wrong a moment later, so they only make a
+ * guess. But garbage stays garbage, and stays as it is: all that was garbage
+ * when they began is in the guess. A few nodes that hold each other are then
+ * tested in one go, right before they are freed.
+ *
+ * GATHER is not needed here: the places in omg_nodes are the numbers of the
+ * nodes, and `omg_side` has 32 bits for each. */
+enum {
+    OMG_STEP_NONE, OMG_STEP_COUNT, OMG_STEP_FOLLOW, OMG_STEP_GROUPS, OMG_STEP_SIZE,
+    OMG_STEP_LIST, OMG_STEP_RINGS, OMG_STEP_FREE, OMG_STEP_TIDY
+};
+#define OMG_SIDE_LEAF (1u << 31)
+#define OMG_SIDE_LIVE 0x7fffffffu
+#define OMG_SIDE_GONE 0x7ffffffeu
+#define OMG_SIDE_LEFT (1u << 30)    /* it is garbage maybe, and not freed yet */
+static int omg_step_wait = 0;       /* how many nodes are made before the next step */
+static uint32_t omg_step_at = 0;    /* the node whose turn it is, */
+static int omg_step_item = 0;       /* how many of its items are done, */
+static int omg_step_more = 0;       /* whether there are others, */
+static int omg_step_any = 0;        /* and whether it held a node */
+static int64_t omg_step_big = 0;    /* omg_big_bytes at the beginning */
+static uint32_t omg_step_live = 0, omg_step_dead = 0;
+static uint32_t *omg_side = NULL;
+static uint32_t omg_side_len = 0;
+static uint32_t *omg_stack = NULL;  /* those that wait to be followed */
+static uint32_t omg_stack_top = 0;
+static uint32_t omg_step_now = 0;   /* 1 more than the one that is followed */
+
+static int64_t omg_step_units(void) {
+    int64_t units = (omg_step_due >> 3) * 15;
+    omg_step_due = 0;
+#ifdef OMG_SEARCH_EVERY
+    if (units < OMG_STEP_UNITS) return omg_chances % 5 == 0 ? 3000 : omg_chances * 7919 % 60 + 1;
+#endif
+    return units < OMG_STEP_UNITS ? OMG_STEP_UNITS : units > OMG_STEP_MOST ? OMG_STEP_MOST : units;
+}
+
+/* On with the next kind of step, from the first node. */
+static void omg_step_next(int kind) {
+    omg_step_kind = omg_miscounted ? OMG_STEP_TIDY : kind;
+    omg_step_at = 0;
+    omg_step_item = 0;
+}
+
+/* There is no memory for the search. The program goes on without. */
+static void omg_step_give_up(void) {
+    omg_step_live = omg_old_used;
+    omg_step_next(OMG_STEP_TIDY);
+}
+
+/* The first step comes right after a search of the young. `big` is omg_big_bytes before it. */
+static void omg_step_first(int64_t big) {
+    if (omg_miscounted) return;
+    omg_old_limit = UINT32_MAX;
+    omg_nodes_age(omg_nodes_len);
+    omg_cycles_due = 0;
+    omg_side = omg_old ? (uint32_t *)calloc(omg_old, sizeof(uint32_t)) : NULL;
+    if (!omg_side) {
+        omg_old_limit = omg_old_used * 2 + OMG_OLD_FIRST;
+        omg_big_limit = omg_big_bytes * 2 + OMG_BIG_FIRST;
+        return;
+    }
+    omg_big_limit = INT64_MAX;
+    omg_side_len = omg_old;
+    omg_step_big = big;
+    omg_step_live = omg_step_dead = 0;
+    omg_step_due = 0;
+    omg_step_wait = 0;
+    omg_cycles_due = OMG_DUE_STEP;
+    omg_step_next(OMG_STEP_COUNT);
+}
+
+/* The next `most` items of a node at most, from omg_step_item on. */
+static inline Value *omg_step_holds(uintptr_t node, int *n, size_t *step, int most) {
+    Value *held = omg_node_holds(node, n, step);
+    omg_step_more = 0;
+    if (*n > most) {
+        *n = *n > omg_step_item ? *n - omg_step_item : 0;
+        held = (Value *)((char *)held + *step * (size_t)omg_step_item);
+        if (*n > most) {
+            *n = most;
+            omg_step_item += most;
+            omg_step_more = 1;
+        }
+    }
+    omg_step_left -= 2 + *n / 2;
+    return held;
+}
+
+/* The place of a value that is a node, if it has a side, or UINT32_MAX. With many in a
+ * row one that comes later is asked for from memory. */
+static inline uint32_t omg_step_place(const Value *held, int n, size_t step) {
+    if (n > 12) __builtin_prefetch(((const Value *)((const char *)held + step * 12))->v.rc);
+    if (!omg_is_node(*held)) return UINT32_MAX;
+    omg_step_left--;
+    uint32_t at = OMG_AT((uintptr_t)held->v.rc);
+    return at < omg_side_len ? at : UINT32_MAX;
+}
+#define OMG_EACH_STEP(node, most, at) \
+    int n_; size_t step_; uint32_t at; \
+    Value *held_ = omg_step_holds(node, &n_, &step_, most); \
+    for (; n_ > 0; n_--, held_ = (Value *)((char *)held_ + step_)) \
+        if ((at = omg_step_place(held_, n_, step_)) != UINT32_MAX)
+
+/* To the side of each node goes its count, and 1 less for each node that holds it. */
+static void omg_step_count(void) {
+    while (omg_step_at < omg_side_len) {
+        if (omg_step_left <= 0) return;
+        uint32_t i = omg_step_at;
+        uintptr_t node = omg_nodes[i];
+        omg_node_soon(i, omg_side_len);
+        if ((node & OMG_NODE_BITS) == OMG_NODE_NONE) {
+            omg_side[i] += OMG_SIDE_LEFT;       /* any but 0 */
+            omg_step_left--;
+            omg_step_item = 0;
+            omg_step_at++;
+            continue;
+        }
+        if (omg_step_item == 0) {
+            omg_side[i] += (uint32_t)*omg_node_count(node);
+            omg_step_any = 0;
+        }
+        OMG_EACH_STEP(node, OMG_STEP_ITEMS, at) {
+            omg_side[at]--;
+            omg_step_any = 1;
+        }
+        if (omg_step_more) continue;
+        if (!omg_step_any) omg_side[i] += OMG_SIDE_LEAF;
+        omg_step_item = 0;
+        omg_step_at++;
+    }
+    omg_stack = (uint32_t *)malloc((size_t)omg_side_len * sizeof(uint32_t));
+    if (!omg_stack) { omg_step_give_up(); return; }
+    omg_stack_top = 0;
+    omg_step_now = 0;
+    omg_step_next(OMG_STEP_FOLLOW);
+}
+
+/* What is not 0 is held from outside. All that can be reached from there is in use. */
+static void omg_step_follow(void) {
+    while (omg_step_left > 0) {
+        if (!omg_step_now && omg_stack_top) omg_step_now = omg_stack[--omg_stack_top];
+        while (!omg_step_now && omg_step_at < omg_side_len) {
+            uint32_t i = omg_step_at++, side = omg_side[i];
+            if ((i & 7) == 0 && --omg_step_left <= 0) { omg_step_at--; return; }
+            if (side != 0 && side < OMG_SIDE_LIVE) {
+                omg_side[i] = OMG_SIDE_LIVE;
+                omg_step_now = i + 1;
+            }
+        }
+        if (!omg_step_now) {
+            free(omg_stack);
+            omg_stack = NULL;
+            omg_step_next(OMG_STEP_GROUPS);
+            return;
+        }
+        if (omg_stack_top > 1) __builtin_prefetch((void *)omg_nodes[omg_stack[omg_stack_top - 2] - 1]);
+        OMG_EACH_STEP(omg_nodes[omg_step_now - 1], OMG_STEP_ITEMS, at) {
+            if (omg_side[at] == 0) {
+                omg_side[at] = OMG_SIDE_LIVE;
+                omg_stack[omg_stack_top++] = at + 1;
+            } else if (omg_side[at] == OMG_SIDE_LEAF) {
+                omg_side[at] = OMG_SIDE_LEAF + OMG_SIDE_LIVE;
+            }
+        }
+        if (!omg_step_more) {
+            omg_step_now = 0;
+            omg_step_item = 0;
+        }
+    }
+}
+
+/* Free nodes that hold each other and that nobody else holds. Each is kept until all
+ * of them are empty. */
+#define OMG_NODES_FREE(n, AT) do { \
+    for (uint32_t k_ = 0; k_ < (n); k_++) ++*omg_node_count(omg_nodes[AT(k_)]); \
+    for (uint32_t k_ = 0; k_ < (n); k_++) omg_node_empty(omg_nodes[AT(k_)], 0); \
+    for (uint32_t k_ = 0; k_ < (n); k_++) { \
+        uint32_t at_ = AT(k_); \
+        void *p_ = (void *)omg_node_count(omg_nodes[at_]); \
+        omg_side[at_] = OMG_SIDE_GONE; \
+        omg_node_gone(at_); \
+        free(p_); \
+    } \
+} while (0)
+
+/* Most rings are small, and most garbage hangs on one that is. So first each node with 0
+ * is taken together with all others that can be reached from it, and these are read and
+ * tested in one go. In their sides is 1 more than how often others of them hold them. */
+static uint32_t omg_group[OMG_TOGETHER];
+
+static void omg_group_test(uint32_t first) {
+    uint32_t n = 1, most = OMG_TOGETHER_MOST;
+    int64_t least = omg_step_left - OMG_TOGETHER_UNITS;
+    int left = (omg_nodes[first] & OMG_NODE_BITS) == OMG_NODE_NONE;
+    omg_group[0] = first;
+    omg_side[first] = 1;
+    for (uint32_t k = 0; k < n && !left; k++) {
+        if (k + 3 < n) {
+            int count; size_t step;
+            __builtin_prefetch(omg_node_holds(omg_nodes[omg_group[k + 3]], &count, &step));
+        }
+        omg_step_item = 0;
+        OMG_EACH_STEP(omg_nodes[omg_group[k]], OMG_STEP_ITEMS, at) {
+            uint32_t side = omg_side[at];
+            if (side == 0) {
+                if (n == most) { left = 1; break; }
+                omg_side[at] = 2;
+                omg_group[n++] = at;
+                __builtin_prefetch((void *)omg_nodes[at]);
+            } else if (side < OMG_SIDE_LEFT) {
+                omg_side[at]++;
+            }
+        }
+        if (omg_step_more || omg_step_left < least) left = 1;
+    }
+    omg_step_item = 0;
+    for (uint32_t k = 0; k < n && !left; k++) {
+        int64_t more = (int64_t)*omg_node_count(omg_nodes[omg_group[k]]) + 1 - omg_side[omg_group[k]];
+        if (more < 0) omg_search_no_more();
+        if (more != 0) left = 1;
+    }
+    if (left) {
+        for (uint32_t k = 0; k < n; k++) omg_side[omg_group[k]] = OMG_SIDE_LEFT;
+        return;
+    }
+#define OMG_GROUP_AT(k) omg_group[k]
+    OMG_NODES_FREE(n, OMG_GROUP_AT);
+}
+
+static void omg_step_groups(void) {
+    while (omg_step_at < omg_side_len) {
+        if ((omg_step_at & 7) == 0) omg_step_left--;
+        if (omg_step_left <= 0) return;
+        if (omg_side[omg_step_at] == 0) omg_group_test(omg_step_at);
+        omg_step_at++;
+    }
+    omg_step_next(OMG_STEP_SIZE);
+}
+
+/* The guess: what is left of the garbage, or was none. */
+typedef struct { uint32_t at, order, low; } OmgGuess;   /* order and low as in Tarjan's algorithm */
+typedef struct { uint32_t guess; int item, itself; } OmgPath;
+static OmgGuess *omg_guess = NULL;
+static uint32_t *omg_guess_rings = NULL;    /* from the front the nodes that are in no ring yet, from
+                                             * the end the rings; the first of each has OMG_RING_FIRST */
+static OmgPath *omg_guess_path = NULL;
+static uint32_t omg_guess_room = 0, omg_guess_n = 0;
+#define OMG_RING_FIRST (1u << 31)
+#define OMG_GUESS_DONE UINT32_MAX           /* in `order`: this, or any number from OMG_RING_FIRST on */
+
+static uint32_t omg_ring_next, omg_ring_marks, omg_ring_open, omg_ring_path, omg_ring_from, omg_ring_top;
+static uint32_t omg_ring_a, omg_ring_b, omg_ring_at, omg_ring_pass;
+static int omg_ring_state;
+enum { OMG_RING_NONE, OMG_RING_TRY, OMG_RING_TEST, OMG_RING_EMPTY, OMG_RING_DROP, OMG_RING_GONE };
+enum { OMG_RING_LATER, OMG_RING_FREE, OMG_RING_HELD };
+
+static void omg_step_size(void) {
+    while (omg_step_at < omg_side_len) {
+        if ((omg_step_at & 7) == 0) omg_step_left--;
+        if (omg_step_left <= 0) return;
+        uint32_t side = omg_side[omg_step_at];
+        if (side == OMG_SIDE_GONE || side == OMG_SIDE_LEAF) omg_step_dead++;
+        else if ((omg_nodes[omg_step_at] & OMG_NODE_BITS) == OMG_NODE_NONE) { }
+        else if (side == OMG_SIDE_LEFT) omg_guess_room++;
+        else omg_step_live++;
+        omg_step_at++;
+    }
+    omg_step_dead += omg_guess_room;
+    if (omg_guess_room == 0) { omg_step_next(OMG_STEP_TIDY); return; }
+    omg_guess = (OmgGuess *)calloc(omg_guess_room, sizeof(OmgGuess));
+    omg_guess_rings = (uint32_t *)malloc((size_t)omg_guess_room * sizeof(uint32_t));
+    omg_guess_path = (OmgPath *)malloc((size_t)omg_guess_room * sizeof(OmgPath));
+    if (!omg_guess || !omg_guess_rings || !omg_guess_path) { omg_step_give_up(); return; }
+    omg_step_next(OMG_STEP_LIST);
+}
+
+static void omg_step_list(void) {
+    while (omg_step_at < omg_side_len) {
+        if ((omg_step_at & 7) == 0) omg_step_left--;
+        if (omg_step_left <= 0) return;
+        uint32_t i = omg_step_at++;
+        if (omg_side[i] != OMG_SIDE_LEFT) continue;
+        if ((omg_nodes[i] & OMG_NODE_BITS) == OMG_NODE_NONE || omg_guess_n == omg_guess_room) {
+            omg_side[i] = OMG_SIDE_GONE;
+            continue;
+        }
+        omg_side[i] = omg_guess_n;
+        omg_guess[omg_guess_n++].at = i;
+        omg_step_left--;
+    }
+    omg_ring_next = omg_ring_marks = omg_ring_open = omg_ring_path = omg_ring_top = 0;
+    omg_ring_from = omg_guess_room;
+    omg_ring_state = OMG_RING_NONE;
+    omg_step_next(OMG_STEP_RINGS);
+}
+
+static void omg_ring_visit(uint32_t g) {
+    omg_guess[g].order = omg_guess[g].low = ++omg_ring_marks;
+    omg_guess_rings[omg_ring_open++] = g;
+    omg_guess_path[omg_ring_path++] = (OmgPath){g, 0, 0};
+    omg_step_left -= 2;
+}
+
+/* Go on with the node at the end of the path: to the first that it holds and that was
+ * not visited yet, or back. */
+static void omg_ring_look(void) {
+    OmgPath *place = &omg_guess_path[omg_ring_path - 1];
+    uint32_t i = place->guess;
+    OmgGuess *g = &omg_guess[i];
+    omg_step_item = place->item;
+    {
+        OMG_EACH_STEP(omg_nodes[g->at], OMG_RING_ITEMS, at) {
+            uint32_t to = omg_side[at];
+            if (to >= omg_guess_n) continue;
+            /* The same items are read again after it. */
+            if (omg_guess[to].order == 0) { omg_ring_visit(to); return; }
+            if (omg_guess[to].order < g->low) g->low = omg_guess[to].order;
+            if (to == i) place->itself = 1;
+        }
+    }
+    place->item = omg_step_item;
+    if (omg_step_more) return;
+    omg_ring_path--;
+    if (g->low != g->order) {
+        /* It is in the ring of one before it. */
+        OmgGuess *before = &omg_guess[place[-1].guess];
+        if (g->low < before->low) before->low = g->low;
+    } else if (omg_guess_rings[omg_ring_open - 1] == i && !place->itself) {
+        /* Alone. It goes when the ring goes that holds it. */
+        omg_ring_open--;
+        g->order = OMG_GUESS_DONE;
+    } else {
+        omg_ring_top = i + 1;
+    }
+}
+
+static void omg_ring_to(int state) {
+    omg_ring_state = state;
+    omg_ring_pass = 0;
+    omg_ring_at = omg_ring_a;
+    omg_step_item = 0;
+}
+
+static uint32_t omg_ring_node(uint32_t k) { return omg_guess[omg_guess_rings[k] & ~OMG_RING_FIRST].at; }
+
+/* The ring that begins at a has its turn. A large one is tested in steps first. That proves
+ * nothing, but when it fails there is no need for the test in one go. */
+static void omg_ring_first(uint32_t a) {
+    uint32_t b = a + 1;
+    while (b < omg_guess_room && omg_guess_rings[b] < OMG_RING_FIRST) b++;
+    omg_ring_a = a;
+    omg_ring_b = b;
+    int large = b - a > OMG_RING_SMALL;
+    for (uint32_t k = a; k < b && !large; k++) large = omg_is_large(omg_nodes[omg_ring_node(k)]);
+    omg_ring_to(large ? OMG_RING_TRY : OMG_RING_TEST);
+}
+
+/* Is the ring garbage? It is if the count of each of its nodes is as large as the
+ * number of times that nodes of the ring hold it. All of this has to be read in one go;
+ * with `steps` it is not, and the answer is only a guess. */
+static int omg_ring_test(int steps) {
+    uint32_t mark = omg_ring_a + OMG_RING_FIRST;        /* above all that omg_ring_visit() gives */
+    for (; omg_ring_pass < 3; omg_ring_pass++, omg_ring_at = omg_ring_a) {
+        while (omg_ring_at < omg_ring_b) {
+            if (steps && omg_step_left <= 0) return OMG_RING_LATER;
+            OmgGuess *g = &omg_guess[omg_guess_rings[omg_ring_at] & ~OMG_RING_FIRST];
+            uintptr_t node = omg_nodes[g->at];
+            if ((node & OMG_NODE_BITS) == OMG_NODE_NONE) return OMG_RING_HELD;
+            if (omg_ring_pass == 0) {
+                g->order = mark;
+                g->low = 0;
+                omg_step_left--;
+            } else if (omg_ring_pass == 1) {
+                OMG_EACH_STEP(node, OMG_STEP_ITEMS, at) {
+                    uint32_t to = omg_side[at];
+                    if (to < omg_guess_n && omg_guess[to].order == mark) omg_guess[to].low++;
+                }
+                if (omg_step_more) continue;
+                omg_step_item = 0;
+            } else {
+                int64_t count = *omg_node_count(node);
+                if (count < g->low && !steps) omg_search_no_more();
+                if (count != g->low) return OMG_RING_HELD;
+                omg_step_left--;
+            }
+            omg_ring_at++;
+        }
+    }
+    return OMG_RING_FREE;
+}
+
+static void omg_ring_go(void) {
+    if (omg_ring_state == OMG_RING_TRY) {
+        int said = omg_ring_test(1);
+        if (said != OMG_RING_LATER) omg_ring_to(said == OMG_RING_FREE ? OMG_RING_TEST : OMG_RING_NONE);
+        return;
+    }
+    if (omg_ring_state == OMG_RING_TEST) {
+        if (omg_ring_test(0) != OMG_RING_FREE) { omg_ring_to(OMG_RING_NONE); return; }
+        /* It is garbage. We hold its nodes and empty them, and then they go. */
+        for (uint32_t k = omg_ring_a; k < omg_ring_b; k++) ++*omg_node_count(omg_nodes[omg_ring_node(k)]);
+        omg_ring_to(OMG_RING_EMPTY);
+        return;
+    }
+    while (omg_step_left > 0 && omg_ring_at < omg_ring_b) {
+        uint32_t at = omg_ring_node(omg_ring_at++);
+        omg_step_left -= 4;
+        if (omg_ring_state == OMG_RING_EMPTY) {
+            omg_node_empty(omg_nodes[at], 0);
+        } else {
+            void *p = (void *)omg_node_count(omg_nodes[at]);
+            omg_side[at] = OMG_SIDE_GONE;
+            omg_node_gone(at);
+            free(p);
+        }
+    }
+    if (omg_ring_at < omg_ring_b) return;
+    omg_ring_to(omg_ring_state == OMG_RING_EMPTY ? OMG_RING_DROP : OMG_RING_GONE);
+}
+
+/* Tarjan's algorithm finds the rings among the guess: sets of nodes in which each can be
+ * reached from each other one. */
+static void omg_step_rings(void) {
+    while (omg_step_left > 0) {
+        if (omg_ring_state != OMG_RING_NONE) {
+            omg_ring_go();
+            /* What is gone need not be written down. */
+            if (omg_ring_state == OMG_RING_GONE) {
+                omg_ring_state = OMG_RING_NONE;
+                omg_ring_from = omg_ring_b;
+            }
+        } else if (omg_ring_top) {
+            /* The nodes after it that are in no ring yet are in this one. */
+            uint32_t i = omg_guess_rings[--omg_ring_open];
+            omg_guess[i].order = OMG_GUESS_DONE;
+            omg_step_left--;
+            omg_guess_rings[--omg_ring_from] = i;
+            if (i == omg_ring_top - 1) {
+                omg_guess_rings[omg_ring_from] |= OMG_RING_FIRST;
+                omg_ring_top = 0;
+                /* If the path goes on, a node on it holds the ring. */
+                if (omg_ring_path == 0) omg_ring_first(omg_ring_from);
+            }
+        } else if (omg_ring_path == 0) {
+            while (omg_ring_next < omg_guess_n && omg_guess[omg_ring_next].order != 0) {
+                if ((++omg_ring_next & 7) == 0 && --omg_step_left <= 0) return;
+            }
+            if (omg_ring_next == omg_guess_n) {
+                omg_ring_b = omg_ring_from;
+                omg_step_next(OMG_STEP_FREE);
+                return;
+            }
+            omg_ring_visit(omg_ring_next);
+        } else {
+            omg_ring_look();
+        }
+    }
+}
+
+/* A ring that was held by others of the guess is tested once more, when those are gone. A
+ * ring is found after all that it holds, so they were written down from the end. */
+static void omg_step_free(void) {
+    while (omg_step_left > 0) {
+        if (omg_ring_state != OMG_RING_NONE && omg_ring_state != OMG_RING_GONE) {
+            omg_ring_go();
+        } else if (omg_ring_b == omg_guess_room) {
+            omg_step_next(OMG_STEP_TIDY);
+            return;
+        } else {
+            omg_ring_first(omg_ring_b);
+        }
+    }
+}
+
+/* What the search has taken goes back, and it is said when the next one comes. */
+static void omg_step_tidy(void) {
+    free(omg_side);
+    free(omg_stack);
+    free(omg_guess);
+    free(omg_guess_rings);
+    free(omg_guess_path);
+    omg_side = omg_stack = omg_guess_rings = NULL;
+    omg_guess = NULL;
+    omg_guess_path = NULL;
+    omg_side_len = omg_guess_room = omg_guess_n = 0;
+    omg_step_kind = OMG_STEP_NONE;
+    if (omg_miscounted) return;
+    uint64_t live = omg_step_live, more = live < OMG_OLD_FIRST ? OMG_OLD_FIRST : live;
+    omg_whole_poor = omg_step_dead <= live / 16;
+    omg_whole_ms = omg_ticks();
+    omg_old_limit = live + more > UINT32_MAX ? UINT32_MAX : (uint32_t)(live + more);
+    omg_old_most = more * 4 > UINT32_MAX ? UINT32_MAX : (uint32_t)(more * 4);
     /* A few nodes can hold much memory, so there is also a search when there
      * is twice as much as now; or 8 times, but no more than 1 GiB on top of
      * it, when this search did not find an eighth of it. */
-    int64_t more = omg_big_bytes, gib = (int64_t)1 << 30;
-    if ((big - omg_big_bytes) * 8 <= big && more < gib) more = more * 7 > gib ? gib : more * 7;
-    omg_big_limit = omg_big_bytes + (more < OMG_BIG_FIRST ? OMG_BIG_FIRST : more);
+    int64_t big = omg_big_bytes, gib = (int64_t)1 << 30;
+    if ((omg_step_big - omg_big_bytes) * 8 <= omg_step_big && big < gib) big = big * 7 > gib ? gib : big * 7;
+    omg_big_limit = omg_big_bytes + (big < OMG_BIG_FIRST ? OMG_BIG_FIRST : big);
+}
+
+static void omg_search_step(int64_t units) {
+    omg_step_left = units;
+    while (omg_step_left > 0 && omg_step_kind != OMG_STEP_NONE) {
+        switch (omg_step_kind) {
+            case OMG_STEP_COUNT: omg_step_count(); break;
+            case OMG_STEP_FOLLOW: omg_step_follow(); break;
+            case OMG_STEP_GROUPS: omg_step_groups(); break;
+            case OMG_STEP_SIZE: omg_step_size(); break;
+            case OMG_STEP_LIST: omg_step_list(); break;
+            case OMG_STEP_RINGS: omg_step_rings(); break;
+            case OMG_STEP_FREE: omg_step_free(); break;
+            default: omg_step_tidy(); break;
+        }
+    }
+    omg_blocks_settle();
+}
+
+OMG_NOINLINE static void omg_collect(void) {
+#ifdef OMG_SEARCH_EVERY
+    omg_cycles_due = omg_chances / OMG_SEARCH_EVERY % 4 == 0 ? OMG_DUE_YOUNG : OMG_DUE_ALL;
+    omg_step_wait = 0;
+#endif
+    if (omg_step_wait > 0 && omg_step_due < 32768) { omg_step_wait--; return; }
+    int due = omg_cycles_due;
+    omg_cycles_due = 0;
+    if (omg_miscounted) return;
+    if (omg_step_kind != OMG_STEP_NONE) {
+        /* One thing at a time. */
+        if (due & OMG_DUE_YOUNG) omg_search_young(1);
+        else omg_search_step(omg_step_units());
+        if (omg_step_kind != OMG_STEP_NONE) {
+            omg_cycles_due |= OMG_DUE_STEP;
+            omg_step_wait = OMG_STEP_EVERY;
+        }
+        return;
+    }
+    int64_t big = omg_big_bytes;
+    omg_search_young(due & OMG_DUE_YOUNG);
+    /* Have the larger blocks grown because of values that are gone now? Then
+     * there is no need to look at the old ones. */
+    if (due & OMG_DUE_ALL || omg_cycles_due & OMG_DUE_ALL ||
+        (due & OMG_DUE_GROWN && omg_big_bytes > omg_big_limit - OMG_BIG_FIRST / 2)) omg_step_first(big);
 }
 
 /* Is the key of an entry this one? For a number the hash says it all, and
