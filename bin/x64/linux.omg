@@ -347,7 +347,7 @@ proc os_alloc(size) {
     # The program itself may have what is missing: blocks that it keeps.
     if os_failed(p) and rt_spare_empty() { p := os_pages(size) }
     if os_failed(p) {
-        os_die("out of memory\n")
+        rt_out_of_memory()
     }
     return p
 }
@@ -730,6 +730,16 @@ proc os_seek(fd, off) {
 
 proc os_tell(fd) {
     return os_sys3(SYS_LSEEK, fd, 0, 1)
+}
+
+# How many bytes there are from where a descriptor stands to the end of its file, as far as
+# the system says it before they are read: 0 for a pipe, and for the files of /proc.
+proc os_left(fd) {
+    alloc buf := rt_alloc(160)
+    alloc r := os_sys2(SYS_FSTAT, fd, buf)
+    alloc size := r == 0 and __peek32(buf + ST_MODE) & 61440 == 32768 ? __peek64(buf + 48) : 0
+    rt_free(buf, 160)
+    return size > 0 ? size - os_tell(fd) : 0
 }
 
 # A struct stat of what is at a path into `buf`: 0, or a negative errno.
@@ -1132,6 +1142,20 @@ proc os_time_set(ms) {
     alloc r := os_sys2(SYS_CLOCK_SETTIME, 0, ts)
     rt_free(ts, 16)
     return r
+}
+
+# What an ARM processor has of CPU_SHA and the others (ciphers.omg). The kernel says it behind
+# the environment that a program begins with, as pairs of a kind and a value; 16 is AT_HWCAP.
+# Every processor of Apple has all of them.
+proc os_cpu_arm() {
+    if OS_MAC { return CPU_SHA | CPU_SHA512 | CPU_AES }
+    alloc p := os_argv + (os_nargs + 1) * 8
+    loop __peek64(p) { p := p + 8 }
+    p := p + 8
+    loop __peek64(p) != 0 and __peek64(p) != 16 { p := p + 16 }
+    if __peek64(p) == 0 { return 0 }
+    alloc has := __peek64(p + 8)
+    return (has & 0x60 == 0x60 ? CPU_SHA : 0) | (has & 0x200000 ? CPU_SHA512 : 0) | (has & 0x18 == 0x18 ? CPU_AES : 0)
 }
 
 # Milliseconds on a clock that nobody sets, for how long something takes.
@@ -3053,6 +3077,14 @@ proc os_random(p, n) {
     return 0
 }
 
+# system_authorities(): put the certificates that the system trusts for servers
+# into one list, and those that it refuses into the other. 0, a negative errno, or
+# 1 where there is nobody to ask: on Linux they are files.
+proc os_authorities(trusted, refused) {
+    if OS_MAC { return mac_authorities(trusted, refused) }
+    return 1
+}
+
 # --- the domain name system ----------------------------------------------------
 #
 # A name that is not in /etc/hosts is asked of a name server, in the
@@ -3792,12 +3824,15 @@ proc os_udp_open(host, port, icmp) {
     return s
 }
 
-# Send the n bytes at p as one packet: 0, or a negative errno.
-proc os_udp_send(s, host, port, p, n) {
+# Find where a packet is to go (os_addrs), before anything else about it is looked at: others can
+# go on meanwhile. 0, or a negative errno.
+proc os_udp_find(host, port) {
     os_find_host(host, port)
-    if os_addrs_n == 0 {
-        return 0 - os_no_host
-    }
+    return os_addrs_n == 0 ? 0 - os_no_host : 0
+}
+
+# Send the n bytes at p there as one packet: 0, or a negative errno.
+proc os_udp_send(s, p, n) {
     alloc sa := rt_alloc(32)
     __poke32(sa + 28, 28)
     alloc r := os_sys3(SYS_GETSOCKNAME, s, sa, sa + 28)
@@ -4057,6 +4092,31 @@ proc os_names_back(c) {
     return 0
 }
 
+proc os_ep_there() {
+    if os_ep >= 0 { return 1 }
+    os_ep := os_sys1(SYS_EPOLL_CREATE1, O_CLOEXEC)
+    if os_ep < 0 { return 0 }
+    if os_ep_events == 0 { os_ep_events := rt_alloc(EP_EVENTS * EP_EVENT) }
+    return 1
+}
+
+# Threads for what holds up everybody (rt_errand in coroutines.omg) are for macOS: here the runtime
+# asks the name servers itself.
+proc os_errand_way() {
+    if OS_MAC { return rt_errand }
+    return 0
+}
+
+proc os_errand_out(e) {
+    if OS_MAC { return mac_errand_out(e) }
+    return 0
+}
+
+proc os_errand_list_over(list) {
+    if OS_MAC { mac_addresses_over(list) }
+    return 0
+}
+
 # This one waits. 0 when the system says that its file never makes anybody wait.
 proc os_watch(w) {
     w := Wait(w)
@@ -4072,11 +4132,7 @@ proc os_watch(w) {
         os_known := more
         os_known_room := room
     }
-    if os_ep < 0 {
-        os_ep := os_sys1(SYS_EPOLL_CREATE1, O_CLOEXEC)
-        if os_ep < 0 { return 0 }
-        if os_ep_events == 0 { os_ep_events := rt_alloc(EP_EVENTS * EP_EVENT) }
-    }
+    if os_ep_there() == 0 { return 0 }
     alloc at := os_known + w.fd * KNOWN_SIZE
     if __peek64(at + 16) == 0 {
         __poke32(os_ep_events, 0x80002005)                  # EPOLLET, EPOLLRDHUP, EPOLLIN, EPOLLOUT
@@ -6091,7 +6147,7 @@ proc os_stacks(size, n) {
     # on a stack would cost 2 MiB.
     alloc p := __syscall(SYS_MMAP, 0, size * n, 3, 34 | 16384, -1, 0)
     if os_failed(p) and rt_spare_empty() { p := __syscall(SYS_MMAP, 0, size * n, 3, 34 | 16384, -1, 0) }
-    if os_failed(p) { os_die("out of memory\n") }
+    if os_failed(p) { rt_out_of_memory() }
     if OS_MAC { return p }
     os_sys3(SYS_MADVISE, p, size * n, 15)          # MADV_NOHUGEPAGE
     return p

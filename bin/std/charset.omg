@@ -1,0 +1,319 @@
+;;;omg
+
+# std/charset.omg: text that is not UTF-8: files of older programs, mails, web pages.
+#
+#     import "std/charset" as charset
+#
+#     charset.decode([71, 114, 252, 223, 101], "latin1")     # "Grüße"
+#     length(charset.encode("Grüße", "UTF-16LE"))            # 10
+#
+#     # (not run)
+#     alloc rows := csv.parse(charset.decode(read_bytes("export.csv"), "windows-1252"))
+#
+# A String in OMG is always UTF-8. Bytes that somebody else wrote may stand for characters in another way, by one of about
+# 60 character sets, and they do not say in which. When you know it, `decode` reads them:
+#
+# | From | Mostly |
+# | --- | --- |
+# | Excel and other programs of Windows | `windows-1252` in the west of Europe and America, `windows-1250` in the middle, `windows-1251` for Cyrillic; `UTF-16LE` for "Unicode text" |
+# | DOS and the command line of Windows | `cp437`, `cp850`, `cp852`, `cp866` |
+# | Japan, China, Taiwan, Korea | `Shift_JIS` or `EUC-JP`, `GB18030`, `Big5`, `EUC-KR`; mails from Japan `ISO-2022-JP` |
+# | databases and devices | `ISO-8859-1`, also called Latin-1 |
+#
+# When a stranger said it, who may be wrong, take `text`: it never fails. When nobody said it, `guess` looks which languages
+# the text could be in.
+#
+# Names are taken as people write them: `"latin1"`, `"ISO_8859-1"` and `"iso-8859-1"` are the same set. UTF-7 and EBCDIC
+# are not known here.
+#
+# A mark at the beginning of a file that says how it is written (a byte order mark) is not part of the text: reading leaves it
+# out, and writing puts one there only when it is asked for.
+
+import "dict.omg" as dict
+import "charset/guess.omg" as guesses
+import "charset/sets.omg" as sets
+
+alloc _LOST := "\uFFFD"
+
+proc _open(name: String, who: String): Dict {
+    alloc set := sets.open(name)
+    if set == none { raise("ValueError", f"{who}: there is no character set {_shown(name)} here") }
+    return set
+}
+
+# A name from outside in an error: not all of it when it is long.
+proc _shown(name: String): String {
+    alloc out := ""
+    for c in name {
+        if length(out) == 40 { return f"'{out}...'" }
+        out += c < " " or c == "\x7f" ? "?" : c
+    }
+    return f"'{out}'"
+}
+
+# The replacement: `none`, or a text.
+proc _replace(o: Dict, who: String): String? {
+    if o.replace != none and type_of(o.replace) != 4 { raise("TypeError", f"{who}: the option 'replace' is a text") }
+    return o.replace
+}
+
+# --- Reading ------------------------------------------------------------------------------------
+
+proc _mark_of(name: String): [Int] {
+    match name {
+        case "UTF-8" { return [0xEF, 0xBB, 0xBF] }
+        case "UTF-16", "UTF-16LE", "UCS-2" { return [0xFF, 0xFE] }
+        case "UTF-16BE", "UCS-2BE" { return [0xFE, 0xFF] }
+        case "UTF-32", "UTF-32LE" { return [0xFF, 0xFE, 0, 0] }
+        case "UTF-32BE" { return [0, 0, 0xFE, 0xFF] }
+    }
+    return []
+}
+
+# How long the mark at the beginning is, or -1 when more bytes have to come before that can be said. UTF-16 and UTF-32
+# look for theirs in sets.omg.
+proc _mark_in(set: Dict, b: Bytes, last: Bool): Int {
+    if set.name == "UTF-16" or set.name == "UTF-32" { return 0 }
+    alloc mark := _mark_of(set.name)
+    for i, c in mark {
+        if i == length(b) { return last or i == 0 and length(b) == 0 ? 0 : -1 }
+        if b[i] != c { return 0 }
+    }
+    return length(mark)
+}
+
+proc _wrong(set: Dict, b: Bytes, at: Int, before: Int, who: String) {
+    if set.bad == 0 { raise("ValueError", f"{who}: the bytes end in the middle of a character of {set.name}") }
+    raise("ValueError", f"{who}: byte {before + at} (0x{b[at]:02x}) is no character in {set.name}")
+}
+
+# The text of b[at:], and how far it was read. Without `last` a character that is cut off at the end is left there. `before`:
+# how many bytes there were before these, for errors.
+proc _read(set: Dict, b: Bytes, at: Int, last: Bool, replace: String?, before: Int, who: String): List {
+    alloc n := length(b)
+    if set.kind == "utf-8" {
+        alloc to := sets.utf8_to(set, b, at)
+        if to == n { return [bytes_to_string(at == 0 ? b : b[at:]), n] }
+        alloc parts := []
+        loop true {
+            append(parts, bytes_to_string(b[at:to]))
+            if to == n or set.bad == 0 and not last { return [list_join(parts, ""), to] }
+            if replace == none { _wrong(set, b, to, before, who) }
+            append(parts, replace)
+            at := set.bad == 0 ? n : to + set.bad
+            to := sets.utf8_to(set, b, at)
+        }
+    }
+    if (set.kind == "one" or set.kind == "ascii") and sets.is_ascii(b) { return [bytes_to_string(at == 0 ? b : b[at:]), n] }
+    alloc points := []
+    alloc instead := replace == none ? [] : sets.points_of(replace)
+    loop at < n {
+        at := sets.decode(set, b, at, n, points)
+        if at == n or set.bad == 0 and not last { break }
+        if replace == none { _wrong(set, b, at, before, who) }
+        for c in instead { append(points, c) }
+        # what follows an ESC that means nothing is still text
+        if set.bad == 0 { at := set.kind == "2022" and b[at] == 27 ? at + 1 : n } else { at += set.bad }
+    }
+    return [sets.text_of(points), at]
+}
+
+# The text that bytes stand for in a character set. Bytes that mean nothing there are a ValueError that says where; with the
+# option `replace` a text of your choice is put there.
+#
+#     charset.decode([0x83, 0x65, 0x83, 0x58, 0x83, 0x67], "Shift_JIS")     # "テスト"
+#     charset.decode([97, 0x81, 98], "windows-1252")                        # ValueError
+#     charset.decode([97, 0x81, 98], "windows-1252", {replace: "?"})        # "a?b"
+#     charset.decode([97], "klingon")                                       # ValueError
+#
+# Without a name the bytes have to be UTF-8, and this is the way to make sure of that: `bytes_to_string` does not look.
+#
+#     charset.decode([0xC3, 0xA9])               # "é"
+#     charset.decode([0xC3])                     # ValueError
+proc decode(b: List | String, name: String := "UTF-8", options: Dict := {}): String {
+    alloc who := "charset.decode"
+    alloc set := _open(name, who)
+    alloc replace := _replace(dict.options(options, {replace: none}, who), who)
+    alloc all := to_bytes(b)
+    return _read(set, all, _mark_in(set, all, true), true, replace, 0, who)[0]
+}
+
+# The text of bytes of which a stranger says that they are `label`, as in the header of a mail or a web page. It never fails:
+#
+# 1. A mark at the beginning counts for more than the label.
+# 2. The label is read as browsers read it: `iso-8859-1` means `windows-1252`, because most who write it mean that.
+# 3. Without a label, with one that nobody knows, and with one that says ASCII or UTF-8 and cannot be true, it is UTF-8 if it can
+#    be that, and otherwise what `guess` says.
+# 4. What still means nothing becomes `"\uFFFD"`.
+#
+# For example:
+#
+#     charset.text([71, 114, 252, 223, 101], "iso-8859-1")   # "Grüße"
+#     charset.text([71, 114, 252, 223, 101], "utf-8")        # "Grüße"
+#     charset.text([71, 114, 252, 223, 101])                 # "Grüße"
+proc text(b: List | String, label: String := ""): String {
+    alloc all := to_bytes(b)
+    alloc [name, at] := guesses.marked(all)
+    alloc set := none
+    if at > 0 { set := sets.open(name) } else {
+        alloc said := sets.open(label)
+        alloc twos := said == none ? guesses.in_twos(all) : ""
+        if said != none and said.name != "ASCII" and said.name != "UTF-8" { set := sets.for_web(label) ?? said } elif guesses.in_escapes(all) {
+            set := sets.for_web("ISO-2022-JP")
+        } elif twos != "" { set := sets.open(twos) } else {
+            alloc wide := sets.open("UTF-8")
+            alloc place := 0
+            alloc wrong := 0
+            loop place < length(all) {
+                place := sets.utf8_to(wide, all, place)
+                if place == length(all) or wide.bad == 0 { break }
+                wrong += 1
+                place += wide.bad
+            }
+            # with a mistake here and there it is still what the label says
+            alloc is_so := said != none ? wrong * 4 <= wide.good : wrong == 0 and (place == length(all) or wide.good > 0)
+            alloc name := is_so ? "UTF-8" : guess(all)
+            # browsers know no sets of DOS
+            set := sets.for_web(name) ?? sets.open(name)
+        }
+    }
+    return _read(set, all, at, true, _LOST, 0, "charset.text")[0]
+}
+
+# Reads a text that comes in pieces, for files that do not fit into memory. A character may be cut in two between them.
+#
+#     alloc d := charset.Decoder("EUC-JP")
+#     d.add([0xA5, 0xC6, 0xA5])                  # "テ"
+#     d.add([0xB9])                              # "ス"
+#     d.end()                                    # ""
+class Decoder {
+    # The name and the options are those of `decode`.
+    proc init(name: String := "UTF-8", options: Dict := {}) {
+        self._set := _open(name, "charset.Decoder")
+        self._replace := _replace(dict.options(options, {replace: none}, "charset.Decoder"), "charset.Decoder")
+        self._rest := to_bytes([])
+        self._begun := false
+        self._before := 0
+    }
+
+    # The text of the next bytes, as far as it can be told.
+    proc add(b: List | String): String { return self._next(to_bytes(b), false) }
+
+    # The rest of the text. If the last character was cut off this is a ValueError, or what `replace` says.
+    proc end(): String { return self._next(to_bytes([]), true) }
+
+    proc _next(b: Bytes, last: Bool): String {
+        if length(self._rest) > 0 { b := self._rest + b }
+        alloc at := 0
+        if not self._begun {
+            at := _mark_in(self._set, b, last)
+            if at < 0 {
+                self._rest := b
+                return ""
+            }
+            self._begun := length(b) > 0
+        }
+        alloc [text, to] := _read(self._set, b, at, last, self._replace, self._before, "charset.Decoder")
+        self._before += to
+        self._rest := b[to:]
+        return text
+    }
+}
+
+# --- Writing ------------------------------------------------------------------------------------
+
+# Seven signs that stand in Unicode twice, because Japanese programs did not agree which of the two they mean.
+alloc _TWINS := {"¢": "￠", "£": "￡", "¬": "￢", "—": "―", "‖": "∥", "−": "－", "〜": "～"}
+
+# The bytes that stand for a text in a character set. A character that the set does not have is a ValueError that names it.
+#
+#     charset.encode("é", "latin1")                          # [233]
+#     charset.encode("5 €", "latin1")                        # ValueError
+#
+# The Japanese sets have `〜`, `−`, `¢` and four other signs only once where Unicode has two that look alike: both are written.
+#
+# | Option | Usually | What it says |
+# | --- | --- | --- |
+# | `replace` | `none` | the text that is written for each character that the set does not have |
+# | `mark` | `false` | whether the bytes begin with the mark of UTF-8, UTF-16 or UTF-32. Excel reads a CSV file as UTF-8 only when it is there. `"UTF-16"` and `"UTF-32"` without LE or BE always write one |
+#
+#     charset.encode("5 €", "latin1", {replace: "EUR"})      # [53, 32, 69, 85, 82]
+#     charset.encode("5 €", "windows-1252")                  # [53, 32, 128]
+#     charset.encode("a;b", "UTF-8", {mark: true})           # [239, 187, 191, 97, 59, 98]
+proc encode(text: String, name: String := "UTF-8", options: Dict := {}): Bytes {
+    alloc who := "charset.encode"
+    alloc set := _open(name, who)
+    alloc o := dict.options(options, {replace: none, mark: false}, who)
+    alloc replace := _replace(o, who)
+    alloc own: Bytes := string_bytes(text)
+    alloc mark := []
+    if set.name == "UTF-16" or set.name == "UTF-32" or o.mark {
+        mark := _mark_of(set.name)
+        if length(mark) == 0 { raise("ValueError", f"{who}: {set.name} has no mark") }
+        set.begun := true
+    }
+    if not sets.is_utf8(own) { raise("ValueError", f"{who}: the text has bytes in it that are no character") }
+    alloc out: Bytes := to_bytes(mark)
+    if set.kind == "utf-8" or sets.is_ascii(own) and set.kind in ["one", "ascii", "sjis", "euc-jp", "gbk", "gb18030", "big5", "uhc"] {
+        return length(mark) == 0 ? own : out + own
+    }
+    alloc points := sets.points_of(text)
+    alloc instead := replace == none ? [] : sets.points_of(replace)
+    alloc at := 0
+    loop true {
+        at := sets.encode(set, points, at, out)
+        if at == length(points) { break }
+        if set.kind in ["sjis", "euc-jp", "2022"] and has_key(_TWINS, chr(points[at])) {
+            points[at] := ascii(_TWINS[chr(points[at])])
+            continue
+        }
+        if replace == none { raise("ValueError", f"{who}: there is no {_shown(sets.text_of([points[at]]))} (U+{points[at]:04X}) in {set.name}") }
+        if sets.encode(set, instead, 0, out) < length(instead) { raise("ValueError", f"{who}: {_shown(replace)} is not in {set.name} either") }
+        at += 1
+    }
+    sets.finish(set, out)
+    return out
+}
+
+# --- Which one it is ------------------------------------------------------------------------------
+
+# In which character set these bytes most likely are. It is sure when there is a mark, or when the text is UTF-8, which nothing else
+# is by accident. Otherwise it is a guess: it reads the text in every set and asks how well the letters fit the languages that the set
+# was made for. A few words are enough for most alphabets; for a single accent in an English text it says `"WINDOWS-1252"`.
+#
+#     charset.guess("Grüße")                                             # "UTF-8"
+#     charset.guess(charset.encode("Привет, как дела?", "koi8-r"))       # "KOI8-U"
+#     charset.guess(charset.encode("Žluťoučký kůň", "windows-1250"))     # "WINDOWS-1250"
+#
+# | Option | Usually | What it says |
+# | --- | --- | --- |
+# | `language` | `""` | the language that the text is probably in, as `"cs"` or `"cs_CZ"`. It decides when two sets are about as likely |
+# | `dos` | `false` | whether it is from DOS or an old archive: names of files in a ZIP, for example |
+#
+# It never says that something is no text at all.
+proc guess(b: List | String, options: Dict := {}): String {
+    alloc o := dict.options(options, {language: "", dos: false}, "charset.guess")
+    alloc all := to_bytes(b)
+    alloc marked := guesses.marked(all)
+    if marked[1] > 0 { return marked[0] }
+    if guesses.in_escapes(all) { return "ISO-2022-JP" }
+    alloc twos := guesses.in_twos(all)
+    if twos != "" { return twos }
+    if sets.is_utf8(all) { return "UTF-8" }
+    return guesses.sets(all, guesses.language_of(o.language), o.dos ? guesses.NAMES : guesses.FILE)[0]
+}
+
+# The name that this module has for a set, or `none` for one that is not known.
+#
+#     charset.name_of("latin1")                  # "ISO-8859-1"
+#     charset.name_of("x-sjis")                  # "SHIFT_JIS"
+#     charset.name_of("klingon")                 # none
+proc name_of(label: String): String? {
+    alloc set := sets.open(label)
+    return set == none ? none : set.name
+}
+
+# The names of all sets that are known.
+#
+#     "KOI8-R" in charset.names()                # true
+proc names(): [String] { return [one[0] for one in sets.SETS] }

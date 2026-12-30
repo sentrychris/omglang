@@ -204,19 +204,128 @@ proc bi_bytes_to_string(t, v) {
 }
 
 # Does a character of the text of n bytes at p end at byte `end`, seen
-# from `at`, where one starts? In UTF-8 it does wherever a word was found.
+# from `at`, where one starts? In UTF-8 it does wherever a word was found. A few
+# bytes tell: one that goes on (10xxxxxx) belongs to the last three before it, or is
+# a character of its own.
 proc rt_ends_whole(p, n, at, end) {
     if end >= n or (__peek8(p + end) & 192) != 128 {
         return 1
     }
-    loop at < end {
-        at := at + rt_utf8_len(p + at, n - at)
+    alloc back := end - 1
+    loop back > at and back > end - 4 and (__peek8(p + back) & 192) == 128 {
+        back := back - 1
     }
-    return at == end
+    loop back < end {
+        back := back + rt_utf8_len(p + back, n - back)
+    }
+    return back == end
 }
 
 alloc ONES := 72340172838076673              # 1 in each of eight bytes
 
+# How many of the m bytes at a and b are the same before one is not, in steps of
+# eight; m if all are. There are eight or more.
+proc rt_same_bytes(a, b, m) {
+    alloc last := m - 8
+    alloc i := 0
+    loop i < last {
+        if __peek64(a + i) != __peek64(b + i) { return i }
+        i := i + 8
+    }
+    return __peek64(a + last) == __peek64(b + last) ? m : last
+}
+
+# Do characters of the text begin at byte `at` and end at `end`? One begins at `begins`.
+proc rt_is_word(p, n, begins, at, end) {
+    if (__peek8(p + at) & 192) == 128 and rt_ends_whole(p, n, begins, at) == 0 { return 0 }
+    return rt_ends_whole(p, n, at, end)
+}
+
+# The first place from `from` on where the m bytes at `what` stand in the n bytes at p, or -1.
+# m is not 0. `begins` is -1, or a place at which a character of a text begins, and then one has
+# to begin where the word does and one to end behind it.
+#
+# This is the two-way method (Crochemore and Perrin, 1991), which looks at no byte of
+# the text more than twice and needs no memory. The word is cut in two where no shorter
+# piece repeats on both sides. First the right part is compared from left to right: where a byte
+# is another one the word moves on behind it. Then the left part: where that is not the same
+# the word moves on by its period.
+proc rt_find_hard(p, n, from, what, m, begins) {
+    alloc cut := rt_last_suffix(what, m, 0)
+    alloc period := rt_period
+    alloc other := rt_last_suffix(what, m, 1)
+    if other > cut { cut := other } else { rt_period := period }
+    period := rt_period
+    alloc pos := from
+    alloc limit := n - m
+    # Does the whole word have that period? Then what was the same on the left of the next place
+    # is known: so many bytes.
+    alloc known := 0
+    alloc keeps := 1
+    alloc i := 0
+    loop i < cut {
+        if __peek8(what + i) != __peek8(what + i + period) {
+            keeps := 0
+            period := (cut > m - cut ? cut : m - cut) + 1
+            break
+        }
+        i := i + 1
+    }
+    loop pos <= limit {
+        i := cut > known ? cut : known
+        alloc at := p + pos
+        loop i < m and __peek8(what + i) == __peek8(at + i) { i := i + 1 }
+        if i < m {
+            pos := pos + i - cut + 1
+            known := 0
+            continue
+        }
+        i := cut
+        loop i > known and __peek8(what + i - 1) == __peek8(at + i - 1) { i := i - 1 }
+        if i <= known and (begins < 0 or rt_is_word(p, n, begins, pos, pos + m)) { return pos }
+        pos := pos + period
+        if keeps { known := m - period }
+    }
+    return -1
+}
+
+# Where the last suffix of the m bytes at p begins, in the order of an alphabet, or with
+# `turned` of the same one backwards. Its period is in rt_period.
+alloc rt_period := 0
+
+proc rt_last_suffix(p, m, turned) {
+    alloc best := 0
+    alloc at := 1
+    alloc k := 0
+    alloc period := 1
+    loop at + k < m {
+        alloc a := __peek8(p + at + k)
+        alloc b := __peek8(p + best + k)
+        if a == b {
+            k := k + 1
+            if k == period {
+                at := at + period
+                k := 0
+            }
+        } elif a < b and turned == 0 or a > b and turned != 0 {
+            at := at + k + 1
+            k := 0
+            period := at - best
+        } else {
+            best := at
+            at := best + 1
+            k := 0
+            period := 1
+        }
+    }
+    rt_period := period
+    return best
+}
+
+# Most places are passed over because the first bytes are others. Where many begin like
+# `sub` and go on like it for long, comparing would take the length of the one times that
+# of the other. As soon as it has cost more than going over the text twice, rt_find_hard
+# goes on.
 proc rt_str_find(s, sub, start) {
     rt_tag := T_INT
     alloc n := __peek64(s + S_CHARS)
@@ -229,42 +338,26 @@ proc rt_str_find(s, sub, start) {
     if start > n {
         return -1
     }
-    alloc sub_bytes := __peek64(sub + S_BYTES)
-    if sub_bytes == 0 {
+    alloc m := __peek64(sub + S_BYTES)
+    if m == 0 {
         return start
     }
-    alloc s_bytes := __peek64(s + S_BYTES)
-    alloc start_byte := rt_str_offset(s, start)
-    if sub_bytes > s_bytes - start_byte {
-        return -1
-    }
-    alloc s_data := s + S_DATA
-    alloc sub_data := sub + S_DATA
-    alloc first := __peek8(sub_data)
-    alloc limit := s_bytes - sub_bytes
-    alloc pos := start_byte
-    if (first & 192) == 128 and n != s_bytes {
-        # Not UTF-8. Such a byte may stand inside of a character too, so
-        # go by characters.
-        loop pos <= limit {
-            if __memcmp(s_data + pos, sub_data, sub_bytes) == 0 {
-                if rt_ends_whole(s_data, s_bytes, pos, pos + sub_bytes) {
-                    return start
-                }
-            }
-            pos := pos + rt_utf8_len(s_data + pos, s_bytes - pos)
-            start := start + 1
-        }
-        return -1
-    }
+    alloc bytes := __peek64(s + S_BYTES)
+    alloc from := rt_str_offset(s, start)
+    alloc p := s + S_DATA
+    alloc what := sub + S_DATA
+    alloc first := __peek8(what)
     alloc eight := first * ONES
-    alloc two := sub_bytes == 1 ? 0 : __peek16(sub_data)
+    alloc two := m == 1 ? 0 : __peek16(what)
+    alloc limit := bytes - m
+    alloc pos := from
+    alloc spent := -1000
     loop pos <= limit {
-        if pos + 8 <= s_bytes {
+        if pos + 8 <= bytes {
             # Eight at a time. A byte that is the first one makes a zero in
             # `other`, and taking 1 from a zero sets its highest bit; the lowest
             # of these bits is right, and the ones below it are counted.
-            alloc other := __peek64(s_data + pos) ^ eight
+            alloc other := __peek64(p + pos) ^ eight
             alloc found := (other - ONES) & (other ^ -1) & HIGH_BITS
             if found == 0 {
                 pos := pos + 8
@@ -272,24 +365,29 @@ proc rt_str_find(s, sub, start) {
             }
             pos := pos + __lsr((((found & (0 - found)) - 1) & ONES) * ONES, 56) - 1
             if pos > limit { return -1 }
-        } elif __peek8(s_data + pos) != first {
+        } elif __peek8(p + pos) != first {
             pos := pos + 1
             continue
         }
-        if sub_bytes == 1 or (__peek16(s_data + pos) == two and __memcmp(s_data + pos, sub_data, sub_bytes) == 0) {
-            if n == s_bytes {
-                return pos
-            }
-            if rt_ends_whole(s_data, s_bytes, pos, pos + sub_bytes) {
-                # What is there will probably be looked at next.
-                start := start + rt_utf8_count(s_data + start_byte, pos - start_byte)
-                rt_place_set(s, start, pos)
-                return start
+        if m == 1 or __peek16(p + pos) == two {
+            alloc same := m
+            if m >= 8 { same := rt_same_bytes(p + pos, what, m) } elif m > 2 and __memcmp(p + pos, what, m) != 0 { same := 0 }
+            if same == m and (n == bytes or rt_is_word(p, bytes, from, pos, pos + m)) { break }
+            spent := spent + same
+            if spent > (pos - from) * 2 {
+                pos := rt_find_hard(p, bytes, pos + 1, what, m, n == bytes ? -1 : from)
+                if pos < 0 { return -1 }
+                break
             }
         }
         pos := pos + 1
     }
-    return -1
+    if pos > limit { return -1 }
+    if n == bytes { return pos }
+    # What is there will probably be looked at next.
+    start := start + rt_utf8_count(p + from, pos - from)
+    rt_place_set(s, start, pos)
+    return start
 }
 
 proc bi_str_find_2(st, s, subt, sub) {
@@ -339,11 +437,33 @@ proc bi_bits_to_float(t, v) {
     return v
 }
 
+# Whole numbers that wrap round, as registers do: the sums and products here have no test.
+proc bi_add_wrap(at, a, bt, b) {
+    if at != T_INT or bt != T_INT { return rt_type_error("add_wrap() expects two integers") }
+    rt_tag := T_INT
+    return a + b
+}
+
+proc bi_sub_wrap(at, a, bt, b) {
+    if at != T_INT or bt != T_INT { return rt_type_error("sub_wrap() expects two integers") }
+    rt_tag := T_INT
+    return a - b
+}
+
+proc bi_mul_wrap(at, a, bt, b) {
+    if at != T_INT or bt != T_INT { return rt_type_error("mul_wrap() expects two integers") }
+    rt_tag := T_INT
+    return a * b
+}
+
+proc bi_mul_high(at, a, bt, b) {
+    if at != T_INT or bt != T_INT { return rt_type_error("mul_high() expects two integers") }
+    rt_tag := T_INT
+    return __mulhi(a, b)
+}
+
 proc bi_int(t, v) {
     rt_tag := T_INT
-    if t == T_NONE {
-        return 0
-    }
     # A text is the right kind for int(), and not for an operator: what it says is wrong.
     if t == T_STR {
         return rt_parse_int(v) ? rt_parsed : rt_throw3("ValueError", "cannot make an Int of '", T_STR, v, "'")
@@ -353,9 +473,6 @@ proc bi_int(t, v) {
 
 proc bi_float(t, v) {
     rt_tag := T_FLOAT
-    if t == T_NONE {
-        return 0
-    }
     if t == T_STR {
         return rt_parse_float(v) ? rt_parsed : rt_throw3("ValueError", "cannot make a Float of '", T_STR, v, "'")
     }
@@ -565,10 +682,7 @@ proc rt_fpow(x, y) {
         sign := F_SIGN
     }
     if ax == 0 {
-        if yneg {
-            return F_INF | sign
-        }
-        return sign
+        return yneg ? rt_throw("ZeroDivisionError", rt_str_concat("0 to a power below 0", "")) : sign
     }
     if ax == F_INF {
         if yneg {
@@ -586,7 +700,7 @@ proc rt_fpow(x, y) {
         return 0
     }
     if (x & F_SIGN) != 0 and ywhole == 0 {
-        return F_NAN
+        return rt_value_error("a number below 0 to a power that is not whole")
     }
     # A whole number to a small whole power is worked out exactly.
     if ywhole and yneg == 0 and yi > 0 and yi <= 64 and ax < (1076 << 52) {
@@ -759,6 +873,7 @@ proc bi_dict_delete(dt, d, kt, k) {
     if kt == T_INT and rt_number_hash(k) != 0 {
         return rt_dict_delete(d, 0, rt_number_hash(k))
     }
+    if kt == T_NONE { return 0 }
     alloc key := rt_to_str(kt, k)
     alloc deleted := rt_dict_delete(d, key, rt_str_hash(key))
     rt_drop(T_STR, key)
@@ -895,6 +1010,114 @@ proc bi_shared_remove(t, id) {
 # from index `from` on, written into another at index `to` on. The two
 # may be the same list, and the runs may overlap. Nothing grows: both
 # runs have to lie inside their lists.
+# Where the m bytes at `sub` stand first in the n bytes at `data`, from `pos` on, or -1. The
+# first byte is looked for, eight at a time as in rt_str_find, and then the others are
+# compared. When that has been in vain too often ("aaaaaaab" in a long row of "a"), the
+# second way takes a few steps for each byte, whatever they are.
+proc rt_find_bytes(data, n, pos, sub, m) {
+    if m == 0 { return pos }
+    alloc limit := n - m
+    alloc first := __peek8(sub)
+    alloc eight := first * ONES
+    alloc two := m == 1 ? 0 : __peek16(sub)
+    alloc start := pos
+    alloc work := 0
+    loop pos <= limit {
+        if pos + 8 <= n {
+            alloc other := __peek64(data + pos) ^ eight
+            alloc found := (other - ONES) & (other ^ -1) & HIGH_BITS
+            if found == 0 {
+                pos := pos + 8
+                continue
+            }
+            pos := pos + __lsr((((found & (0 - found)) - 1) & ONES) * ONES, 56) - 1
+            if pos > limit { return -1 }
+        } elif __peek8(data + pos) != first {
+            pos := pos + 1
+            continue
+        }
+        if m == 1 { return pos }
+        if __peek16(data + pos) == two {
+            if __memcmp(data + pos, sub, m) == 0 { return pos }
+            work := work + m
+            if work > 4096 + 4 * (pos - start) { return rt_find_slowly(data, n, pos + 1, sub, m) }
+        }
+        pos := pos + 1
+    }
+    return -1
+}
+
+# Knuth, Morris and Pratt: word i of `back` says how many bytes at the front of `sub` are
+# also the last ones of its first i + 1. So no byte of `data` is looked at again.
+proc rt_find_slowly(data, n, pos, sub, m) {
+    alloc back := rt_alloc(m * 8)
+    __poke64(back, 0)
+    alloc k := 0
+    alloc i := 1
+    loop i < m {
+        alloc c := __peek8(sub + i)
+        loop k > 0 and __peek8(sub + k) != c { k := __peek64(back + 8 * k - 8) }
+        if __peek8(sub + k) == c { k := k + 1 }
+        __poke64(back + 8 * i, k)
+        i := i + 1
+    }
+    alloc found := -1
+    k := 0
+    loop pos < n {
+        alloc c := __peek8(data + pos)
+        loop k > 0 and __peek8(sub + k) != c { k := __peek64(back + 8 * k - 8) }
+        if __peek8(sub + k) == c { k := k + 1 }
+        pos := pos + 1
+        if k == m {
+            found := pos - m
+            break
+        }
+    }
+    rt_free(back, m * 8)
+    return found
+}
+
+# bytes_find(b, what), bytes_find(b, what, from): where a byte, some bytes or a text
+# stand first, or -1.
+proc bi_bytes_find_2(bt, b, wt, what) {
+    return bi_bytes_find_3(bt, b, wt, what, T_INT, 0)
+}
+
+proc bi_bytes_find_3(bt, b, wt, what, ft, from) {
+    if bt != T_BYTES or ft != T_INT or (wt != T_INT and wt != T_STR and wt != T_BYTES) {
+        return rt_type_error("bytes_find() expects (byte list, int, str or byte list[, int])")
+    }
+    if wt == T_INT and __ult(255, what) {
+        return rt_throw2("ValueError", "bytes_find(): a byte is 0 to 255, got ", T_INT, what)
+    }
+    alloc n := __peek64(b + L_LEN)
+    alloc data := __peek64(b + L_ITEMS)
+    if from < 0 {
+        from := from + n
+        if from < 0 { from := 0 }
+    }
+    rt_tag := T_INT
+    if from > n { return -1 }
+    if wt == T_INT { return rt_find_byte(data, n, from, what) }
+    if wt == T_STR { return rt_find_bytes(data, n, from, what + S_DATA, __peek64(what + S_BYTES)) }
+    return rt_find_bytes(data, n, from, __peek64(what + L_ITEMS), __peek64(what + L_LEN))
+}
+
+proc rt_find_byte(data, n, pos, byte) {
+    alloc eight := byte * ONES
+    loop pos + 8 <= n {
+        alloc other := __peek64(data + pos) ^ eight
+        alloc found := (other - ONES) & (other ^ -1) & HIGH_BITS
+        if found { return pos + __lsr((((found & (0 - found)) - 1) & ONES) * ONES, 56) - 1 }
+        pos := pos + 8
+    }
+    loop pos < n {
+        if __peek8(data + pos) == byte { return pos }
+        pos := pos + 1
+    }
+    return -1
+}
+
 proc bi_bytes_copy(st, s, ft, from, dt, d, tt, to, ct, count) {
     if st != T_BYTES or dt != T_BYTES or ft != T_INT or tt != T_INT or ct != T_INT {
         return rt_type_error("bytes_copy() expects (byte list, int, byte list, int, int)")
@@ -1712,6 +1935,47 @@ proc bi_native_profile(t, h) {
     return 0
 }
 
+# at_no_memory(f): when there is no memory left, the program ends with the text that f()
+# gives. `f` has very little memory itself, what was put aside. Only for the interpreter:
+# it knows where the program is that it runs, and nobody wants to know where it was itself.
+# none: no more.
+alloc rt_where_tag := 0
+alloc rt_where_proc := 0
+alloc rt_where_room := 0
+alloc WHERE_ROOM := 262144
+
+proc bi_at_no_memory(tag, v) {
+    rt_inc(tag, v)
+    alloc old_tag := rt_where_tag
+    alloc old := rt_where_proc
+    rt_where_tag := tag
+    rt_where_proc := v
+    rt_where_else := tag == T_NONE ? 0 : rt_ask_where
+    if rt_where_room == 0 { rt_where_room := os_alloc(WHERE_ROOM) }
+    rt_drop(old_tag, old)
+    rt_tag := T_NONE
+    return 0
+}
+
+proc rt_ask_where() {
+    # Half of it is for lists, closures and the like, the rest for all else.
+    rt_page_ptr := (rt_where_room + NODE_PAGE - 1) & (0 - NODE_PAGE)
+    rt_page_end := rt_page_ptr + NODE_PAGES * NODE_PAGE
+    rt_heap_ptr := rt_page_end
+    rt_heap_end := rt_where_room + WHERE_ROOM - 16
+    # No looking for values that hold each other: that takes memory, too.
+    rt_node_limit := FOREVER
+    rt_big_limit := FOREVER
+    rt_heap_limit := FOREVER
+    rt_cycles_due := 0
+    alloc room := rt_alloc(40)
+    if rt_ffi_cb_resolve(rt_where_tag, rt_where_proc, 0, room) { return 0 }
+    alloc v := __ffi_cb_call_omg(__peek64(room), __peek64(room + 8), room, room, 0, room + 24)
+    if __peek64(room + 24) != T_STR { return 0 }
+    rt_err_line(v)
+    return os_exit(1)
+}
+
 # method_self(p): the object of a method that was taken from one
 # (`obj.m`), or none for any other value. Also only for call_builtin:
 # the VM asks, to find out what calling the value passes along.
@@ -1752,11 +2016,7 @@ proc bi_traceback() {
     alloc b := rt_err_buf()
     alloc before := __peek64(b + 8)
     rt_buf_str(b, TRACEBACK_HEAD)
-    alloc i := rt_trail_n
-    loop i > 0 {
-        i := i - 1
-        rt_trace_line(rt_code_at + __peek64(rt_trail + i * 8))
-    }
+    rt_trace_trail()
     alloc s := rt_str_from(__peek64(b) + before, __peek64(b + 8) - before)
     __poke64(b + 8, before)
     rt_tag := T_STR
@@ -1957,9 +2217,9 @@ proc bi_sleep_ms(t, v) {
     if t != T_INT {
         return rt_type_error("sleep_ms() expects an int")
     }
-    if v > 0 {
-        rt_out_flush()
-        rt_nap(v)
+    if v > 0 { rt_out_flush() }
+    if v > 0 or rt_co_task != 0 {
+        rt_nap(v > 0 ? v : 0)
         rt_co_look()
     }
     rt_tag := T_NONE
@@ -3364,19 +3624,67 @@ proc rt_read_all(fd) {
     return b
 }
 
-proc bi_file_read_1(t, h) {
-    alloc e := rt_file_opened_to(t, h, "file_read()", FILE_READS)
-    alloc b := rt_read_all(__peek64(e) - 1)
+# The same as a value, a byte list or a text; 0 with an error. What is left of a large file
+# is known before, and then it is read to where it stays.
+proc rt_read_rest(fd, binary) {
+    alloc left := os_left(fd)
+    alloc v := 0
+    alloc at := 0
+    alloc n := 0
+    if left >= 65536 and left < 1 << 40 {
+        v := binary ? rt_bytes_alloc(0) : rt_str_alloc(left)
+        at := v + S_DATA
+        if binary {
+            at := rt_alloc(left)       # in large pages, unlike rt_bytes_alloc: it is filled at once
+            __poke64(v + L_ITEMS, at)
+            __poke64(v + L_CAP, left)
+        }
+        alloc got := 1
+        loop n < left and got > 0 {
+            got := os_read(fd, at + n, left - n)
+            if got > 0 { n := n + got }
+        }
+        if got < 0 {
+            rt_read_error := 0 - got
+            rt_drop(binary ? T_BYTES : T_STR, v)
+            return 0
+        }
+    }
+    # What came to it meanwhile, or all of it.
+    alloc b := rt_read_all(fd)
     if rt_read_error != 0 {
         rt_drop(T_STR, rt_buf_finish(b))
-        return rt_os_error("FileError", "file_read", 0, rt_read_error)
+        if v != 0 { rt_drop(binary ? T_BYTES : T_STR, v) }
+        return 0
     }
-    if __peek64(e + 8) & FILE_BINARY {
-        rt_tag := T_BYTES
-        return rt_buf_to_bytes(b)
+    if v != 0 and n == left and __peek64(b + 8) == 0 {
+        rt_free(__peek64(b), __peek64(b + 16))
+        rt_free(b, 24)
+        if binary {
+            __poke64(v + L_LEN, n)
+        } else {
+            __poke64(v + S_CHARS, rt_utf8_count(at, n))
+        }
+    } else {
+        if v != 0 {
+            alloc whole := rt_buf_new()
+            rt_buf_add(whole, at, n)
+            rt_buf_add(whole, __peek64(b), __peek64(b + 8))
+            rt_free(__peek64(b), __peek64(b + 16))
+            rt_free(b, 24)
+            rt_drop(binary ? T_BYTES : T_STR, v)
+            b := whole
+        }
+        v := binary ? rt_buf_to_bytes(b) : rt_buf_finish(b)
     }
-    rt_tag := T_STR
-    return rt_buf_finish(b)
+    rt_tag := binary ? T_BYTES : T_STR
+    return v
+}
+
+proc bi_file_read_1(t, h) {
+    alloc e := rt_file_opened_to(t, h, "file_read()", FILE_READS)
+    alloc v := rt_read_rest(__peek64(e) - 1, __peek64(e + 8) & FILE_BINARY)
+    return v != 0 ? v : rt_os_error("FileError", "file_read", 0, rt_read_error)
 }
 
 # file_read(h, max): at most max bytes from where the handle stands;
@@ -4263,15 +4571,12 @@ proc bi_read_file(t, path) {
     if fd < 0 {
         return rt_path_error("failed to read", full, 0 - fd)
     }
-    alloc b := rt_read_all(fd)
+    alloc v := rt_read_rest(fd, 0)
     os_close(fd)
-    if rt_read_error != 0 {
-        rt_drop(T_STR, rt_buf_finish(b))
-        return rt_path_error("failed to read", full, rt_read_error)
-    }
+    if v == 0 { return rt_path_error("failed to read", full, rt_read_error) }
     rt_drop(T_STR, full)
     rt_tag := T_STR
-    return rt_buf_finish(b)
+    return v
 }
 
 proc bi_file_exists(t, path) {
@@ -4984,6 +5289,7 @@ proc bi_tcp_listen(ht, host, pt, port) {
         s := os_tcp_listen(host, port)
     }
     if s < 0 {
+        rt_co_look()
         return rt_os_error("NetError", "tcp_listen: cannot bind", host, 0 - s)
     }
     rt_tag := T_INT
@@ -5520,6 +5826,7 @@ proc bi_udp_open(ht, host, pt, port) {
         s := os_udp_open(host, port, 0)
     }
     if s < 0 {
+        rt_co_look()
         return rt_os_error("NetError", "udp_open: cannot bind", host, 0 - s)
     }
     rt_tag := T_INT
@@ -5545,6 +5852,12 @@ proc bi_udp_send(t, h, dt, data, ht, host, pt, port) {
         return rt_type_error("udp_send() expects (handle: int, data: str | [int], host: str, port: int)")
     }
     rt_port_check(port, "udp_send")
+    rt_udp_socket(h, "udp_send")
+    alloc found := os_udp_find(host, port)
+    if found < 0 {
+        rt_co_look()
+        return rt_os_error("NetError", "udp_send: cannot send to", host, 0 - found)
+    }
     alloc fd := rt_udp_socket(h, "udp_send")
     alloc n := 0
     alloc p := 0
@@ -5571,7 +5884,7 @@ proc bi_udp_send(t, h, dt, data, ht, host, pt, port) {
             i := i + 1
         }
     }
-    alloc r := os_udp_send(fd, host, port, p, n)
+    alloc r := os_udp_send(fd, p, n)
     if size > 0 {
         rt_free(p, size)
     }
@@ -6337,6 +6650,27 @@ proc bi_random_bytes(t, n) {
     __poke64(b + L_LEN, n)
     rt_tag := T_BYTES
     return b
+}
+
+# system_authorities(): the certificates that the system trusts for servers of
+# TLS, and those that it refuses, as {trusted, refused}. std/tls asks.
+proc bi_system_authorities() {
+    alloc trusted := rt_list_new()
+    alloc refused := rt_list_new()
+    alloc r := os_authorities(trusted, refused)
+    if r != 0 {
+        rt_drop(T_LIST, trusted)
+        rt_drop(T_LIST, refused)
+        if r == 1 {
+            return rt_refuse("SystemError.Unsupported", "system_authorities: this system has its list in a file")
+        }
+        return rt_os_error("SystemError", "system_authorities", 0, 0 - r)
+    }
+    alloc d := rt_dict_new()
+    rt_dict_put(d, "trusted", T_LIST, trusted)
+    rt_dict_put(d, "refused", T_LIST, refused)
+    rt_tag := T_DICT
+    return d
 }
 
 proc bi_window_close(t, h) {
@@ -7433,8 +7767,14 @@ proc rt_bi_init() {
     rt_bi_add("bytes_to_string", bi_bytes_to_string, 1)
     rt_bi_add("str_find", bi_str_find_2, 2)
     rt_bi_add("str_find", bi_str_find_3, 3)
+    rt_bi_add("bytes_find", bi_bytes_find_2, 2)
+    rt_bi_add("bytes_find", bi_bytes_find_3, 3)
     rt_bi_add("float_bits", bi_float_bits, 1)
     rt_bi_add("bits_to_float", bi_bits_to_float, 1)
+    rt_bi_add("add_wrap", bi_add_wrap, 2)
+    rt_bi_add("sub_wrap", bi_sub_wrap, 2)
+    rt_bi_add("mul_wrap", bi_mul_wrap, 2)
+    rt_bi_add("mul_high", bi_mul_high, 2)
     rt_bi_add("int", bi_int, 1)
     rt_bi_add("float", bi_float, 1)
     rt_bi_add("floor", bi_floor, 1)
@@ -7466,6 +7806,8 @@ proc rt_bi_init() {
     rt_bi_add("shared_remove", bi_shared_remove, 1)
     rt_bi_add("to_bytes", bi_to_bytes, 1)
     rt_bi_add("bytes_copy", bi_bytes_copy, 5)
+    rt_bi_add("_omg_digest", bi__omg_digest, 5)
+    rt_bi_add("_omg_cipher", bi__omg_cipher, 5)
     rt_bi_add("value_to_bytes", bi_value_to_bytes, 1)
     rt_bi_add("value_to_bytes", bi_value_to_bytes_2, 2)
     rt_bi_add("bytes_to_value", bi_bytes_to_value, 1)
@@ -7484,6 +7826,7 @@ proc rt_bi_init() {
     rt_bi_add("native_libraries", bi_native_libraries, 0)
     rt_bi_add("native_profile", bi_native_profile, 1)
     rt_bi_add("method_self", bi_method_self, 1)
+    rt_bi_add("at_no_memory", bi_at_no_memory, 1)
     rt_bi_add("executable_path", bi_executable_path, 0)
     rt_bi_add("env_get", bi_env_get, 1)
     rt_bi_add("time_ms", bi_time_ms, 0)
@@ -7606,6 +7949,7 @@ proc rt_bi_init() {
     rt_bi_add("clipboard_get", bi_clipboard_get, 1)
     rt_bi_add("clipboard_set", bi_clipboard_set, 2)
     rt_bi_add("random_bytes", bi_random_bytes, 1)
+    rt_bi_add("system_authorities", bi_system_authorities, 0)
     rt_bi_add("type_of", bi_type_of, 1)
     rt_bi_add("same", bi_same, 2)
     rt_bi_add("audio_open", bi_audio_open, 2)
