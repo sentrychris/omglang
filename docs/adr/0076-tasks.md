@@ -81,8 +81,8 @@ n copies accept from one listener, and one that crashes is started again. They s
 program with that task alone; `fork(keep)` says which connections the copy has.
 
 **A running server becomes a newer version of itself without turning anybody away** (`renew` of `copies`). At a signal it starts its own
-program once more and hands it the listening sockets. The former copies leave when those of the new one are at work, and not before, so a
-version that cannot begin changes nothing. The first process stays as the parent of all later ones: whoever watches it, such as
+program once more and hands it the listening sockets. The former copies leave when all of the new one can answer, and not before: a copy that serves says so by itself, any other with
+`workers.ready()`. So nobody waits for a copy that still opens its database, and a version of which one copy cannot begin changes nothing. The first process stays as the parent of all later ones: whoever watches it, such as
 systemd, sees one service with one number. The other way, that the new process takes over and the old one ends, needs a file with the
 number and a manager that reads it. That two versions work beside each other for as long as the last requests take is a rule for whoever changes a database
 between them.
