@@ -262,6 +262,40 @@ case "$(omg_default_target)" in
         assert_contains "and what the runtime did for it" "has_key" "$(sed -n '/in the runtime, for/,$p' "$TMPDIR_TEST/report")"
         assert_contains "and the callers" "between" "$(sed -n '/by the time with calls/,/^$/p' "$TMPDIR_TEST/report")"
         assert_contains "--stacks writes the calls from the outermost on" "<top-level>;between;busy;has_key" "$(cat "$TMPDIR_TEST/stacks.txt")"
+        # On the stack of a coroutine: the way goes on to who runs it, twice here. What the
+        # compiler adds to a program (Pair() goes through __omg_instantiate) is none of its procs.
+        cat > "$TMPDIR_TEST/inside.omg" <<'EOF'
+;;;omg
+class Pair { proc init(a) { self.a := a } }
+proc work(n) {
+    alloc s := 0
+    for i in 0..n { s += Pair(i % 7).a }
+    return s
+}
+proc hands_out() {
+    alloc c := co_make(proc() { loop true { co_rest(work(200000)) } })
+    loop true {
+        co_run(c)
+        co_rest(co_value(c))
+    }
+}
+proc adds(times) {
+    alloc c := co_make(hands_out)
+    alloc sum := 0
+    for _ in 0..times {
+        co_run(c)
+        sum += co_value(c)
+    }
+    return sum
+}
+emit adds(40)
+EOF
+        profile_out=$("$OMG_NATIVE" --profile --stacks "$TMPDIR_TEST/stacks.txt" "$TMPDIR_TEST/inside.omg" 2> "$TMPDIR_TEST/report.txt" | tr -d '\r')
+        assert_eq "a coroutine's time is that of the procs that run it too" "23999760: adds hands_out" \
+            "$profile_out:$(tr -d '\r' < "$TMPDIR_TEST/report.txt" | awk '/by the time with calls/ { on = 1 } /^$/ { on = 0 }
+                on && ($2 + 0) > 80 && ($3 == "adds" || $3 == "hands_out") { print $3 }' | sort | tr '\n' ' ' | sed 's/^/ /; s/ $//')"
+        assert_eq "and what the compiler adds is no proc of the program" "none, making objects" \
+            "$(grep -c __omg_ "$TMPDIR_TEST/report.txt" | sed 's/^0$/none/'), $(grep -o -m 1 "making objects" "$TMPDIR_TEST/report.txt")"
         # A sample from before the program itself, and a source that is gone.
         cat > "$TMPDIR_TEST/samples.omg" <<EOF
 ;;;omg
