@@ -1,7 +1,7 @@
 # Benchmarks
 
 How long the toolchain takes, and how fast the programs it builds are.
-There are three runners:
+There are four runners:
 
 - **`run.sh`** prints a page of Markdown about one version: small loops
   that each exercise one thing (`micro.omg`) on every back end, the
@@ -11,6 +11,8 @@ There are three runners:
   another. It is what shows that a change made something faster.
 - **`languages.omg`** runs the same programs in OMG and in seven other
   languages.
+- **`servers.omg`** asks the same small server in OMG and in four other
+  languages, with up to 10,000 connections at once.
 
 The first two need only `bin/omg` and a shell; a C compiler, `node` and QEMU
 widen what they cover. All check the answers of what they run, and fail
@@ -123,6 +125,31 @@ python3 benchmarks/systems/system.py . ./system
 
 What it said on Linux, Windows and macOS on 2026-12-29 is in
 [a note](../docs/engineering/2026-12-29-the-same-programs-everywhere.md).
+
+## Servers, and several processors
+
+```sh
+bin/omg benchmarks/servers.omg                     # everything, about 3 minutes
+bin/omg benchmarks/servers.omg -c 100 -s 2 -n 1    # quick look
+bin/omg benchmarks/servers.omg --processors 2      # the server gets two of them
+```
+
+On Linux, with [`wrk`](https://github.com/wg/wrk) installed. [`servers/`](servers/) has two programs in OMG, Go,
+JavaScript (Node), Python and Erlang.
+
+`hello` answers each request with the same 13 letters: with tasks in OMG (`std/tasks`), goroutines, processes of
+Erlang, `asyncio`, and callbacks in Node, which are faster there than `async`. So the figures are about waiting for
+many connections, not about what a web server does with a request. The server has the first processor for itself
+and `wrk` the others. With `--processors 2` there are two copies of it in OMG, Node and Python, while Go and Erlang use both by
+themselves. The memory is what the server and its copies have for themselves just before the end, with
+the tables of the system for it; what copies share counts once.
+
+`primes` divides 200 pieces of work, once on one processor and once on all: `workers.map` in OMG, goroutines, worker
+threads, a pool of processes, processes of Erlang.
+
+What to know before quoting a number: client and server are on one machine, so with one processor for the
+server and three for `wrk`, 10,000 connections say as much about the system's TCP as about the language. A machine
+that does other things as well moves these figures more than those of the other runners.
 
 ## What `run.omg` measures
 
