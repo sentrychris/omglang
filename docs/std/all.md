@@ -536,6 +536,32 @@ Secrets kept, checksums, and proof that a message is from somebody who knows a k
 - [`crypto.crc32(data: List | String, sum: Int := 0): Int`](crypto.md#crc32): The CRC-32 of zip, gzip and PNG: a number from 0 to 4294967295.
 - [`crypto.fnv1a_64(data: List | String): Int`](crypto.md#fnv1a_64): FNV-1a with 64 bits, a quick number to sort things into groups by.
 
+## std/keys
+
+Keys in two halves: sign with the secret one, and everybody who has the public one can check it. [More](keys.md)
+
+- [`keys.create(kind: String): SecretKey`](keys.md#create): A new secret key by chance.
+- [`keys.read_secret(source: String | Dict, options: Dict := {}): SecretKey`](keys.md#read_secret): The secret key in a PEM text, or in a JWK, which is a dict or its JSON.
+- [`keys.read_public(source: String | Dict, options: Dict := {}): PublicKey`](keys.md#read_public): The public key in a PEM text ("PUBLIC KEY", "RSA PUBLIC KEY" or "CERTIFICATE"), or in a JWK, which is a dict or its JSON.
+- [`keys.secret_of(kind: String, b: List): SecretKey`](keys.md#secret_of): A secret key from its bytes alone, which `raw` gives: 32 for Ed25519, X25519 and P-256, 48 for P-384 and 66 for P-521.
+- [`keys.public_of(kind: String, b: List): PublicKey`](keys.md#public_of): A public key from its bytes alone, as Ed25519 keys are often passed around: 32 for Ed25519 and X25519.
+- [`keys.PublicKey(made: Dict, id: String := "", algorithm: String := "")`](keys.md#publickey): The half that may be given away.
+- [`verify(data: List | String, signature: List, options: Dict := {}): Bool`](keys.md#publickeyverify): Has the owner of the secret half signed `data`?
+- [`to_pem(): String`](keys.md#publickeyto_pem): The key as text, "PUBLIC KEY" in PEM, which openssl and most others read.
+- [`to_jwk(): Dict`](keys.md#publickeyto_jwk): The key as a JWK: a dict, for `json.stringify`.
+- [`raw(): Bytes`](keys.md#publickeyraw): The bytes of the key alone, for `public_of`.
+- [`thumbprint(): String`](keys.md#publickeythumbprint): A name that the key has by itself: the same for the same key everywhere (RFC 7638), as good for a `kid` as any.
+- [`keys.SecretKey(made: Dict, id: String := "", algorithm: String := "")`](keys.md#secretkey): The half that only its owner has.
+- [`public(): PublicKey`](keys.md#secretkeypublic): The other half, to give away.
+- [`sign(data: List | String, options: Dict := {}): Bytes`](keys.md#secretkeysign): The signature of `data`, as bytes.
+- [`agree(theirs: PublicKey): Bytes`](keys.md#secretkeyagree): What both sides find, each from its own secret key and the other's public one.
+- [`to_pem(password: String? := none): String`](keys.md#secretkeyto_pem): The key as text, "PRIVATE KEY" in PEM (PKCS #8), which openssl and most others read.
+- [`to_jwk(): Dict`](keys.md#secretkeyto_jwk): The key as a JWK, a dict **with the secret in it**.
+- [`raw(): Bytes`](keys.md#secretkeyraw): The bytes of the secret alone, for `secret_of`.
+- [`thumbprint(): String`](keys.md#secretkeythumbprint): The name that both halves have by themselves (RFC 7638): see `PublicKey.thumbprint`.
+- [`keys.KeySet(document: String | Dict)`](keys.md#keyset): The public keys that a service gives out in a document (JWKS, RFC 7517), a dict or its JSON.
+- [`find(id: String): PublicKey?`](keys.md#keysetfind): The key with this `id`, or `none`.
+
 ## std/html
 
 HTML, read as a browser reads it. [More](html.md)

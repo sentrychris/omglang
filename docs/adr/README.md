@@ -99,6 +99,7 @@ replaced it.
 | [107](0107-a-wrong-number-of-values.md) | A call with a wrong number of arguments is an error before the program runs | accepted; built, tested |
 | [108](0108-an-import-runs-where-it-is-reached.md) | A file runs where an import of it is first reached | accepted; built, tested |
 | [123](0123-secrets-in-constant-steps.md) | Secrets are worked on in constant steps, by private builtins | accepted; built, tested |
+| [131](0131-keys-and-tokens.md) | Keys come in two halves, and a token's checker says what it takes | accepted; built, tested |
 
 To add one, copy the headings of a page here: *Context*, *Decision*,
 *Why not something else*, *Consequences*. Keep it to a page.

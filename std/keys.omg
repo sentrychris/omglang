@@ -1,0 +1,448 @@
+;;;omg
+
+# std/keys.omg: keys in two halves: sign with the secret one, and everybody who has the public one can check it.
+#
+#     import "std/keys" as keys
+#
+#     alloc mine := keys.create("ed25519")
+#     alloc signature := mine.sign("pay 10 to Ada")
+#     alloc theirs := keys.read_public(mine.public().to_pem())
+#     theirs.verify("pay 10 to Ada", signature)  # true
+#     theirs.verify("pay 99 to Eve", signature)  # false
+#
+# A key is an object of one of two classes: `SecretKey`, which only its owner has, and `PublicKey`, which may be
+# given away. These kinds are known, and more can come:
+#
+# | Kind | What it is | What it is for |
+# | --- | --- | --- |
+# | `"ed25519"` | Ed25519 (RFC 8032) | signing; take this one if you can choose |
+# | `"p256"`, `"p384"`, `"p521"` | the curves of NIST, with ECDSA | signing, where others ask for it, and agreeing on a secret |
+# | `"rsa"` | RSA with 2,048 bits or more | signing, where others ask for it |
+# | `"x25519"` | X25519 (RFC 7748) | agreeing on a secret |
+#
+# Keys are read from PEM texts, as openssl writes them, from certificates, and from JWK, the form that web services
+# have. For tokens as "log in with ..." gives them there is `std/jwt`. If both sides know the same secret, take
+# `hmac_sha256` of `std/crypto`.
+#
+# What works on a secret key takes the same steps whatever the key is. That is so in the source and in the machine
+# code that OMG makes of it; a C compiler or a JavaScript engine may do what it likes. Nobody outside of this
+# project has reviewed this yet.
+
+import "bytes.omg" as bytes
+import "crypto.omg" as crypto
+import "crypto/curve25519.omg" as curve25519
+import "crypto/rsa.omg" as rsa
+import "crypto/stored.omg" as stored
+import "json.omg" as json
+
+alloc _CURVES := {p256: "P-256", p384: "P-384", p521: "P-521", ed25519: "Ed25519", x25519: "X25519"}
+alloc _HASHES := {p256: "sha256", p384: "sha384", p521: "sha512", rsa: "sha256"}
+
+# --- having a key ---------------------------------------------------------------------
+
+# A new secret key by chance. `kind` is one of those in the table above, but for `"rsa"`: such keys are read
+# from what other programs make (`openssl genrsa -out key.pem 3072`).
+#
+#     keys.create("p256").kind                   # "p256"
+#     keys.create("rsa")                         # ValueError
+proc create(kind: String): SecretKey {
+    if kind == "rsa" { raise("ValueError", "keys.create: RSA keys are not made here, only read (openssl genrsa -out key.pem 3072)") }
+    _is_kind(kind, "create")
+    if has_key(stored.SIZES, kind) {
+        alloc [secret, public] := stored.curve_of(kind).pair()
+        return SecretKey({kind: kind, secret: secret, public: public})
+    }
+    return SecretKey(stored.secret_of(kind, random_bytes(32)))
+}
+
+proc _is_kind(kind: String, caller: String) {
+    if not has_key(_CURVES, kind) { raise("ValueError", f"keys.{caller}: there is no kind of key '{kind}', only {list_join(dict_keys(_CURVES), ", ")}") }
+}
+
+# The secret key in a PEM text, or in a JWK, which is a dict or its JSON. What is read: "PRIVATE KEY" (PKCS #8), also
+# locked with a password, and the older "RSA PRIVATE KEY" and "EC PRIVATE KEY". In a file with several keys the first one
+# counts.
+#
+#     alloc mine := keys.create("p256")
+#     alloc again := keys.read_secret(mine.to_pem("open sesame"), {password: "open sesame"})
+#     again.raw() == mine.raw()                  # true
+#     keys.read_secret(mine.to_pem("open sesame"))  # ValueError
+#
+# | Option | What it is |
+# | --- | --- |
+# | `password` | what the key is locked with |
+# | `id` | the name of the key among others of its owner, for a key that does not say it itself. A PEM text never does |
+proc read_secret(source: String | Dict, options: Dict := {}): SecretKey {
+    alloc o := _options(options, {password: none, id: ""}, "keys.read_secret")
+    return _reading("read_secret", proc() {
+        alloc jwk := _as_jwk(source)
+        if jwk != none { return SecretKey({**_secret_jwk(jwk), use: _word(jwk, "use")}, o.id != "" ? o.id : _word(jwk, "kid"), _word(jwk, "alg")) }
+        return SecretKey(stored.read_secret(source, o.password), o.id)
+    })
+}
+
+# The public key in a PEM text ("PUBLIC KEY", "RSA PUBLIC KEY" or "CERTIFICATE"), or in a JWK, which is a dict or its
+# JSON. A secret key is a ValueError here, so that nobody hands it on by mistake.
+#
+# **Of a certificate only the key is taken.** Nobody looks who has signed it, for whom it is or until when it is good:
+# take only one that you have from somebody you trust.
+#
+#     alloc mine := keys.create("ed25519")
+#     keys.read_public(mine.public().to_jwk()).kind  # "ed25519"
+#     keys.read_public(mine.to_pem())            # ValueError
+#
+# The option `id` is the name of the key among others of its owner, for one that does not say it itself.
+proc read_public(source: String | Dict, options: Dict := {}): PublicKey {
+    alloc o := _options(options, {id: ""}, "keys.read_public")
+    return _reading("read_public", proc() {
+        alloc jwk := _as_jwk(source)
+        if jwk != none { return PublicKey({**_public_jwk(jwk), use: _word(jwk, "use")}, o.id != "" ? o.id : _word(jwk, "kid"), _word(jwk, "alg")) }
+        return PublicKey(stored.find_public(source), o.id)
+    })
+}
+
+# A secret key from its bytes alone, which `raw` gives: 32 for Ed25519, X25519 and P-256, 48 for P-384 and 66 for P-521.
+#
+#     keys.secret_of("ed25519", bytes_repeat(7, 32)).public().raw()[0]  # 234
+#     keys.secret_of("ed25519", bytes_repeat(7, 31))  # ValueError
+proc secret_of(kind: String, b: List): SecretKey {
+    _is_kind(kind, "secret_of")
+    return _reading("secret_of", proc() { return SecretKey(stored.secret_of(kind, to_bytes(b))) })
+}
+
+# A public key from its bytes alone, as Ed25519 keys are often passed around: 32 for Ed25519 and X25519. For the other
+# curves it is a point: 4, x and y. One that is not on the curve is a ValueError, and so is the short form with x only.
+#
+#     alloc mine := keys.create("ed25519")
+#     alloc theirs := keys.public_of("ed25519", mine.public().raw())
+#     theirs.verify("Ada", mine.sign("Ada"))     # true
+proc public_of(kind: String, b: List): PublicKey {
+    _is_kind(kind, "public_of")
+    return _reading("public_of", proc() { return PublicKey(stored.public_of(kind, to_bytes(b))) })
+}
+
+# Whatever is wrong with a key is told with the name of the call, and never with a part of the key.
+proc _reading(caller: String, work) {
+    try { return work() } except e: ValueError { raise("ValueError", f"keys.{caller}: {e[length("ValueError: "):]}") }
+}
+
+proc _options(given: Dict, usual: Dict, caller: String): Dict {
+    for name in given { if not has_key(usual, name) { raise("ValueError", f"{caller}: there is no option '{name}', only {list_join(dict_keys(usual), ", ")}") } }
+    return {**usual, **given}
+}
+
+# --- JWK (RFC 7517, 7518 and 8037) ----------------------------------------------------
+
+proc _as_jwk(source: String | Dict): Dict? {
+    if type_of(source) == 6 { return source }
+    alloc at := 0
+    loop at < length(source) and source[at] in " \t\r\n" { at += 1 }
+    if at == length(source) or source[at] != "{" { return none }
+    alloc out := none
+    try { out := json.parse(source) } except _: ValueError { }
+    if type_of(out) != 6 { raise("ValueError", "this is neither PEM nor JSON") }
+    return out
+}
+
+proc _word(jwk: Dict, name: String): String {
+    alloc v := jwk[name] ?? ""
+    if type_of(v) != 4 { raise("ValueError", f"'{name}' in the JWK has to be a text") }
+    return v
+}
+
+# A number or a key in a JWK. With `size`, it has to have so many bytes.
+proc _field(jwk: Dict, name: String, size: Int := 0): Bytes {
+    alloc text := _word(jwk, name)
+    if text == "" { raise("ValueError", f"the JWK has no '{name}'") }
+    alloc b := none
+    try { b := to_bytes(bytes.base64_decode(text, {url: true})) } except _: ValueError { }
+    if b == none or size > 0 and length(b) != size { raise("ValueError", f"'{name}' in the JWK is damaged") }
+    return b
+}
+
+# Which kind of key it is, or "" for one that is not known here.
+proc _kind_of(jwk: Dict): String {
+    alloc type := _word(jwk, "kty")
+    if type == "RSA" { return "rsa" }
+    if type == "EC" or type == "OKP" {
+        alloc curve := _word(jwk, "crv")
+        for kind, name in _CURVES { if name == curve and (type == "EC") == has_key(stored.SIZES, kind) { return kind } }
+    }
+    return ""
+}
+
+proc _unknown(jwk: Dict) {
+    if (jwk["kty"] ?? "") == "oct" { raise("ValueError", "this JWK is a secret that both sides know, and no key in two halves: bytes.base64_decode(jwk.k, {url: true}) has its bytes") }
+    raise("ValueError", "this JWK is of a kind that is not known here, or it is none")
+}
+
+proc _public_jwk(jwk: Dict): Dict {
+    if has_key(jwk, "d") { raise("ValueError", "this is a secret key: read_secret(...).public() is the half to give away") }
+    return _public_part(jwk)
+}
+
+proc _public_part(jwk: Dict): Dict {
+    alloc kind := _kind_of(jwk)
+    if kind == "" { _unknown(jwk) }
+    if kind == "rsa" { return stored.rsa_public(_field(jwk, "n"), _field(jwk, "e"), "") }
+    alloc size := stored.SIZES[kind] ?? 32
+    alloc x := _field(jwk, "x", size)
+    return stored.public_of(kind, has_key(stored.SIZES, kind) ? to_bytes([4]) + x + _field(jwk, "y", size) : x)
+}
+
+proc _secret_jwk(jwk: Dict): Dict {
+    alloc public := _public_part(jwk)
+    if not has_key(jwk, "d") { raise("ValueError", "this is the public half of a key only") }
+    if public.kind == "rsa" {
+        if has_key(jwk, "oth") { raise("ValueError", "RSA keys with more than two primes are not known here") }
+        return stored.rsa_secret({
+            n: public.public, e: public.e, d: _field(jwk, "d"), p: _field(jwk, "p"), q: _field(jwk, "q"), dp: _field(jwk, "dp"), dq: _field(jwk, "dq"),
+            qi: _field(jwk, "qi")
+        }, false)
+    }
+    alloc key := stored.secret_of(public.kind, _field(jwk, "d", stored.SIZES[public.kind] ?? 32))
+    if key.public != public.public { raise("ValueError", "the two halves in this JWK do not belong together") }
+    return key
+}
+
+proc _code(b: List): String { return bytes.base64_encode(b, {url: true}) }
+
+# The public half as a JWK, with its names in the order of the alphabet.
+proc _jwk_of(key: Dict): Dict {
+    if key.kind == "rsa" { return {e: _code(key.e), kty: "RSA", n: _code(key.public)} }
+    if not has_key(stored.SIZES, key.kind) { return {crv: _CURVES[key.kind], kty: "OKP", x: _code(key.public)} }
+    alloc size: Int := stored.SIZES[key.kind]
+    return {crv: _CURVES[key.kind], kty: "EC", x: _code(key.public[1:1 + size]), y: _code(key.public[1 + size:])}
+}
+
+proc _named(jwk: Dict, key): Dict {
+    if key.id != "" { jwk.kid := key.id }
+    if key.algorithm != "" { jwk.alg := key.algorithm }
+    if (key._key["use"] ?? "") != "" { jwk.use := key._key.use }
+    return jwk
+}
+
+proc _thumbprint(key: Dict): String { return _code(crypto.sha256(json.stringify(_jwk_of(key)))) }
+
+# --- signing --------------------------------------------------------------------------
+
+# The options of `sign` and `verify`, looked at: {hash, form, padding, salt_size}.
+proc _way(key: Dict, options: Dict, caller: String): Dict {
+    alloc o := _options(options, {hash: none, form: "der", padding: none, salt_size: none}, f"keys.{caller}")
+    alloc kind: String := key.kind
+    if kind == "x25519" { raise("ValueError", f"keys.{caller}: X25519 is for agreeing on a secret, and signs nothing. Ed25519 does") }
+    if (key["use"] ?? "") == "enc" { raise("ValueError", f"keys.{caller}: the JWK of this key says that it is not for signing (use)") }
+    for name in options {
+        if name == "hash" and kind == "ed25519" or name == "form" and not has_key(stored.SIZES, kind) or name in ["padding", "salt_size"] and kind != "rsa" {
+            raise("ValueError", f"keys.{caller}: a key of the kind {kind} has no option '{name}'")
+        }
+    }
+    if kind == "ed25519" { return o }
+    if o.hash == none { o.hash := _HASHES[kind] }
+    if not (o.hash in ["sha256", "sha384", "sha512"]) { raise("ValueError", f"keys.{caller}: the hash is sha256, sha384 or sha512, not '{o.hash}'") }
+    if not (o.form in ["der", "plain"]) { raise("ValueError", f"keys.{caller}: the form is \"der\" or \"plain\", not '{o.form}'") }
+    if kind == "rsa" {
+        if o.padding == none {
+            raise("ValueError", f"keys.{caller}: an RSA key signs in two ways, and nothing tells which one is meant: " +
+                "\"pkcs1\" for certificates, webhooks and RS256, or \"pss\", which is newer. Say {padding: ...}")
+        }
+        if not (o.padding in ["pkcs1", "pss"]) { raise("ValueError", f"keys.{caller}: the padding is \"pkcs1\" or \"pss\", not '{o.padding}'") }
+        if o.padding == "pkcs1" and (key.pss == true or key.pss == "any") { raise("ValueError", f"keys.{caller}: this key is for the padding \"pss\" only") }
+        if o.padding == "pkcs1" and o.salt_size != none { raise("ValueError", f"keys.{caller}: only the padding \"pss\" has a salt") }
+        o.salt_size := o.salt_size ?? {sha256: 32, sha384: 48, sha512: 64}[o.hash]
+        if type_of(o.salt_size) != 2 or o.salt_size < 0 { raise("ValueError", f"keys.{caller}: salt_size is a number of bytes") }
+    }
+    return o
+}
+
+# The half that may be given away. `read_public`, `public_of` and `SecretKey.public` make it.
+#
+# `kind` says which key it is, and `id` is its name among others of its owner (the `kid` of a JWK), or `""`. `algorithm` is
+# what a JWK says that the key is for, such as `"RS256"`, or `""`.
+class PublicKey {
+    proc init(made: Dict, id: String := "", algorithm: String := "") {
+        self.kind := made.kind
+        self.id := id
+        self.algorithm := algorithm
+        self._key := made
+    }
+
+    # Has the owner of the secret half signed `data`? `signature` is bytes. Whatever is wrong with it is `false`.
+    #
+    #     alloc mine := keys.create("p256")
+    #     alloc sent := mine.sign("Ada", {form: "plain"})
+    #     mine.public().verify("Ada", sent, {form: "plain"})  # true
+    #     mine.public().verify("Ada", sent)      # false
+    #
+    # The options are those of `SecretKey.sign`, and have to be the same as there.
+    proc verify(data: List | String, signature: List, options: Dict := {}): Bool {
+        alloc key := self._key
+        alloc o := _way(key, options, "verify")
+        alloc sent := to_bytes(signature)
+        if key.kind == "ed25519" { return length(sent) == 64 and curve25519.verify(key.public, to_bytes(data), sent) }
+        alloc digest := crypto.hash(o.hash, data)
+        if key.kind == "rsa" {
+            alloc ready := key["ready"] ?? none
+            if ready == none {
+                ready := rsa.public_key(key.public, key.e)
+                key.ready := ready
+            }
+            if o.padding == "pkcs1" { return rsa.verify_pkcs1(ready, digest, sent) }
+            return rsa.verify_pss(ready, proc(b) { return crypto.hash(o.hash, b) }, digest, sent, o.salt_size)
+        }
+        alloc size: Int := stored.SIZES[key.kind]
+        if o.form == "der" {
+            try { sent := stored.unpacked(size, sent) } except _: ValueError | IndexError { return false }
+            if sent == none { return false }
+        }
+        return length(sent) == 2 * size and stored.curve_of(key.kind).verify(key.public, digest, sent)
+    }
+
+    # The key as text, "PUBLIC KEY" in PEM, which openssl and most others read.
+    proc to_pem(): String { return stored.written_public(self._key) }
+
+    # The key as a JWK: a dict, for `json.stringify`.
+    #
+    #     keys.public_of("ed25519", bytes_repeat(1, 32)).to_jwk().crv  # "Ed25519"
+    proc to_jwk(): Dict { return _named(_jwk_of(self._key), self) }
+
+    # The bytes of the key alone, for `public_of`. RSA has none.
+    proc raw(): Bytes {
+        if self.kind == "rsa" { raise("ValueError", "keys: an RSA key has no bytes of its own: to_pem() or to_jwk()") }
+        return to_bytes(self._key.public)
+    }
+
+    # A name that the key has by itself: the same for the same key everywhere (RFC 7638), as good for a `kid` as any.
+    #
+    #     length(keys.create("p256").public().thumbprint())  # 43
+    proc thumbprint(): String { return _thumbprint(self._key) }
+
+    proc __str__(): String { return f"PublicKey({self.kind})" }
+}
+
+# The half that only its owner has. `create`, `read_secret` and `secret_of` make it. Where it is printed or logged, only its
+# kind shows.
+#
+#     f"{keys.create("p256")}"                   # "SecretKey(p256)"
+#
+# `kind`, `id` and `algorithm` are as those of a `PublicKey`.
+class SecretKey {
+    proc init(made: Dict, id: String := "", algorithm: String := "") {
+        self.kind := made.kind
+        self.id := id
+        self.algorithm := algorithm
+        self._key := made
+    }
+
+    # The other half, to give away.
+    proc public(): PublicKey {
+        alloc key := self._key
+        alloc half := {kind: key.kind, public: key.public, use: key["use"] ?? ""}
+        if key.kind == "rsa" {
+            half.e := key.e
+            half.pss := key.pss ? "any" : ""
+        }
+        return PublicKey(half, self.id, self.algorithm)
+    }
+
+    # The signature of `data`, as bytes. What is not said in `options` is as most others have it.
+    #
+    # | Option | For | What it is |
+    # | --- | --- | --- |
+    # | `padding` | RSA | `"pkcs1"` or `"pss"`. **It has to be said**, as nothing else tells which one is meant |
+    # | `hash` | RSA, ECDSA | `"sha256"`, `"sha384"` or `"sha512"`. As usual the one as large as the curve, for RSA SHA-256 |
+    # | `form` | ECDSA | `"der"`, as openssl and certificates have it, or `"plain"`, as tokens and browsers do |
+    # | `salt_size` | RSA with PSS | bytes of the salt. As usual as many as the hash has |
+    #
+    #     length(keys.create("ed25519").sign("Ada"))  # 64
+    #     length(keys.create("p384").sign("Ada", {form: "plain"}))  # 96
+    #     keys.create("ed25519").sign("Ada", {hash: "sha256"})  # ValueError
+    proc sign(data: List | String, options: Dict := {}): Bytes {
+        alloc key := self._key
+        alloc o := _way(key, options, "sign")
+        if key.kind == "ed25519" { return to_bytes(curve25519.sign(key.secret, to_bytes(data), key.public)) }
+        alloc digest := crypto.hash(o.hash, data)
+        if key.kind == "rsa" {
+            if o.padding == "pkcs1" { return to_bytes(rsa.sign_pkcs1(key.secret, digest)) }
+            return to_bytes(rsa.sign_pss(key.secret, proc(b) { return crypto.hash(o.hash, b) }, digest, random_bytes(o.salt_size)))
+        }
+        alloc both := stored.curve_of(key.kind).sign(key.secret, digest)
+        return to_bytes(o.form == "plain" ? both : stored.packed(stored.SIZES[key.kind], both))
+    }
+
+    # What both sides find, each from its own secret key and the other's public one. It is no key yet:
+    # let `crypto.hkdf_extract` and `crypto.hkdf_expand` make one from it. For X25519 and the P curves.
+    #
+    #     alloc [ada, bob] := [keys.create("x25519"), keys.create("x25519")]
+    #     ada.agree(bob.public()) == bob.agree(ada.public())  # true
+    proc agree(theirs: PublicKey): Bytes {
+        alloc kind := self.kind
+        if kind == "rsa" or kind == "ed25519" { raise("ValueError", f"keys.agree: a key of the kind {kind} is for signing. X25519 and the P curves agree on a secret") }
+        if "sig" in [self._key["use"] ?? "", theirs._key["use"] ?? ""] { raise("ValueError", "keys.agree: the JWK of a key says that it is for signing only (use)") }
+        if theirs.kind != kind { raise("ValueError", f"keys.agree: both keys have to be of the same kind, not {kind} and {theirs.kind}") }
+        if kind != "x25519" { return to_bytes(stored.curve_of(kind).agree(self._key.secret, theirs._key.public)) }
+        alloc out := to_bytes(curve25519.agree(self._key.secret, theirs._key.public))
+        if crypto.constant_time_eq(out, bytes_repeat(0, 32)) { raise("ValueError", "keys.agree: with this public key everybody would find the same") }
+        return out
+    }
+
+    # The key as text, "PRIVATE KEY" in PEM (PKCS #8), which openssl and most others read. With a password it is locked:
+    # AES with 256 bits, and a key for it from 600,000 turns of PBKDF2.
+    proc to_pem(password: String? := none): String { return stored.written(self._key, password) }
+
+    # The key as a JWK, a dict **with the secret in it**. `public().to_jwk()` is the one to give away.
+    proc to_jwk(): Dict {
+        alloc key := self._key
+        alloc out := _jwk_of(key)
+        if key.kind != "rsa" { out.d := _code(key.secret) } else {
+            for name in ["d", "p", "q", "dp", "dq", "qi"] { out[name] := _code(key.parts[name]) }
+        }
+        return _named(out, self)
+    }
+
+    # The bytes of the secret alone, for `secret_of`. RSA has none.
+    proc raw(): Bytes {
+        if self.kind == "rsa" { raise("ValueError", "keys: an RSA key has no bytes of its own: to_pem() or to_jwk()") }
+        return to_bytes(self._key.secret)
+    }
+
+    # The name that both halves have by themselves (RFC 7638): see `PublicKey.thumbprint`.
+    proc thumbprint(): String { return _thumbprint(self._key) }
+
+    proc __str__(): String { return f"SecretKey({self.kind})" }
+}
+
+# --- several keys ---------------------------------------------------------------------
+
+# The public keys that a service gives out in a document (JWKS, RFC 7517), a dict or its JSON. The address of it often ends
+# in `jwks.json` or `certs`.
+#
+#     alloc mine := keys.create("p256")
+#     alloc jwk := {**mine.public().to_jwk(), kid: "2026-12"}
+#     alloc known := keys.KeySet({keys: [jwk, {kty: "from tomorrow"}]})
+#     known.find("2026-12").kind                 # "p256"
+#     known.find("2026-11")                      # none
+#
+# Keys of a kind that is not known here, damaged ones and those for encryption are passed over, so that one new key
+# does not stop a program. `list` has all that are left.
+class KeySet {
+    proc init(document: String | Dict) {
+        alloc all := none
+        try { all := (type_of(document) == 6 ? document : json.parse(document))["keys"] ?? none } except _: ValueError | TypeError { }
+        if type_of(all) != 5 { raise("ValueError", "keys.KeySet: this is no document with keys") }
+        self.list := []
+        for jwk in all {
+            try {
+                if type_of(jwk) == 6 and (jwk["use"] ?? "sig") == "sig" and "verify" in (jwk["key_ops"] ?? ["verify"]) { append(self.list, read_public(jwk)) }
+            } except _: ValueError | TypeError { }
+        }
+    }
+
+    # The key with this `id`, or `none`. If two have it, the first one counts.
+    proc find(id: String): PublicKey? {
+        for key in self.list { if key.id == id and id != "" { return key } }
+        return none
+    }
+
+    proc __str__(): String { return f"KeySet({length(self.list)} keys)" }
+}
