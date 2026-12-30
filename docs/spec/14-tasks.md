@@ -92,7 +92,7 @@ try { raise("CancelledError", "enough") } except _: CancelledError { emit "by na
 try { raise("CancelledError", "enough") } except e { emit e }                           # CancelledError
 ```
 
-**[tasks.within]** `tasks.within(ms, work)` returns what `work` returns. When that takes longer, `work` is cancelled, and when it has ended there is a TimeoutError.
+**[tasks.within]** `tasks.within(ms, work)` returns what `work` returns. When that takes longer, `work` is cancelled, also when it only pauses, and when it has ended there is a TimeoutError.
 
 ```omg
 ;;;omg
