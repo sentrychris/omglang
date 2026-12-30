@@ -1,6 +1,7 @@
 # 128. Programs with windows, as people know them
 
-2026-12-30. Accepted; built and tested. Part of L67, after [ADR 82](0082-the-same-omg-on-every-system.md): where systems differ, the runtime makes up
+2026-12-30. Accepted; built. Sharp windows and `--icon` are tested. An `.app` starts on a Mac, but `codesign --verify` refuses its
+signature still ("code has no resources but signature indicates they must be present"). Part of L67, after [ADR 82](0082-the-same-omg-on-every-system.md): where systems differ, the runtime makes up
 for it.
 
 ## Context
