@@ -572,8 +572,8 @@ done < tests/fixtures/hints.txt > "$TMPDIR_TEST/hints.txt"
 assert_eq "each says how it is written here" "" "$(diff tests/fixtures/hints.txt "$TMPDIR_TEST/hints.txt")"
 
 # What other languages have as a method of a value: the interpreter says of each what machine code does.
-hints_vm='import "src/vm.omg" as vm
-for name, ways in {LIST: vm.VM_LIST_WAYS, TEXT: vm.VM_TEXT_WAYS, DICT: vm.VM_DICT_WAYS, NUMBER: vm.VM_NUMBER_WAYS} {
+hints_vm='import "src/compiler.omg" as cc
+for name, ways in {LIST: cc.CC_LIST_WAYS, TEXT: cc.CC_TEXT_WAYS, DICT: cc.CC_DICT_WAYS, NUMBER: cc.CC_NUMBER_WAYS} {
     for method, how in ways { emit f"{name} {method}={how}" }
 }'
 hints_ways=$(for name in LIST TEXT DICT NUMBER; do
@@ -584,9 +584,25 @@ assert_eq "methods of other languages: the interpreter and machine code say the 
 assert_contains "and they are said" "a List has no field or method 'forEach' (it is written for x in xs { ... })" \
     "$("$OMG_NATIVE" -e '[1].forEach(length)' 2>&1)"
 
+# `omg --check` gives the same hints as a run does.
+printf 'class Till {\n    proc init() { self.coins := [] }\n    proc sum() { return coins }\n}\nemit Till().sum() + round(1.5, 2) + Till(1)\n' > "$TMPDIR_TEST/hint.omg"
+assert_eq "omg --check: of names and counts" "3: undefined identifier 'coins' (did you mean 'self.coins'?)
+5: function 'round' expects 1 argument, got 2 (two decimals are shown by f\"{x:.2}\")
+5: function 'Till' expects 0 arguments, got 1 (it is written 'Till()')" \
+    "$("$OMG_NATIVE" --check "$TMPDIR_TEST/hint.omg" 2>&1 | tr -d '\r' | sed 's/^File ".*", line //')"
+printf 'alloc xs := [1]\nalloc d := {a: 1}\nemit xs.length\nemit d.keys()\nemit "a".upper()\n' > "$TMPDIR_TEST/hint.omg"
+assert_eq "omg --check: of fields" "3: List has no field 'length' (it is written length(xs))
+4: nothing in the program puts 'keys' into this dict (it is written dict_keys(d))
+5: String has no field 'upper' (it is written str.upper(s), from std/str)" \
+    "$("$OMG_NATIVE" --check "$TMPDIR_TEST/hint.omg" 2>&1 | tr -d '\r' | sed 's/^File ".*", line //')"
+for hints_way in -e "--vm -e"; do
+    assert_contains "a list of another length says both numbers (omg $hints_way)" "expected 3, got 2" \
+        "$("$OMG_NATIVE" $hints_way 'alloc [a, b, c] := [1, 2]' 2>&1)"
+done
+
 # What all of these say of the library is there.
 hints_std=$({ sed -n '/^alloc CC_IN_STD := /,/^})/p' src/compiler.omg | grep -o '"[a-z]*\.[a-z_]*"' | tr -d '"'
-    sed -n '/^alloc CC_OTHER_MEMBERS := /,/^})/p' src/compiler.omg | grep -oE '\b(json|csv|random|time|math|str|list|dict|regex|files|path|process|crypto|bytes)\.[a-z0-9_]+' 
+    sed -n '/^alloc CC_OTHER_MEMBERS := /,/^})/p' src/compiler.omg | grep -oE '\b(json|csv|random|time|math|str|list|dict|regex|files|path|process|crypto|bytes|test)\.[a-z0-9_]+' 
     printf '%s\n' "$hints_ways" | sed -n 's/^.*=\([a-z]*\.[a-z_]*\)(.*, from std\/[a-z]*$/\1/p'; } | sort -u)
 assert_eq "the library has what the hints say" "" "$(for one in ${hints_std:-none.at_all}; do
     grep -qE "^(proc|class) ${one#*.}\\b" "std/${one%%.*}.omg" || echo "$one"
@@ -649,10 +665,10 @@ UndefinedIdentError: gone_f on line 4 in FILE
   4:16 | emit false and gone_f
        |                ^^^^^^"
 names "of a module, in what is never compiled" 'import "std/str" as str\nif false { emit str.gone_a }\nproc f() { return true ? 1 : str.gone_b(1) }\nemit str.gone_c ?? str.gone_d ?? 1\n' \
-"UndefinedIdentError: str.gone_a on line 2 in FILE
+"UndefinedIdentError: str.gone_a ('omg --doc str' says what it has) on line 2 in FILE
   2:21 | if false { emit str.gone_a }
        |                     ^^^^^^
-UndefinedIdentError: str.gone_b on line 3 in FILE
+UndefinedIdentError: str.gone_b ('omg --doc str' says what it has) on line 3 in FILE
   3:34 | proc f() { return true ? 1 : str.gone_b(1) }
        |                                  ^^^^^^"
 names "beside a name that looks like one of raw mode" 'emit 1\n__typo(3)\nemit totel\n' \
@@ -663,10 +679,10 @@ UndefinedIdentError: totel on line 3 in FILE
   3:6 | emit totel
       |      ^^^^^"
 names "of a module, in what is never compiled" 'import "std/math" as math\nif false { emit math.gone_a }\nproc f() { if false { return math.gone_b(1) } }\nif false { emit [math.gone for math in []] }\n' \
-"UndefinedIdentError: math.gone_a on line 2 in FILE
+"UndefinedIdentError: math.gone_a ('omg --doc math' says what it has) on line 2 in FILE
   2:22 | if false { emit math.gone_a }
        |                      ^^^^^^
-UndefinedIdentError: math.gone_b on line 3 in FILE
+UndefinedIdentError: math.gone_b ('omg --doc math' says what it has) on line 3 in FILE
   3:35 | proc f() { if false { return math.gone_b(1) } }
        |                                   ^^^^^^"
 names "in types, also those that nothing tests" 'proc f(x: Strng, y: [Lst]): {Dct} { return {} }\ntype Many := [Itm]\nproc g() { for n: Nmb in [] { } }\n' \
@@ -725,7 +741,7 @@ UndefinedIdentError: str.uper (did you mean 'str.upper'?) on line 3 in FILE
 UndefinedIdentError: m.ovr (did you mean 'm.over'?) on line 4 in FILE
   4:8 | emit m.ovr + m.other
       |        ^^^
-UndefinedIdentError: m.other on line 4 in FILE
+UndefinedIdentError: m.other (it has limit and over) on line 4 in FILE
   4:16 | emit m.ovr + m.other
        |                ^^^^^"
 
@@ -736,48 +752,61 @@ names "calls with a wrong number of arguments" 'import "std/str" as str\nproc on
 "SyntaxError: function 'one' expects 1 argument, got 2 on line 3 in FILE
   3:31 | proc some(a, b := 2) { return one(a, b) }
        |                               ^^^ and on 2 more lines
+  hint: it is written 'one(a)'
 SyntaxError: function 'one' expects 1 argument, got 0 on line 4 in FILE
   4:18 | emit [one(1, 2), one(),
        |                  ^^^
+  hint: it is written 'one(a)'
 SyntaxError: function 'str.trim' expects 1 argument, got 2 on line 5 in FILE
   5:9 |     str.trim(\"a\", 2) + totel, length()]
       |         ^^^^
+  hint: it is written 'str.trim(s)'
 UndefinedIdentError: totel on line 5 in FILE
   5:24 |     str.trim(\"a\", 2) + totel, length()]
        |                        ^^^^^
 SyntaxError: function 'length' expects 1 argument, got 0 on line 5 in FILE
   5:31 |     str.trim(\"a\", 2) + totel, length()]
        |                               ^^^^^^
+  hint: it is written 'length(x)'
 SyntaxError: function 'str_find' expects 2 to 3 arguments, got 1 on line 6 in FILE
   6:22 | if false { one(1, 2) str_find(\"a\") }
        |                      ^^^^^^^^
+  hint: it is written 'str_find(s, sub)' or 'str_find(s, sub, start)'
 SyntaxError: function 'inner' expects 0 arguments, got 1 on line 8 in FILE
   8:37 | proc over() { proc inner() { return inner(1) } return some() }
        |                                     ^^^^^
+  hint: it is written 'inner()'
 SyntaxError: function 'some' expects 1 to 2 arguments, got 0 on line 8 in FILE
   8:55 | proc over() { proc inner() { return inner(1) } return some() }
        |                                                       ^^^^
+  hint: it is written 'some(a)' or 'some(a, b)'
 SyntaxError: function 'raise' expects 0 to 2 arguments, got 3 on line 9 in FILE
   9:1 | raise(\"a\", \"b\", \"c\")
-      | ^^^^^"
+      | ^^^^^
+  hint: it is written 'raise(message)' or 'raise(kind, message)' or 'raise()'"
 # An object that is made, also of a class that stands further down, and `super.init`. Not where the class above
 # is what an expression gives, where the name gets another value, and where a parameter has it.
 names "objects that are made with a wrong number of arguments" 'proc make() { return [Dog("a"), Cub()] }\nclass Animal { proc init(name, legs := 4) { self.name := name } }\nclass Dog extends Animal { proc init() { super.init() } }\nclass Cub extends Animal { static proc of(n) { return Cub(n, 4, 5) } }\nclass Odd extends (make == none ? Dog : Animal) { }\nclass Plain { }\nclass Given { }\nGiven := Animal\nif false { Plain(1) }\nproc f(Plain) { class Dog { proc init(a, b, c) { } } return [Plain(1), Dog(1, 2, 3)] }\nemit [Odd("a").name, Given("b").name, [Plain][0](1), f(length)]\n' \
 "SyntaxError: function 'Dog' expects 0 arguments, got 1 on line 1 in FILE
   1:23 | proc make() { return [Dog(\"a\"), Cub()] }
        |                       ^^^
+  hint: it is written 'Dog()'
 SyntaxError: function 'Cub' expects 1 to 2 arguments, got 0 on line 1 in FILE
   1:33 | proc make() { return [Dog(\"a\"), Cub()] }
        |                                 ^^^
+  hint: it is written 'Cub(name)' or 'Cub(name, legs)'
 SyntaxError: function 'super.init' expects 1 to 2 arguments, got 0 on line 3 in FILE
   3:48 | class Dog extends Animal { proc init() { super.init() } }
        |                                                ^^^^
+  hint: it is written 'super.init(name)' or 'super.init(name, legs)'
 SyntaxError: function 'Cub' expects 1 to 2 arguments, got 3 on line 4 in FILE
   4:55 | class Cub extends Animal { static proc of(n) { return Cub(n, 4, 5) } }
        |                                                       ^^^
+  hint: it is written 'Cub(name)' or 'Cub(name, legs)'
 SyntaxError: function 'Plain' expects 0 arguments, got 1 on line 9 in FILE
   9:12 | if false { Plain(1) }
-       |            ^^^^^"
+       |            ^^^^^
+  hint: it is written 'Plain()'"
 names "a builtin that is not called" 'try { emit 1 / 0 } except e {\n    raise\n}\nproc f(raise) { raise }\nexit\n' \
 "UndefinedIdentError: raise (it is called like a proc: 'raise(\"ValueError\", \"what went wrong\")', or 'raise()' for the same error once more) on line 2 in FILE
   2:5 |     raise
@@ -792,18 +821,21 @@ names "of a module that is imported further down" 'proc f() { return m.sum(1, 2)
 "SyntaxError: function 'm.sum' expects 1 argument, got 2 on line 1 in FILE
   1:21 | proc f() { return m.sum(1, 2) }
        |                     ^^^
+  hint: it is written 'm.sum(xs)'
 UndefinedIdentError: m.nope on line 3 in FILE
   3:19 | if false { emit m.nope }
        |                   ^^^^
 SyntaxError: function 'm.sum' expects 1 argument, got 3 on line 6 in FILE
   6:21 | proc h() { return m.sum(1, 2, 3) + m.smu([1]) }
        |                     ^^^
+  hint: it is written 'm.sum(xs)'
 UndefinedIdentError: m.smu (did you mean 'm.sum'?) on line 6 in FILE
   6:38 | proc h() { return m.sum(1, 2, 3) + m.smu([1]) }
        |                                      ^^^
 SyntaxError: function 'c.Shape' expects 1 argument, got 2 on line 9 in FILE
   9:21 | proc j() { return c.Shape(1, 2) }
-       |                     ^^^^^"
+       |                     ^^^^^
+  hint: it is written 'c.Shape(v)'"
 names "values for a text, as in Python" 'alloc name := "Ada"\nemit "Hello %%s" %% name\nproc f(a) { return "%%d of %%d" %% [a, 2] }\nemit 5 %% 3 + "%%"\n' \
 "SyntaxError: values stand in the text itself, as in f\"{name} is {age}\", and '%' does not put them there on line 2 in FILE
   2:17 | emit \"Hello %s\" % name

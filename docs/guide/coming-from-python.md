@@ -58,6 +58,7 @@ the     2
 | `class B(A):` and `self` in each method | `class B extends A { ... }`; `self` is there without being named |
 | `def __init__(self, x):` | `proc init(x) { ... }` |
 | `__str__`, `__add__`, `__lt__` | `__str__`, `__add__`, and [`__cmp__`](12-classes.md#objects-with---and-a-text-of-their-own) for all comparisons |
+| `for name, age in pairs:` | `for [name, age] in pairs { ... }`. Without the brackets, `for i, x in xs`, it is `enumerate` |
 | `isinstance(x, A)` | `x is A` |
 | `sys.argv`, `sys.exit(1)` | `args`, `exit(1)` |
 | `'text'`, `"""text"""` | `"text"`, which may go over several lines |
