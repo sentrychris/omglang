@@ -38,8 +38,8 @@ An error from SQLite has one of these kinds:
 
 - DatabaseError.Constraint: a rule of the database was broken, which is UNIQUE, NOT NULL,
   CHECK, a foreign key, or RAISE in a trigger.
-- DatabaseError.Busy: another program is writing, and the time to wait
-  (timeout_ms) was not enough. The same transaction can be tried again.
+- DatabaseError.Busy: another program is writing, or another task of this one is in a
+  transaction, and the time to wait (timeout_ms) was not enough. The same transaction can be tried again.
 - DatabaseError alone: everything else, such as wrong SQL, no such table, a full disk,
   a damaged file.
 
@@ -60,6 +60,14 @@ the same one. But a copy of the program (fork, std/workers) cannot use what the
 original has open, and gets a ValueError when it tries. It has to open the file
 itself, and the original must have closed it before if it was in WAL mode or in
 the middle of a transaction.
+
+In a program with tasks (std/tasks, the handlers of std/http) all of them can use one
+open database. A transaction belongs to the task that began it with transaction(), and what the
+others want waits until it has ended, so nobody writes into the transaction of somebody
+else, nor sees what is undone later. So a transaction should be short: one that
+waits for another computer lets everybody wait. While another program is writing,
+only the task that wants to write too waits, and the others go on. SQLite itself
+does not wait: a long SELECT holds up all tasks for as long as it takes.
 
 Not there: procs of OMG that SQL can call. The library's call for it has more
 arguments than ffi_call can pass.
@@ -108,8 +116,8 @@ Options, all of them optional:
 
 - read_only: true only reads. The file has to be there.
 - create: with false, a file that is not there is a FileError.NotFound.
-- timeout_ms: how long to wait while another program is writing, before there is
-  a DatabaseError.Busy. Usually 5000.
+- timeout_ms: how long to wait while another program is writing, or another task is in a
+  transaction, before there is a DatabaseError.Busy. Usually 5000.
 - foreign_keys: with false SQLite does not look whether a REFERENCES is right.
 - wal: with true others can read while one program writes ("write-ahead log").
   This stays with the file, and there are two more beside it while it is open. It
@@ -276,6 +284,12 @@ one of them is in memory. An error in `work` ends it, and goes on.
 `work` can use the database, but what it changes in the same table may or may
 not be seen by the rows that follow.
 
+Until the last row the file stays open for reading. That matters when `work` waits, for
+a slow visitor of a server for example: without `wal` no other program can write as long,
+and with it this program cannot, once another one has written (DatabaseError.Busy).
+Open the file once more for such a long list, or read a part at a time with
+"WHERE id > ? ORDER BY id LIMIT 1000".
+
 ```omg
 alloc db := sqlite.open(":memory:")
 alloc sum := 0
@@ -323,6 +337,8 @@ db.tables()    # ["a", "b"]
 db.close()
 ```
 
+In a task all of it is one turn, and a transaction that the text begins has to end in it.
+
 ## Database.transaction
 
 ```omg
@@ -363,6 +379,12 @@ the outer one catches it.
 A database that is only read has nothing to reserve, and the inner ones have
 what the outer one has. In `work` there must be no BEGIN, COMMIT or ROLLBACK:
 after one, every statement is a DatabaseError until `work` has ended.
+
+In a program with tasks (std/tasks, the handlers of std/http) the transaction belongs to the
+task that called this, and to those of groups that `work` opens. What other
+tasks want from this database waits until it has ended, at most timeout_ms: then it
+is a DatabaseError.Busy. So do not wait for other computers or people in it. When
+the task is cancelled in `work`, everything is undone, as after an error.
 
 ## Database.prepare
 

@@ -1,0 +1,399 @@
+;;;omg
+# not on: js
+# std/sqlite in a program with tasks: a transaction belongs to the task that began it. What
+# another task writes meanwhile must not become part of it, or it is lost when that fails.
+
+import "std/random" as random
+import "std/sqlite" as sqlite
+import "std/tasks" as tasks
+import "std/test" as test
+
+alloc t := test.suite("sqlite_tasks")
+alloc dice := random.Source(20261230)
+
+proc kind_of(f: Proc) {
+    try { f() } except e: DatabaseError | ValueError | TimeoutError { return e[:str_find(e, ":")] }
+    return "nothing"
+}
+proc fresh(options: Dict := {}) {
+    for end in ["", "-wal", "-shm", "-journal"] {
+        if file_exists("a.db" + end) { file_remove("a.db" + end) }
+    }
+    alloc db := sqlite.open("a.db", options)
+    db.run("CREATE TABLE t (who TEXT)")
+    return db
+}
+proc names(db) { return list_join([row[0] for row in db.rows("SELECT who FROM t ORDER BY rowid")], " ") }
+proc add(db, who) { return db.run("INSERT INTO t VALUES (?)", [who]) }
+
+# --- The mistake that this is about -----------------------------------------------------
+
+for path in [":memory:", "a.db"] {
+    alloc db := path == "a.db" ? fresh() : sqlite.open(path)
+    if path == ":memory:" { db.run("CREATE TABLE t (who TEXT)") }
+    alloc order := []
+    tasks.group(proc(g) {
+        g.start(proc() {
+            try {
+                db.transaction(proc() {
+                    add(db, "order")
+                    sleep_ms(30)
+                    append(order, "the bank says no")
+                    raise("ValueError", "no")
+                })
+            } except _: ValueError { }
+        })
+        g.start(proc() {
+            sleep_ms(5)
+            add(db, "note")
+            append(order, "written")
+        })
+        g.start(proc() {
+            sleep_ms(8)
+            append(order, "read: " + names(db))
+        })
+        g.start(proc() {
+            sleep_ms(10)
+            append(order, "others go on")
+        })
+    })
+    t.eq(names(db), "note", f"{path}: what was written stays")
+    t.eq(order, ["others go on", "the bank says no", "written", "read: note"], f"{path}: and waits")
+    db.close()
+}
+
+# --- Who belongs to a transaction -------------------------------------------------------
+
+alloc a := fresh()
+tasks.group(proc(outer) {
+    a.transaction(proc() {
+        add(a, "own")
+        tasks.map([1, 2, 3], proc(i) {
+            sleep_ms(1)
+            add(a, "in")
+        })
+        # started in a group from before: it lives longer than the transaction
+        outer.start(proc() { add(a, "later") })
+        add(a, "end")
+    })
+})
+t.eq(names(a), "own in in in end later", "groups that are opened in it do, others do not")
+
+# Two tasks of one transaction, each with one inside of it. Only one at a time.
+a := fresh()
+a.transaction(proc() {
+    tasks.map(["x", "y"], proc(who) {
+        try {
+            a.transaction(proc() {
+                add(a, who + "1")
+                sleep_ms(3)
+                add(a, who + "2")
+                if who == "x" { raise("ValueError", "x is undone") }
+            })
+        } except _: ValueError { }
+        add(a, who + "3")
+    })
+})
+# x3 may stand on either side of the inner one of y, not in it.
+t.check(names(a) in ["x3 y1 y2 y3", "y1 y2 x3 y3", "y1 y2 y3 x3"], "transactions in one: " + names(a))
+t.eq(tasks.within(1000, proc() { return a.transaction(proc() { return a.transaction(proc() { return a.value("SELECT count(*) FROM t") }) }) }), 4, "one in another of the same task")
+
+# Each in the order in which they came.
+a := fresh()
+tasks.group(proc(g) {
+    for i in 0..5 {
+        g.start(proc() {
+            if i % 2 == 0 {
+                a.transaction(proc() {
+                    add(a, f"{i}a")
+                    sleep_ms(2)
+                    add(a, f"{i}b")
+                })
+            } else { add(a, f"{i}") }
+        })
+    }
+})
+t.eq(names(a), "0a 0b 1 2a 2b 3 4a 4b", "in their order")
+
+# One that begins the next transaction at once does not keep the others out.
+a := fresh()
+tasks.group(proc(g) {
+    alloc over := false
+    g.start(proc() {
+        loop not over { a.transaction(proc() { sleep_ms(1) }) }
+    })
+    g.start(proc() {
+        sleep_ms(3)
+        for i in 0..3 { add(a, f"{i}") }
+        a.transaction(proc() { add(a, "t") })
+        over := true
+    })
+})
+t.eq(names(a), "0 1 2 t", "everybody gets a turn")
+
+# --- Ending ---------------------------------------------------------------------------
+
+# A task that is cancelled in its transaction: undone, and the next one goes on.
+a := fresh()
+tasks.group(proc(g) {
+    alloc gone := g.start(proc() {
+        a.transaction(proc() {
+            add(a, "visitor who left")
+            sleep_ms(10000)
+        })
+    })
+    g.start(proc() {
+        sleep_ms(2)
+        a.transaction(proc() { add(a, "next") })
+    })
+    sleep_ms(10)
+    t.eq(gone.done, false)
+    gone.cancel()
+})
+t.eq([names(a), a.last_error == none], ["next", true], "cancelled in the middle")
+t.eq(kind_of(proc() { tasks.within(5, proc() { a.transaction(proc() { add(a, "slow") sleep_ms(10000) }) }) }), "TimeoutError", "a time limit")
+t.eq(names(a), "next", "undoes it as well")
+
+# One that is cancelled while it waits for its turn, and one that is when it has just got it.
+a := fresh()
+tasks.group(proc(g) {
+    g.start(proc() { a.transaction(proc() { add(a, "1") sleep_ms(10) add(a, "2") }) })
+    alloc waiting := [g.start(proc() { a.transaction(proc() { add(a, "never") }) }), g.start(proc() { add(a, "never") })]
+    g.start(proc() { a.transaction(proc() { add(a, "3") }) })
+    g.start(proc() { add(a, "4") })
+    sleep_ms(3)
+    for one in waiting { one.cancel() }
+})
+t.eq(names(a), "1 2 3 4", "cancelled while it waits")
+for wanted in [true, false] {
+    a := fresh()
+    tasks.group(proc(g) {
+        alloc second := none
+        g.start(proc() {
+            a.transaction(proc() { sleep_ms(3) })
+            # It has been told by now, and has not run.
+            second.cancel()
+        })
+        second := g.start(proc() { if wanted { a.transaction(proc() { add(a, "never") }) } else { add(a, "never") } })
+        g.start(proc() { a.transaction(proc() { add(a, "third") }) })
+    })
+    t.eq(names(a), "third", "cancelled when it has its turn")
+}
+
+# Who waits for too long gets an error, and nothing hangs. So does a circle.
+a := fresh({timeout_ms: 20})
+alloc said := []
+tasks.group(proc(g) {
+    g.start(proc() { a.transaction(proc() { sleep_ms(60) add(a, "slow") }) })
+    g.start(proc() { append(said, kind_of(proc() { add(a, "no") })) append(said, a.last_error.name) })
+    g.start(proc() { append(said, kind_of(proc() { a.transaction(proc() { add(a, "no") }) })) })
+})
+t.eq([said, names(a)], [["DatabaseError.Busy", "SQLITE_BUSY", "DatabaseError.Busy"], "slow"], "too long")
+t.eq(kind_of(proc() {
+    tasks.group(proc(g) {
+        a.transaction(proc() { g.start(proc() { add(a, "circle") }).result() })
+    })
+}), "DatabaseError.Busy", "a transaction that waits for one who waits for it")
+t.eq(names(a), "slow")
+
+# Closed while others wait.
+a := fresh()
+said := []
+tasks.group(proc(g) {
+    g.start(proc() { append(said, kind_of(proc() { a.transaction(proc() { add(a, "x") sleep_ms(5) add(a, "y") }) })) })
+    g.start(proc() { append(said, kind_of(proc() { add(a, "z") })) })
+    g.start(proc() { append(said, kind_of(proc() { a.transaction(proc() { }) })) })
+    sleep_ms(2)
+    a.close()
+})
+t.eq(said, ["ValueError", "ValueError", "ValueError"], "closed")
+
+# --- BEGIN by hand, scripts, each -------------------------------------------------------
+
+a := fresh()
+tasks.group(proc(_) {
+    t.eq(kind_of(proc() { a.run("BEGIN") }), "ValueError", "BEGIN in a task")
+    t.eq(kind_of(proc() { a.run("SAVEPOINT s") }), "ValueError", "and SAVEPOINT")
+    t.eq(kind_of(proc() { a.script("BEGIN; INSERT INTO t VALUES ('x')") }), "ValueError", "a script that does not end it")
+    a.script("BEGIN; INSERT INTO t VALUES ('s'); COMMIT; INSERT INTO t VALUES ('u')")
+    a.transaction(proc() {
+        a.run("SAVEPOINT s")
+        add(a, "no")
+        a.run("ROLLBACK TO s")
+        a.run("RELEASE s")
+    })
+})
+t.eq(names(a), "s u", "nothing is left open")
+a.run("BEGIN")
+add(a, "by hand")
+a.run("COMMIT")
+t.eq(names(a), "s u by hand", "outside of tasks all is as it was")
+
+# Rows that are read while others write: none from a transaction that is undone.
+a := fresh({wal: true})
+for i in 0..6 { add(a, f"{i}") }
+alloc seen := []
+tasks.group(proc(g) {
+    g.start(proc() { a.each("SELECT who FROM t ORDER BY rowid", [], proc(row) { append(seen, row.who) sleep_ms(2) }) })
+    g.start(proc() {
+        for _ in 0..4 {
+            try { a.transaction(proc() { a.run("UPDATE t SET who = 'undone'") sleep_ms(1) raise("ValueError", "no") }) } except _: ValueError { }
+            sleep_ms(1)
+        }
+    })
+})
+t.eq(list_join(seen, " "), "0 1 2 3 4 5", "each() sees nothing that is undone")
+# (RETURNING is in SQLite since 3.35.)
+if int(sqlite.version()[2:4]) >= 35 {
+    a := fresh()
+    alloc got := []
+    tasks.group(proc(g) {
+        g.start(proc() { a.each("INSERT INTO t VALUES ('r1'), ('r2') RETURNING who", [], proc(row) { append(got, row.who) sleep_ms(3) }) })
+        g.start(proc() {
+            sleep_ms(1)
+            a.transaction(proc() { add(a, "beside it") })
+        })
+    })
+    t.eq([list_join(got, " "), names(a)], ["r1 r2", "r1 r2 beside it"], "each() of a statement that writes")
+}
+
+# --- Other programs -------------------------------------------------------------------
+#
+# A second connection to the file is to SQLite what another program is.
+
+alloc ticks := 0
+proc while_ticking(work: Proc) {
+    ticks := 0
+    tasks.group(proc(g) {
+        alloc clock := g.start(proc() {
+            loop true {
+                sleep_ms(2)
+                ticks += 1
+            }
+        })
+        work()
+        clock.cancel()
+    })
+}
+for wal in [false, true] {
+    a := fresh({wal: wal})
+    alloc b := sqlite.open("a.db", {timeout_ms: 2000})
+    while_ticking(proc() {
+        tasks.group(proc(g) {
+            g.start(proc() { a.transaction(proc() { add(a, "1") sleep_ms(40) add(a, "2") }) })
+            sleep_ms(3)
+            add(b, "3")
+            b.transaction(proc() { add(b, "4") })
+        })
+    })
+    t.eq(names(a), "1 2 3 4", f"wal {wal}: waits for the other program")
+    t.check(ticks > 2, f"wal {wal}: and other tasks go on meanwhile")
+    # A transaction with a lock of its own does not wait: the other may be waiting for that.
+    if wal {
+        tasks.group(proc(_) {
+            b.transaction(proc() {
+                b.query("SELECT * FROM t")
+                add(a, "5")
+                alloc from := clock_ms()
+                t.eq([kind_of(proc() { add(b, "6") }), b.last_error.name], ["DatabaseError.Busy", "SQLITE_BUSY_SNAPSHOT"], "what it has read is no longer so")
+                t.check(clock_ms() - from < 1000, "is said at once")
+            }, "deferred")
+        })
+    }
+    b.close()
+    b := sqlite.open("a.db", {timeout_ms: 20})
+    tasks.group(proc(g) {
+        g.start(proc() { a.transaction(proc() { add(a, "7") sleep_ms(80) }) })
+        sleep_ms(3)
+        t.eq(kind_of(proc() { add(b, "no") }), "DatabaseError.Busy", f"wal {wal}: not for ever")
+        t.eq(kind_of(proc() { b.script("BEGIN IMMEDIATE; INSERT INTO t VALUES ('no'); COMMIT") }), "DatabaseError.Busy", f"wal {wal}: a script")
+    })
+    # Outside of tasks SQLite waits itself, as before.
+    a.run("BEGIN IMMEDIATE")
+    alloc from := clock_ms()
+    t.eq(kind_of(proc() { add(b, "no") }), "DatabaseError.Busy")
+    t.check(clock_ms() - from >= 15, "outside of tasks")
+    a.run("ROLLBACK")
+    b.close()
+}
+a := fresh({wal: true})
+alloc copier := sqlite.open("a.db")
+tasks.group(proc(g) {
+    g.start(proc() { copier.transaction(proc() { add(copier, "whole") sleep_ms(10) }) })
+    sleep_ms(2)
+    copier.backup("copy.db")
+})
+alloc copy := sqlite.open("copy.db")
+t.eq(names(copy), "whole", "a backup waits for its turn")
+copy.close()
+
+# --- At random -------------------------------------------------------------------------
+#
+# Eight tasks on two connections. Each transaction is there as a whole or not at all, whoever fails, is cancelled or
+# takes too long beside it, and what was written outside of one is there.
+
+for round in 0..6 {
+    a := fresh({wal: round % 2 == 0})
+    a.run("CREATE TABLE r (tx INTEGER, n INTEGER)")
+    alloc others := sqlite.open("a.db")
+    alloc wanted := {}
+    alloc number := 0
+    alloc torn := 0
+    tasks.group(proc(g) {
+        for who in 0..8 {
+            alloc db := who < 6 ? a : others
+            proc put(id, n) { db.run("INSERT INTO r VALUES (?, ?)", [id, n]) }
+            proc whole(id, size, fails) {
+                db.transaction(proc() {
+                    if size == 4 {
+                        # two tasks, each with a transaction inside of this one
+                        tasks.map([0, 2], proc(i) {
+                            db.transaction(proc() {
+                                put(id, i)
+                                sleep_ms(dice.between(0, 1))
+                                put(id, i + 1)
+                            })
+                        })
+                    } else {
+                        for n in 0..size {
+                            put(id, n)
+                            if dice.between(0, 1) == 0 { sleep_ms(dice.between(0, 2)) }
+                        }
+                    }
+                    if fails { raise("ValueError", "undone") }
+                })
+            }
+            g.start(proc() {
+                for _ in 0..10 {
+                    number += 1
+                    alloc id := number
+                    alloc how := dice.between(0, 9)
+                    alloc size := dice.between(2, 4)
+                    if how < 3 {
+                        put(id, 0)
+                        wanted["" + id] := 1
+                    } elif how == 3 {
+                        torn += length(db.query("SELECT tx FROM r GROUP BY tx HAVING count(*) <> max(n) + 1"))
+                    } elif how == 4 {
+                        try { whole(id, size, true) } except _: ValueError { }
+                    } elif how < 7 {
+                        try {
+                            tasks.within(dice.between(0, 6), proc() { whole(id, size, false) })
+                            wanted["" + id] := size
+                        } except _: TimeoutError { }
+                    } else {
+                        whole(id, size, false)
+                        wanted["" + id] := size
+                    }
+                }
+            })
+        }
+    })
+    alloc have := {}
+    for row in a.rows("SELECT tx, count(*) FROM r GROUP BY tx") { have["" + row[0]] := row[1] }
+    t.eq([torn, have == wanted, a._turns, others._turns, length(a._line)], [0, true, 0, 0, 0], f"at random, {round}")
+    a.close()
+    others.close()
+}
+
+t.finish()

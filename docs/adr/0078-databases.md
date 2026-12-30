@@ -66,6 +66,33 @@ db.close()
 - A `COMMIT` or `ROLLBACK` inside of `transaction(proc)` ends it behind the back of the library. Every
   statement after that raises, so that nothing is written half of which was meant to be undone.
 
+## A transaction belongs to the task that began it
+
+Added on 2026-12-30, when the handlers of `std/http` began to run in tasks
+([ADR 76](0076-tasks.md)). A connection to SQLite has one transaction at a time, and all tasks of a
+program use the same connection. While one handler waited inside of `db.transaction(...)`, another
+one wrote into that transaction, was told that it was written, and lost it when the first one
+failed.
+
+- While a task is in `transaction()`, what other tasks want from this database waits, reading
+  included: they would see what may be undone. They go on in the order in which they came. Nobody
+  waits longer than `timeout_ms`; then it is a `DatabaseError.Busy`, as when another program writes.
+- Tasks of groups that are opened inside of the transaction belong to it, because they end before it
+  does. A transaction in a transaction has a turn of the same kind: of two such tasks only one at a
+  time is in an inner one. This is what `tasks.with_value` is for.
+- A task that is cancelled in its transaction undoes it. One that is cancelled while it waits leaves
+  nothing behind.
+- `BEGIN` by hand is an error in a task: nobody could say whose transaction it is. A `script()` that
+  has `BEGIN` and `COMMIT` in it is one turn.
+- While another program is writing, SQLite would hold up the whole program. In a task it is asked to
+  answer at once, the task sleeps, and asks again. In a transaction that holds a lock already it does
+  not: the other one may be waiting for that lock.
+
+A connection for each task, as in a pool, was the other way. With SQLite only one of them can
+write anyway, `:memory:` has only one, and what a program has set with `PRAGMA` or made with
+`CREATE TEMP TABLE` would be in one of them and not in the next. For PostgreSQL a pool is right: there each
+connection is a process of the server, which works beside the others.
+
 ## Consequences
 
 - A program with `std/sqlite` needs the library where it runs, and on Linux the C library as well

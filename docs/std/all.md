@@ -994,6 +994,8 @@ Do several things at once: answer many connections, wait for several programs, s
 - [`tasks.shielded(ms: Int, work: Proc | Dict)`](tasks.md#shielded): The same for what still has to be done after the task was cancelled, such as telling the other side: `work()` can wait once more, for so many milliseconds.
 - [`tasks.pause()`](tasks.md#pause): Lets the others go on that can.
 - [`tasks.current()`](tasks.md#current): The task that runs, or `none` outside of tasks.
+- [`tasks.with_value(key: String, value, work: Proc | Dict)`](tasks.md#with_value): Does `work()` and returns what that returns.
+- [`tasks.value_of(key: String, otherwise := none)`](tasks.md#value_of): What the nearest `with_value` around here has said for this key, or `otherwise`.
 - [`tasks.until_interrupted()`](tasks.md#until_interrupted): Waits until somebody wants the program to end: with Ctrl-C, or the system.
 - [`tasks.map(items: List, work: Proc | Dict, most: Int := 100): List`](tasks.md#map): Does `work(item)` for all of them, at most so many at a time, and returns the results in the order of the items.
 - [`tasks.first(works: List)`](tasks.md#first): Does all of these at once and returns what the first to end returns; the others are cancelled.

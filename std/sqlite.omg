@@ -34,8 +34,8 @@
 #
 # - DatabaseError.Constraint: a rule of the database was broken, which is UNIQUE, NOT NULL,
 #   CHECK, a foreign key, or RAISE in a trigger.
-# - DatabaseError.Busy: another program is writing, and the time to wait
-#   (timeout_ms) was not enough. The same transaction can be tried again.
+# - DatabaseError.Busy: another program is writing, or another task of this one is in a
+#   transaction, and the time to wait (timeout_ms) was not enough. The same transaction can be tried again.
 # - DatabaseError alone: everything else, such as wrong SQL, no such table, a full disk,
 #   a damaged file.
 #
@@ -57,6 +57,14 @@
 # itself, and the original must have closed it before if it was in WAL mode or in
 # the middle of a transaction.
 #
+# In a program with tasks (std/tasks, the handlers of std/http) all of them can use one
+# open database. A transaction belongs to the task that began it with transaction(), and what the
+# others want waits until it has ended, so nobody writes into the transaction of somebody
+# else, nor sees what is undone later. So a transaction should be short: one that
+# waits for another computer lets everybody wait. While another program is writing,
+# only the task that wants to write too waits, and the others go on. SQLite itself
+# does not wait: a long SELECT holds up all tasks for as long as it takes.
+#
 # Not there: procs of OMG that SQL can call. The library's call for it has more
 # arguments than ffi_call can pass.
 
@@ -71,7 +79,11 @@ alloc _CALLS := [
     "column_int64", "column_double", "column_text", "column_blob", "column_bytes",
     "backup_init", "backup_step", "backup_finish"
 ]
-alloc _NEW_CALLS := ["changes64", "error_offset"]
+alloc _NEW_CALLS := ["changes64", "error_offset", "txn_state"]
+
+import "std/tasks" as tasks
+
+alloc _databases := 0                   # so many were opened
 
 # The addresses of the calls, for each library that was loaded.
 alloc _loaded := {}
@@ -99,8 +111,8 @@ alloc _DONE := 101
 #
 # - read_only: true only reads. The file has to be there.
 # - create: with false, a file that is not there is a FileError.NotFound.
-# - timeout_ms: how long to wait while another program is writing, before there is
-#   a DatabaseError.Busy. Usually 5000.
+# - timeout_ms: how long to wait while another program is writing, or another task is in a
+#   transaction, before there is a DatabaseError.Busy. Usually 5000.
 # - foreign_keys: with false SQLite does not look whether a REFERENCES is right.
 # - wal: with true others can read while one program writes ("write-ahead log").
 #   This stays with the file, and there are two more beside it while it is open. It
@@ -301,7 +313,13 @@ class Database {
         self._lost := none
         self._new := {}
         self._old := {}
-        self._timeout := has_key(options, "timeout_ms") ? options.timeout_ms : 5000
+        self._timeout := 0
+        self._waits := 0           # so long SQLite itself waits for other programs
+        _databases += 1
+        self._name := f"std/sqlite {_databases}"
+        self._turns := 0           # so many transactions are open, one in the other
+        self._line := []           # what waits for its turn: {level, takes, told, has}
+        self._told := 0            # so many of them may go on and have not yet
 
         _check_copy(_file_of(path))
         # 1 only reads, 2 writes too, 4 makes the file. 0x8000: no locks between
@@ -315,24 +333,25 @@ class Database {
         }
         self._at := at
         _opened["" + at] := {pid: self._pid, file: _file_of(path), calls: calls, at: at}
+        alloc good := false
         try {
             ffi_call(calls.extended_result_codes, "i32:ptr,i32", [at, 1])
             # SQLite reads the file only when it needs something from it. That it is
             # no database should be known here. (That somebody is writing just now
             # is no reason to wait.)
             try { self.value("PRAGMA schema_version") } except _: DatabaseError.Busy { self.last_error := none }
-            ffi_call(calls.busy_timeout, "i32:ptr,i32", [at, self._timeout])
+            self._timeout := has_key(options, "timeout_ms") ? options.timeout_ms : 5000
             self.read_only := ffi_call(calls.db_readonly, "i32:ptr,str", [at, "main"]) == 1
             alloc keys := not has_key(options, "foreign_keys") or options.foreign_keys
             self.run("PRAGMA foreign_keys = " + (keys ? "ON" : "OFF"))
             if has_key(options, "wal") { self._set_wal(options.wal) }
+            good := true
         } except _ {
             alloc its := self.last_error
-            self.close()
             if its == none { raise() }
             # 14: SQLITE_CANTOPEN
             raise(its.code & 255 == 14 ? _no_file(path, create and not read_only) : _kind_of(its.code), f"sqlite.open: cannot open '{path}': {its.message}")
-        }
+        } finally { if not good { self.close() } }
     }
 
     # Several programs that do this to a new file at once are in each other's way, and
@@ -412,6 +431,12 @@ class Database {
     # `work` can use the database, but what it changes in the same table may or may
     # not be seen by the rows that follow.
     #
+    # Until the last row the file stays open for reading. That matters when `work` waits, for
+    # a slow visitor of a server for example: without `wal` no other program can write as long,
+    # and with it this program cannot, once another one has written (DatabaseError.Busy).
+    # Open the file once more for such a long list, or read a part at a time with
+    # "WHERE id > ? ORDER BY id LIMIT 1000".
+    #
     #     alloc db := sqlite.open(":memory:")
     #     alloc sum := 0
     #     db.each("VALUES (1), (2)", [], proc(row) { sum += row.column1 })
@@ -449,15 +474,28 @@ class Database {
     #     db.script("CREATE TABLE a (x); CREATE TABLE b (y); -- two of them")
     #     db.tables()    # ["a", "b"]
     #     db.close()
+    #
+    # In a task all of it is one turn, and a transaction that the text begins has to end in it.
     proc script(sql: String) {
+        if tasks.current() == none { return self._script(sql) }
+        return _alone(self, proc() { return self._script(sql) })
+    }
+
+    proc _script(sql) {
         _ready(self)
         alloc text := _text_for(sql, "script")
         alloc calls := self._calls
         alloc before := ffi_call(calls.get_autocommit, "i32:ptr", [self._at])
+        alloc good := false
         try {
             alloc from := text + 16
             loop ffi_read(from, "u8", 0) != 0 {
-                alloc code := ffi_call(calls.prepare_v2, "i32:ptr,ptr,i32,ptr,ptr", [self._at, from, -1, text, text + 8])
+                alloc nap := _Nap()
+                alloc code := 0
+                loop true {
+                    code := ffi_call(calls.prepare_v2, "i32:ptr,ptr,i32,ptr,ptr", [self._at, from, -1, text, text + 8])
+                    if not nap.again(self, none, code) { break }
+                }
                 alloc next := ffi_read(text, "ptr", 8)
                 alloc at := ffi_read(text, "ptr", 0)
                 if code != 0 { _fail(self, code, ffi_read(from, "cstr", 0), true) }
@@ -469,6 +507,7 @@ class Database {
                         loop true {
                             code := ffi_call(calls.step, "i32:ptr", [at])
                             if code == _DONE { break }
+                            if nap.again(self, {at: at, ends: true}, code) { continue }
                             if code != _ROW { _fail(self, code, bytes_to_string(_bytes_at(from, next - from)), false) }
                         }
                     } finally { ffi_call(calls.finalize, "i32:ptr", [at]) }
@@ -477,12 +516,15 @@ class Database {
                 }
                 from := next
             }
-        } except _ {
-            if before != 0 and ffi_call(calls.get_autocommit, "i32:ptr", [self._at]) == 0 {
-                try { self.run("ROLLBACK") } except _ { }
-            }
-            raise()
-        } finally { ffi_free(text) }
+            good := tasks.current() == none
+        } finally {
+            ffi_free(text)
+            if not good and self._at != 0 and before != 0 and ffi_call(calls.get_autocommit, "i32:ptr", [self._at]) == 0 {
+                self.run("ROLLBACK")
+                good := true
+            } else { good := false }
+        }
+        if good and tasks.current() != none { raise("ValueError", "sqlite.script: in a task, a transaction that the text begins has to end in it") }
         return none
     }
 
@@ -518,22 +560,33 @@ class Database {
     # A database that is only read has nothing to reserve, and the inner ones have
     # what the outer one has. In `work` there must be no BEGIN, COMMIT or ROLLBACK:
     # after one, every statement is a DatabaseError until `work` has ended.
+    #
+    # In a program with tasks (std/tasks, the handlers of std/http) the transaction belongs to the
+    # task that called this, and to those of groups that `work` opens. What other
+    # tasks want from this database waits until it has ended, at most timeout_ms: then it
+    # is a DatabaseError.Busy. So do not wait for other computers or people in it. When
+    # the task is cancelled in `work`, everything is undone, as after an error.
     proc transaction(work: Proc | Dict, kind: String := "immediate") {
         if not kind in ["immediate", "deferred", "exclusive"] { raise("ValueError", f"sqlite.transaction: there is no kind '{kind}'") }
+        return _alone(self, proc() { return self._transaction(work, kind) })
+    }
+
+    proc _transaction(work, kind) {
         _ready(self)
         alloc depth := self._depth
         # Somebody can also have begun one with run("BEGIN").
         alloc inner := depth > 0 or ffi_call(self._calls.get_autocommit, "i32:ptr", [self._at]) == 0
         self.run(inner ? f"SAVEPOINT omg_{depth}" : (self.read_only or kind == "deferred" ? "BEGIN" : (kind == "exclusive" ? "BEGIN EXCLUSIVE" : "BEGIN IMMEDIATE")))
         self._depth := depth + 1
+        alloc good := false
         try {
             alloc result := work()
             self.run(inner ? f"RELEASE omg_{depth}" : "COMMIT")
+            good := true
             return result
-        } except _ {
-            self._undo(inner, depth)
-            raise()
         } finally {
+            # Not `except`: that does not see that a task is cancelled.
+            if not good { self._undo(inner, depth) }
             self._depth := depth
             if depth == 0 { self._lost := none }
         }
@@ -624,12 +677,20 @@ class Database {
         try {
             if code != 0 { raise(_no_file(path, true), f"sqlite.backup: cannot open '{path}': {_message(calls, to)}") }
             ffi_call(calls.extended_result_codes, "i32:ptr,i32", [to, 1])
-            ffi_call(calls.busy_timeout, "i32:ptr,i32", [to, self._timeout])
+            ffi_call(calls.busy_timeout, "i32:ptr,i32", [to, self._waits])
             alloc copy := ffi_call(calls.backup_init, "ptr:ptr,str,ptr,str", [to, "main", self._at, "main"])
             if copy != 0 {
-                code := ffi_call(calls.backup_step, "i32:ptr,i32", [copy, -1])
-                alloc end := ffi_call(calls.backup_finish, "i32:ptr", [copy])
-                if end != 0 { code := end }
+                alloc nap := _Nap()
+                try {
+                    loop true {
+                        code := ffi_call(calls.backup_step, "i32:ptr,i32", [copy, -1])
+                        # 6: SQLITE_LOCKED, when this connection is writing.
+                        if not nap.again(self, none, code == 6 ? 5 : code) { break }
+                    }
+                } finally {
+                    alloc end := ffi_call(calls.backup_finish, "i32:ptr", [copy])
+                    if end != 0 { code := end }
+                }
                 done := code == _DONE
             } else { code := ffi_call(calls.extended_errcode, "i32:ptr", [to]) }
             if not done { _fail_with(self, code, _message(calls, to), none, none, "backup") }
@@ -651,6 +712,7 @@ class Database {
         self._new := {}
         self._old := {}
         if self._copied or getpid() != self._pid { return none }
+        for one in self._line { one.told.send(true) }
         dict_delete(_opened, "" + at)
         loop true {
             alloc statement := ffi_call(calls.next_stmt, "ptr:ptr,ptr", [at, 0])
@@ -684,8 +746,8 @@ class Statement {
     # The one to use: another one when this is in use, by an each() around this call.
     proc _take() {
         alloc it := self._it
+        if it.at != 0 and not it.closed { _ready(self._db) }
         if it.at == 0 or it.closed { raise("ValueError", "sqlite: the statement is closed") }
-        _ready(self._db)
         if it.busy { it := _prepare(self._db, self.sql) it.closed := true }
         it.busy := true
         return it
@@ -773,8 +835,112 @@ class Statement {
 #   prepared   how often SQLite made it ready again
 #   large      it holds a large value
 
-# Can the database be used?
+# --- Tasks ----------------------------------------------------------------------
+#
+# A connection has one transaction at a time, and all tasks of a program share the connection. So
+# a transaction has the turn while it lasts, and what other tasks want waits in a line. A
+# transaction in a transaction has a turn in that one: of two tasks that work in the same transaction
+# only one at a time can have an inner one.
+#
+# Tasks of a group that is opened in a transaction belong to it: tasks.value_of says for each task in
+# how many of the open turns it is. If in all, it can go on.
+
+# Wait until this task can go on. `takes`: it has the turn from then on.
+proc _wait_for_turn(db, takes) {
+    alloc level := tasks.value_of(db._name, 0)
+    if level == db._turns and (not takes or db._told == 0) {
+        if takes { db._turns += 1 }
+        return none
+    }
+    alloc one := {level: level, takes: takes, told: tasks.Channel(1), has: false, gone: false}
+    append(db._line, one)
+    alloc goes_on := false
+    try {
+        tasks.within(db._timeout, proc() { one.told.receive() })
+        goes_on := true
+    } except _: TimeoutError {
+        goes_on := one.has
+    } finally {
+        if not one.has {
+            one.gone := true
+            db._line := [other for other in db._line if not other.gone]
+        } elif not takes { db._told -= 1 } elif not goes_on { db._turns -= 1 }
+        _next_turn(db)
+    }
+    if not goes_on { _fail_with(db, 5, "another task of this program is in a transaction, which did not end in time", none, none, none) }
+}
+
+# Who is next? Those that only have a statement to run go on all at once, up to the first that wants
+# the turn. It gets it when they have run.
+proc _next_turn(db) {
+    alloc i := 0
+    loop i < length(db._line) {
+        alloc one := db._line[i]
+        if one.level != db._turns {
+            i += 1
+            continue
+        }
+        if one.takes and db._told > 0 { return none }
+        db._line := db._line[:i] + db._line[i + 1:]
+        one.has := true
+        if one.takes { db._turns += 1 } else { db._told += 1 }
+        one.told.send(true)
+        if one.takes { return none }
+    }
+}
+
+# Do `work` while no other task uses the database.
+proc _alone(db, work) {
+    _open_for(db)
+    _wait_for_turn(db, true)
+    try { return tasks.with_value(db._name, db._turns, work) } finally {
+        db._turns -= 1
+        _next_turn(db)
+    }
+}
+
+# SQLite says at once that another program is writing, when a task asks. Then that task sleeps and
+# asks again, and the others go on meanwhile.
+class _Nap {
+    alloc until := -1
+    alloc ms := 1
+
+    # Is there something to try again? `it` is the statement that has got this code.
+    proc again(db, it, code) {
+        # 517, SQLITE_BUSY_SNAPSHOT: this transaction has read what is no longer so. Waiting does not change that.
+        if code & 255 != 5 or code == 517 or tasks.current() == none { return false }
+        alloc calls := db._calls
+        # In a transaction that has a lock already, the other one may be waiting for that.
+        if ffi_call(calls.get_autocommit, "i32:ptr", [db._at]) == 0 and not (it != none and it.ends) {
+            if calls.txn_state == 0 or ffi_call(calls.txn_state, "i32:ptr,ptr", [db._at, 0]) != 0 { return false }
+        }
+        alloc now := clock_ms()
+        if self.until < 0 { self.until := now + db._timeout }
+        if now >= self.until { return false }
+        if it != none { ffi_call(calls.reset, "i32:ptr", [it.at]) }
+        sleep_ms(self.ms < self.until - now ? self.ms : self.until - now)
+        self.ms := self.ms < 25 ? self.ms * 2 : 50
+        # Another task can have begun a transaction by now.
+        _ready(db)
+        return true
+    }
+}
+
+# Can the database be used, by this task and now?
 proc _ready(db) {
+    _open_for(db)
+    if db._turns > 0 {
+        _wait_for_turn(db, false)
+        _open_for(db)
+    }
+    alloc wanted := tasks.current() == none ? db._timeout : 0
+    if db._waits != wanted {
+        ffi_call(db._calls.busy_timeout, "i32:ptr,i32", [db._at, wanted])
+        db._waits := wanted
+    }
+}
+
+proc _open_for(db) {
     if db._at == 0 { raise("ValueError", "sqlite: the database is closed") }
     if db._copied or getpid() != db._pid {
         db._copied := true
@@ -851,7 +1017,12 @@ proc _prepare(db, sql) {
     alloc at := 0
     alloc more := false
     try {
-        alloc code := ffi_call(calls.prepare_v2, "i32:ptr,ptr,i32,ptr,ptr", [db._at, text + 16, -1, text, text + 8])
+        alloc code := 0
+        alloc nap := _Nap()
+        loop true {
+            code := ffi_call(calls.prepare_v2, "i32:ptr,ptr,i32,ptr,ptr", [db._at, text + 16, -1, text, text + 8])
+            if not nap.again(db, none, code) { break }
+        }
         if code != 0 { _fail(db, code, sql, true) }
         at := ffi_read(text, "ptr", 0)
         alloc rest := ffi_read(text, "ptr", 8)
@@ -1082,9 +1253,20 @@ proc _row(db, it, as_list) {
     return row
 }
 
-# One step: true when there is a row, false at the end.
-proc _step(db, it) {
+# The first step, which can find that another program has locked the file.
+proc _begin(db, it) {
     alloc code := ffi_call(db._calls.step, "i32:ptr", [it.at])
+    if code & 255 == 5 {
+        alloc nap := _Nap()
+        loop nap.again(db, it, code) { code := ffi_call(db._calls.step, "i32:ptr", [it.at]) }
+    }
+    return _stepped(db, it, code)
+}
+
+# One step: true when there is a row, false at the end.
+proc _step(db, it) { return _stepped(db, it, ffi_call(db._calls.step, "i32:ptr", [it.at])) }
+
+proc _stepped(db, it, code) {
     if code == _ROW { return true }
     if code != _DONE { _fail(db, code, it.sql, false) }
     if it.ends { _look_for_end(db) }
@@ -1094,7 +1276,7 @@ proc _step(db, it) {
 proc _all(db, it, values, as_list) {
     _bind(db, it, values)
     alloc out := []
-    if not _step(db, it) { return out }
+    if not _begin(db, it) { return out }
     _name_columns(db, it)
     append(out, _row(db, it, as_list))
     loop _step(db, it) { append(out, _row(db, it, as_list)) }
@@ -1103,7 +1285,7 @@ proc _all(db, it, values, as_list) {
 
 proc _first(db, it, values, only_value) {
     _bind(db, it, values)
-    if not _step(db, it) { return none }
+    if not _begin(db, it) { return none }
     alloc out := none
     if only_value { out := _cell(db, [it.at, 0]) } else {
         _name_columns(db, it)
@@ -1115,19 +1297,26 @@ proc _first(db, it, values, only_value) {
 }
 
 proc _each(db, it, values, work) {
+    if not it.reads {
+        # INSERT ... RETURNING: it has to come to its end before anybody else can write.
+        for row in _all(db, it, values, false) { work(row) }
+        return none
+    }
     _bind(db, it, values)
-    alloc first := true
-    loop _step(db, it) {
-        if first { _name_columns(db, it) }
-        first := false
+    alloc more := _begin(db, it)
+    if more { _name_columns(db, it) }
+    loop more {
         work(_row(db, it, false))
+        # When `work` has waited, another task can be in a transaction now. What that writes is
+        # not to be seen.
         _ready(db)
+        more := _step(db, it)
     }
 }
 
 proc _run(db, it, values) {
     _bind(db, it, values)
-    loop _step(db, it) { }
+    if _begin(db, it) { loop _step(db, it) { } }
     return it.counts ? _changes(db) : 0
 }
 
@@ -1137,8 +1326,13 @@ proc _changes(db) {
 }
 
 # In transaction(): is it still there? Without it each statement would be done
-# for good, one by one.
+# for good, one by one. In a task: did somebody begin one without it, into which all other
+# tasks would write?
 proc _look_for_end(db) {
+    if db._turns == 0 and tasks.current() != none and ffi_call(db._calls.get_autocommit, "i32:ptr", [db._at]) == 0 {
+        db.run("ROLLBACK")
+        raise("ValueError", "sqlite: BEGIN in a task, and others would write into that transaction. transaction() is for this")
+    }
     if db._depth > 0 and db._lost == none and ffi_call(db._calls.get_autocommit, "i32:ptr", [db._at]) != 0 {
         db._lost := "there was a COMMIT or ROLLBACK in it"
     }
