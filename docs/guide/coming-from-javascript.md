@@ -47,7 +47,8 @@ Take Five: 5.4
 | `console.log(x)` | `emit x` |
 | `console.error(x)` | `cli.warn(text)`, of `std/cli` |
 | `null`, `undefined` | `none` |
-| `const [a, b] = pair` | `alloc [a, b] := pair` |
+| `const [a, b] = pair`, `const [first, ...rest] = xs` | `alloc [a, b] := pair`, `alloc [first, *rest] := xs` |
+| `const {name, age: years} = person` | `alloc {name, age as years} := person`; a field that is missing is an error |
 | `[...a, ...b]`, `{...a, x: 1}` | `[*a, *b]`, `{**a, x: 1}` |
 | `{name, age}` | `{name: name, age: age}` |
 | `{[key]: 1}` | `{[key]: 1}` |

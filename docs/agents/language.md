@@ -105,6 +105,8 @@ alloc x := 1            # declare a name (and give it a value)
 alloc [a, b] := [1, 2]  # destructuring declaration (nested patterns and `_` wildcard ok)
 x := x + 1              # assign to a name that exists
 [a, b] := [b, a]        # simultaneous destructuring assignment
+alloc [first, *rest] := [1, 2, 3]   # the rest is a new list, maybe empty; one `*` in each [ ]
+alloc {kind, size as n, at as [px, _]} := {kind: "box", size: 3, at: [1, 2]}  # fields, by name
 x += 1                  # compound assignment (+= -= *= /= //= %= &= |= ^= <<= >>=)
 alloc xs := [0, 0]
 xs[0] := 5              # store into a list, byte list or dict
@@ -142,6 +144,8 @@ match x {               # structural `==` dispatch; subject evaluated once
     case 1, 2, 3 { emit "small" }
     case < 0 { emit "negative" }        # a comparison without its left side asks x
     case in 4..=9, is Circle if big { emit "special" }      # any of them, and the condition
+    case alloc ["move", dx: Int, dy: Int] { emit dx + dy }  # a pattern: tests and declares
+    case alloc {kind: "circle", radius} if radius > 0 { emit radius }
     else { emit "other" }
 }
 
@@ -170,6 +174,7 @@ for k, v in d {         # (key, value) on dict, in insertion order
 for [a, b] in pairs {   # destructuring in `for` (nested patterns & `_` ok)
     emit a + b
 }
+for {name, age as years} in people { emit f"{name}: {years}" }
 for i, [a, b] in pairs { # 2-var destructuring (index + pattern, or dict k + pattern)
     emit f"{i}: {a}-{b}"
 }
@@ -222,9 +227,18 @@ Rules:
 - Destructuring (`alloc [a, [b, _]] := expr`, `[a, b] := expr`,
   `for [a, b] in pairs`, `for i, [a, b] in pairs`, and inside list/dict
   comprehensions) evaluates the right-hand side once, requires a list or
-  byte list (`TypeError` otherwise) of the exact pattern length
-  (`ValueError` otherwise), and supports `_` to discard elements without
+  byte list (`TypeError` otherwise) of the exact pattern length, or with a `*rest`
+  of at least that of the others (`ValueError` otherwise), and supports `_` to discard elements without
   binding.
+- `{name, key as other, key as [a, b], "a key" as k, name: Type}` in a pattern takes
+  `x.name`, with its errors (`KeyError`, `TypeError`), of a dict, object, class or module. `:` is always
+  a type there: `{a: b}` does not rename, `{a as b}` does. No defaults (`x.a ?? 1`) and no
+  rest of a dict. A statement cannot begin with `{`: only `alloc {a} := x`, never `{a} := x`.
+- `case alloc PATTERN [if cond]` (one pattern in a case) runs its block when the value fits; what does not fit
+  is no error. In such a pattern `n: T` asks for a type, and a number, a string, `true`,
+  `false`, `none` or a dotted name (`{kind: "circle"}`, `[1, x]`, `{state: m.READY}`) for an equal
+  value. The names get their values when all of it fits, before `cond`, and keep no type. Without `alloc`,
+  `case [a, b]` compares with a list of two variables that are there.
 - `try` may have `except` blocks, `finally`, or both (`try`/`except`/
   `finally`). `except err: Kind | Kind` takes errors of these kinds only
   (there is no `except Kind`: a kind comes behind a name and a colon, and

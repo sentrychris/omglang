@@ -41,6 +41,7 @@ class Sym {
     alloc owner := none         # the proc or class it belongs to
     alloc params := none        # of a proc or method
     alloc typ := none           # the type that is written behind it, or what a type stands for
+    alloc fits := none          # the type that a `case alloc` asks for, which later values need not have
     alloc value := none         # what it is declared with
     alloc iter := none          # what a loop variable walks over
     alloc which := -1           # with two of them: is it the first (0) or the second (1)?
@@ -117,6 +118,7 @@ class Found {
     alloc targets := []         # [from, to, target, is it called?, a declaration?, written?], in the order of the text
     alloc problems := []
     alloc asked := {}
+    alloc keys := []            # [from, to, target] of `name` in a pattern `{name}`, which is a variable in `targets`
     alloc uses := {}            # names of the file: {refs, reads, writes}
     alloc fields := {}          # and what is stored in them: name -> {key: Field}
     alloc procs := []
@@ -227,19 +229,25 @@ proc arity_text(want: [Int]): String {
     return f"{range} argument{range == "1" ? "" : "s"}"
 }
 
-# All names in a pattern `[a, [b, _]]`, as nodes.
+# All names in a pattern `[a, {name as b}, _]`, as nodes.
 proc pattern_names(pattern: List): [List] {
     alloc out := []
-    for item in pattern[3] {
-        if item[0] == "pattern" { for one in pattern_names(item) { append(out, one) } }
-        elif item[3] != "_" { append(out, item) }
+    for whole in pattern[3] {
+        alloc item := tree.pattern_target(whole)
+        if item[0] == "either" and item[5] { item := item[3] }
+        if item[0] == "pattern" or item[0] == "fields" { for one in pattern_names(item) { append(out, one) } }
+        elif item[0] == "name" and item[3] != "_" { append(out, item) }
     }
     return out
 }
 proc target_names(target: List?): [List] {
     if target == none { return [] }
-    return target[0] == "pattern" ? pattern_names(target) : [target]
+    return target[0] == "name" ? [target] : pattern_names(target)
 }
+# The pattern behind `case alloc`, as ["fits", from, to, pattern], or none.
+proc case_pattern(arm: List): List? { return length(arm[3]) > 0 and arm[3][0][0] == "fits" ? arm[3][0] : none }
+# Its names, also if it is only one: `case alloc n if n > 9`.
+proc case_names(fits: List): [List] { return [name for name in target_names(fits[3]) if name[3] != "_"] }
 
 # --- the walk ---
 
@@ -373,7 +381,7 @@ proc predeclare(statements: List, all: Dict, owner, direct: Bool, into) {
                 sym.typ := sym.typ ?? name[4]
                 if name[4] != none { has_type(name, into) }
             }
-            bind_values(s[3], s[4], all)
+            bind_values(s[3], s[4], all, false)
         } elif tag == "type_decl" {
             # What runs in no block is all that gets here.
             if into != none {
@@ -424,7 +432,14 @@ proc predeclare(statements: List, all: Dict, owner, direct: Bool, into) {
         } elif tag == "loop" {
             predeclare(s[4][3], all, owner, false, into)
         } elif tag == "match" {
-            for arm in s[4] { predeclare(arm[4][3], all, owner, false, into) }
+            for arm in s[4] {
+                alloc fits := case_pattern(arm)
+                if fits != none {
+                    for name in case_names(fits) { declare_in(all, owner, name, "var", fits, false, into) }
+                    bind_values(fits[3], s[3], all, true)
+                }
+                predeclare(arm[4][3], all, owner, false, into)
+            }
             if s[5] != none { predeclare(s[5][3], all, owner, false, into) }
         } elif tag == "try" {
             predeclare(s[3][3], all, owner, false, into)
@@ -464,6 +479,7 @@ proc gives(node: List, name: String): Bool {
     alloc tag := node[0]
     if tag == "assign" and node[3][3] == name { return true }
     if tag == "destr_assign" { for one in pattern_names(node[3]) { if one[3] == name { return true } } }
+    if tag == "fits" { for one in case_names(node) { if one[3] == name { return true } } }
     if tag == "func" or tag == "method" or tag == "anon_func" {
         for p in tree.params_of(node) { if p[5] != none and gives(p[5], name) { return true } }
         for p in tree.params_of(node) { if p[3] == name { return false } }
@@ -511,7 +527,7 @@ proc declare_in(all: Dict, owner, name: List, kind: String, node: List, direct: 
         sym := Sym(text, kind, chunk, node, name, node)
         sym.owner := owner == none ? none : owner.sym
         all[text] := sym
-        if into != none { sym.global := true } elif kind != "loopvar" and kind != "except" { append(local, sym) }
+        if into != none { sym.global := true } elif kind != "loopvar" and kind != "except" and node[0] != "fits" { append(local, sym) }
     }
     if kind == "proc" or kind == "class" { all[text].is_proc := true }
     if into != none {
@@ -531,17 +547,64 @@ proc declare_in(all: Dict, owner, name: List, kind: String, node: List, direct: 
 }
 alloc local := []               # symbols of procs, some of which nobody may read
 
-# `alloc [a, b] := [1, 2]` says what each of them is.
-proc bind_values(pattern: List, value: List, all: Dict) {
-    if value[0] != "list" or length(value[3]) != length(pattern[3]) { return none }
-    for item in value[3] { if item[0] == "spread" { return none } }
-    for i, item in pattern[3] {
-        if item[0] == "pattern" {
-            bind_values(item, value[3][i], all)
-        } elif item[3] != "_" {
-            alloc sym := all[item[3]]
-            sym.value := sym.value ?? value[3][i]
+# `alloc [a, b] := [1, 2]` says what each of them is, and so does `alloc {split} := str`: it
+# is what `str.split` is. `fitting`: behind `case alloc`, where a name also says what it fits.
+proc bind_values(pattern: List, value: List, all: Dict, fitting: Bool) {
+    if pattern[0] == "name" { return bind_value(pattern, value, all, fitting) }
+    for whole in pattern[3] {
+        alloc item := tree.pattern_target(whole)
+        alloc part := part_of(pattern, whole, value)
+        if item[0] == "either" and item[5] { item := item[3] }
+        if item[0] == "name" { bind_value(item, part, all, fitting) }
+        elif item[0] == "pattern" or item[0] == "fields" { bind_values(item, part, all, fitting) }
+    }
+}
+proc bind_value(name: List, value: List, all: Dict, fitting: Bool) {
+    if name[3] == "_" { return none }
+    alloc sym := all[name[3]]
+    if fitting and sym.start == name[1] { sym.fits := name[4] }
+    if value[0] != "unknown" { sym.value := sym.value ?? value }
+}
+
+# The part of `value` that an item of a pattern stands for, as an expression, or ["unknown", from, to].
+proc part_of(pattern: List, whole: List, value: List): List {
+    alloc unknown := ["unknown", whole[1], whole[2]]
+    if whole[0] == "field" {
+        if value[0] == "dict" {
+            alloc found := unknown
+            for p in value[3] { found := p[0] != "pair" ? unknown : (p[3][3] == whole[3][3] ? p[5] : found) }
+            return found
         }
+        return value[0] in ["id", "dot"] ? ["dot", whole[3][1], whole[3][2], value, whole[3]] : unknown
+    }
+    if whole[0] == "rest" or pattern[0] != "pattern" or value[0] != "list" { return unknown }
+    for item in value[3] { if item[0] == "spread" { return unknown } }
+    alloc at := 0
+    alloc behind := false       # is there a `*rest` in front of it?
+    alloc rests := 0
+    for i, item in pattern[3] {
+        if item[1] == whole[1] { [at, behind] := [i, rests > 0] }
+        if item[0] == "rest" { rests := 1 }
+    }
+    alloc [given, wanted] := [length(value[3]), length(pattern[3])]
+    if rests == 0 and given != wanted or given < wanted - rests { return unknown }
+    return value[3][behind ? given - wanted + at : at]
+}
+
+# The keys in a pattern, which are taken from `value`, and what it compares with.
+proc pattern_parts(pattern: List, value: List) {
+    for whole in pattern[3] {
+        alloc item := tree.pattern_target(whole)
+        if whole[0] == "field" {
+            alloc key := whole[3]
+            alloc target := ["member", value, key[3]]
+            # `{name}` is a variable first of all.
+            if whole[5] and item[0] != "equals" and (item[0] != "either" or item[5]) { append(found.keys, [key[1], key[2], target]) }
+            elif is_identifier(key[3]) { mark(key[1], key[2], target, false, false, false) }
+        }
+        if item[0] == "pattern" or item[0] == "fields" { pattern_parts(item, part_of(pattern, whole, value)) }
+        elif item[0] == "equals" { expression(item[3]) }
+        elif item[0] == "either" and not item[5] { expression(item[4]) }
     }
 }
 
@@ -858,6 +921,7 @@ proc statement(s: List) {
         }
     } elif tag == "for" {
         expression(s[5])
+        for target in [s[3], s[4]] { if target != none and target[0] != "name" { pattern_parts(target, ["unknown", s[1], s[1]]) } }
         for name in target_names(s[3]) { declare(name) }
         for name in target_names(s[4]) { declare(name) }
         types_of_names([s[3], s[4]])
@@ -878,7 +942,17 @@ proc statement(s: List) {
     } elif tag == "match" {
         expression(s[3])
         for arm in s[4] {
-            for p in arm[3] { expression(p) }
+            for p in arm[3] {
+                if p[0] != "fits" {
+                    expression(p)
+                    continue
+                }
+                alloc names := case_names(p)
+                if p[3][0] != "name" { pattern_parts(p[3], s[3]) }
+                for name in names { allocate(name, DROP) }
+                for name in names { declare(name) }
+                types_of_names([p[3]])
+            }
             block(arm[4][3])
         }
         if s[5] != none { block(s[5][3]) }
@@ -895,6 +969,7 @@ proc statement(s: List) {
         alloc names := pattern_names(s[3])
         for name in names { allocate(name, DROP, true) }
         expression(s[4])
+        pattern_parts(s[3], s[4])
         for name in names { declare(name) }
         types_of_names([s[3]])
     } elif tag == "type_decl" {
@@ -903,6 +978,7 @@ proc statement(s: List) {
         interface_statement(s)
     } elif tag == "destr_assign" {
         expression(s[4])
+        pattern_parts(s[3], s[4])
         for name in pattern_names(s[3]) { assign(name, true, false) }
     }
 }
@@ -1384,6 +1460,7 @@ proc comprehension(e: List, first: List, second: List?, list: List, cond: List?,
     expression(list)
     alloc names := {}
     for i, target in [first, second] {
+        if target != none and target[0] != "name" { pattern_parts(target, ["unknown", e[1], e[1]]) }
         for name in target_names(target) {
             alloc sym := Sym(name[3], "loopvar", chunk, e, name, e)
             sym.owner := length(scopes) > 0 ? scopes[-1].info.sym : none
@@ -1705,6 +1782,8 @@ class File {
     alloc left_out := {}        # names that only what never runs declares
     alloc raw := false
     alloc typed := false        # is a type written anywhere in it?
+    alloc open_names := 0       # how many patterns `{at: zoo.Pet}` there are in it
+    alloc asks := none          # proc(path, name): has the file behind an import a type of that name?
     alloc complete := false     # has every chunk been walked?
     alloc age := 0              # changes with each change of the text
     alloc reads := {}           # how often each name of the file is read
@@ -1733,6 +1812,7 @@ class File {
         alloc unset := {}
         alloc is_raw := false
         alloc has_types := false
+        self.settle()
         for i, c in self.doc.chunks {
             if c.typed { has_types := true }
             for place in c.raws {
@@ -1789,6 +1869,35 @@ class File {
             for c in self.doc.chunks { for name in c.tops.classes { if has_key(tree.TYPE_KINDS, name) { c.found := none } } }
         }
         for i, c in self.doc.chunks { c.number := i }
+    }
+
+    # `case alloc {at: zoo.Pet}` declares `at` if Pet is a type in the file that zoo stands for, and
+    # else compares. Is one of them something else than before? Then its chunk is looked at again.
+    proc settle(): Bool {
+        alloc changed := false
+        self.open_names := 0
+        for c in self.doc.chunks {
+            for e in c.eithers {
+                self.open_names += 1
+                alloc yes := self.is_type(e[4])
+                if yes == e[5] { continue }
+                e[5] := yes
+                e[3][4] := yes ? ["type", e[4][1], e[4][2], [["part", e[4][1], e[4][2], none, e[4], none, false, none]]] : none
+                c.tops := none
+                c.found := none
+                changed := true
+            }
+        }
+        return changed
+    }
+    proc is_type(value: List): Bool {
+        if self.asks == none { return false }
+        alloc asks := self.asks
+        alloc alias: String := value[3][3]
+        for c in self.doc.chunks {
+            if has_key(c.aliases, alias) { for raw in c.aliases[alias] { if asks(raw, value[4][3]) { return true } } }
+        }
+        return false
     }
 
     # Would the names of the file mean something else to this chunk now?

@@ -123,7 +123,8 @@ step      = "." ID | "[" expression "]" ;
 assign    = ":=" | "+=" | "-=" | "*=" | "/=" | "//=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" ;
 call      = ! ( "defer" begins | "type" ID | "interface" ID | "yield" value ) & ( ID | "self" | "super" | "[" ) postfix { "|>" nl or } ;
 
-case      = "case" nl test nl { "," nl ! "{" test nl } ( [ "," nl ] | "if" nl expression nl ) block ;
+case      = "case" nl ( test nl { "," nl ! "{" test nl } ( [ "," nl ] | "if" nl expression nl )
+                      | "alloc" nl fitting nl [ "if" nl expression nl ] ) block ;
 test      = expression | compare nl range ;
 except    = "except" [ ID [ ":" nl kind { "|" nl kind } ] ] block ;
 kind      = ID { "." ID } ;
@@ -137,10 +138,21 @@ parameters = "(" nl [ parameter { "," nl parameter } [ "," nl ] ] ")" [ ":" type
 parameter  = ID nl [ ":" nl type nl ] [ ":=" nl expression nl ] ;
 
 loop_name     = ID [ ":" type ] | typed_pattern ;
-typed_pattern = "[" nl [ typed_part nl { "," nl typed_part nl } [ "," nl ] ] "]" ;
-typed_part    = ID [ ":" type ] | typed_pattern ;
+typed_pattern = "[" nl [ typed_part nl { "," nl typed_part nl } [ "," nl ] ] "]"
+              | "{" nl typed_field nl { "," nl typed_field nl } [ "," nl ] "}" ;
+typed_part    = [ "*" ] ID [ ":" type ] | typed_pattern ;
+typed_field   = ID [ ":" type ] | word "as" nl loop_name ;
 pattern       = "[" nl [ part nl { "," nl part nl } [ "," nl ] ] "]" ;
-part          = ID | pattern ;
+part          = [ "*" ] ID | pattern | fields ;
+fields        = "{" nl field nl { "," nl field nl } [ "," nl ] "}" ;
+field         = ID | word "as" nl ( ID | pattern | fields ) ;
+
+fitting       = ID [ ":" nl type ]
+              | "[" nl [ fit_part nl { "," nl fit_part nl } [ "," nl ] ] "]"
+              | "{" nl fit_field nl { "," nl fit_field nl } [ "," nl ] "}" ;
+fit_part      = "*" ID [ ":" nl type ] | fitting | constant ;
+fit_field     = ID [ ":" nl type ] | word ":" nl constant | word "as" nl ( fitting | constant ) ;
+constant      = NUM | FNUM | STR | "-" ( NUM | FNUM ) | "true" | "false" | "none" | ID "." ID { "." ID } ;
 ```
 
 Statements need nothing between them, not even a line end.
@@ -188,7 +200,8 @@ item       = [ "*" ] expression ;
 dict       = "{" nl [ entry nl { "," nl entry nl } [ "," nl ] ] "}"
            | "{" nl expression nl ":" nl expression nl comprehension "}" ;
 entry      = key nl ":" nl expression | "**" nl expression ;
-key        = ID | STR | "[" nl expression nl "]"
+key        = word | "[" nl expression nl "]" ;
+word       = ID | STR
            | "alloc" | "and" | "as" | "break" | "case" | "class" | "continue" | "elif" | "else" | "emit" | "except"
            | "extends" | "facts" | "false" | "finally" | "for" | "if" | "import" | "in" | "is" | "loop" | "match"
            | "none" | "not" | "or" | "proc" | "return" | "self" | "static" | "super" | "true" | "try" ;
@@ -229,6 +242,7 @@ A text can fit the grammar and be no program all the same. Each of these is a Sy
 | `self` and `super` outside of a class | [classes.self](07-classes.md) |
 | an `except` behind one that takes every error, or for a kind without a name in front of it | [errors.except](09-errors.md) |
 | `type` in a block, a type with the name of a kind of value, a type for `_` in a pattern, two types for one name | [types.names](08-types.md) |
+| more than one `*` in the `[ ]` of a pattern, `{_}` | [statements.pattern-rest, statements.pattern-fields](05-statements.md) |
 | a type used as a value, and a type that is made of itself | [types.names](08-types.md) |
 | an interface in a block, or one that extends itself or something that is no interface | [types.interfaces](08-types.md) |
 | a type behind `is` that is more than one name | [types.is](08-types.md) |

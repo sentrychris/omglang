@@ -170,6 +170,55 @@ Blue Train    John Coltrane
 Time Out      Dave Brubeck
 ```
 
+## Taking things apart
+
+A name for each part of a list or a dict saves many lines that only fetch something:
+
+```omg
+;;;omg
+alloc albums := [
+    {title: "Kind of Blue", by: "Miles Davis", year: 1959},
+    {title: "Blue Train", by: "John Coltrane", year: 1958}
+]
+
+for {title, by as who} in albums {
+    emit f"{title} is by {who}"
+}
+
+alloc [first, *rest] := ["buy", "milk", "bread"]
+emit f"{first}: {rest}"
+```
+
+```output
+Kind of Blue is by Miles Davis
+Blue Train is by John Coltrane
+buy: ["milk", "bread"]
+```
+
+In `{ }` stand the names of the fields. A dict may have more of them than that, and `as` gives one another
+name. In `[ ]` there is a name for each item, and the one with the `*` takes the items that the others leave.
+
+A `case` can ask in this way how something is made, when things of several kinds arrive in one list:
+
+```omg
+;;;omg
+alloc total := 0
+for entry in [{kind: "sale", price: 12}, {kind: "return", price: 4}, "closed", ["sale", 3, 5]] {
+    match entry {
+        case alloc {kind: "sale", price} { total += price }
+        case alloc {kind: "return", price} { total -= price }
+        case alloc ["sale", count: Int, each: Int] { total += count * each }
+        else { emit f"What is {entry}?" }
+    }
+}
+emit total
+```
+
+```output
+What is closed?
+23
+```
+
 ## The same list twice
 
 A list or a dict in a variable is not a copy. Two names can mean the same one:

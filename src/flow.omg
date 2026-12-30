@@ -935,6 +935,108 @@ proc convert_target(target: Bool | String | List): Bool | Int | List {
     return [item[0] == "pattern" ? convert_target(item) : (item[1] == "_" ? -1 : stored(item[1])) for item in target[1]]
 }
 
+# --- Patterns (ADR 87)
+#
+# Only `[a, [b, _]]` is known here. Each other pattern is what it means: the value in a variable of
+# its own, `held.name`, `held[0]`, `held[1:-1]`, and behind `case alloc` tests in front of it.
+
+# Has it neither `{ }` nor a `*`?
+proc is_simple(pattern: List): Bool {
+    if pattern[0] == "fields" { return false }
+    for item in pattern[1] { if item[0] == "rest" or item[0] == "pattern" and not is_simple(item) or item[0] == "fields" { return false } }
+    return true
+}
+
+# A variable that no line of the program can name.
+proc hidden(source: List): List {
+    alloc c := cell()
+    c_name[c] := "it"
+    c_stores[c] := 1
+    c_owner[c] := in_unit
+    for l in assigning { append(l, c) }
+    return ["var", source, c, "it"]
+}
+
+proc a_number(n: Int, source: List): List { return ["const", source, T_INT, n] }
+proc of_builtin(name: String, args: [List], source: List): List { return ["builtin", source, name, args, false, -1] }
+
+# Part `i` of what the variable `held` holds.
+proc part_of(pattern: List, i: Int, held: List): List {
+    alloc item := pattern[1][i]
+    alloc source := item[0] == "field" ? ["dot", item, item[1], item[-1]] : ["index", item, item, item[-1]]
+    if item[0] == "field" { return ["dot", source, held, item[1]] }
+    alloc behind := i - length(pattern[1])
+    if item[0] == "rest" { return ["slice", source, held, behind == -1 ? [a_number(i, source)] : [a_number(i, source), a_number(behind + 1, source)], -1] }
+    alloc rest := cc.cc_rest_at(pattern)
+    return ["index", source, held, a_number(rest >= 0 and i > rest ? behind : i, source)]
+}
+
+# The statements that give the names of a pattern their parts of `v`. `from`: the name of a variable or a
+# module that `v` was read from, or false.
+proc take_apart(pattern: List, v: List, from: Bool | List, source: List, out: [List]) {
+    alloc held := hidden(source)
+    append(out, ["store", source, held[2], pattern[0] == "pattern" ? ["a_list", source, v] : v, "it"])
+    for i, whole in pattern[1] {
+        alloc item := cc.cc_pattern_item(whole)
+        alloc part := from != false and whole[0] == "field" ? convert(["dot", from, whole[1], whole[-1]]) : part_of(pattern, i, held)
+        if item[0] == "id" {
+            append(out, item[1] == "_" ? ["do", source, part] : ["store", item, stored(item[1]), part, item[1]])
+        } elif item[0] == "pattern" and is_simple(item) {
+            append(out, ["take", item, convert_target(item), part])
+        } else { take_apart(item, part, false, item, out) }
+    }
+}
+
+# What a `for` stores into. What else it takes to give the names their values goes into `begin`.
+proc convert_target_in(target: Bool | String | List, source: List, begin: [List]): Bool | Int | List {
+    if type_of(target) != 5 or is_simple(target) { return convert_target(target) }
+    alloc held := hidden(source)
+    take_apart(target, held, false, source, begin)
+    return held[2]
+}
+
+# The tests of a pattern behind `case alloc`, and what stores its names when all of them hold.
+proc tests_of(item: List, v: List, tests: [List], gets: [List]) {
+    if item[0] == "either" { cc.cc_settle(item) }
+    match item[0] {
+        case "equals" { append(tests, ["eq", item, v, convert(item[1])]) }
+        case "id", "typed" {
+            if item[0] == "typed" { append(tests, ["is", item, v, ["type", item, convert_type(item[2])]]) }
+            if item[1] != "_" { append(gets, ["store", item, stored(item[1]), v, item[1]]) }
+        }
+        else {
+            alloc held := v
+            if v[0] != "var" {
+                held := hidden(item)
+                append(tests, ["with", item, [["store", item, held[2], v, "it"]]])
+            }
+            append(tests, ["eq", item, of_builtin("type_of", [held], item), a_number(item[0] == "fields" ? 6 : 5, item)])
+            if item[0] == "pattern" {
+                alloc n := length(item[1])
+                alloc long := of_builtin("length", [held], item)
+                append(tests, cc.cc_rest_at(item) < 0 ? ["eq", item, long, a_number(n, item)] : ["bin", item, "ge", long, a_number(n - 1, item), -1])
+            }
+            for i, whole in item[1] {
+                if whole[0] == "field" { append(tests, of_builtin("has_key", [held, ["const", whole, T_STRING, whole[1]]], whole)) }
+                tests_of(cc.cc_pattern_item(whole), part_of(item, i, held), tests, gets)
+            }
+        }
+    }
+}
+
+proc pattern_as_test(pattern: List, condition: Bool | List, place): List {
+    declare(pattern)
+    alloc tests := []
+    alloc gets := []
+    tests_of(pattern, subject, tests, gets)
+    if length(gets) > 0 { append(tests, ["with", pattern, gets]) }
+    if condition != false { append(tests, convert(condition)) }
+    if length(tests) == 0 { return ["const", pattern, T_TRUE, true] }
+    alloc test := tests[0]
+    for one in tests[1:] { test := ["and", ["bin", "and", pattern, pattern, place], test, one] }
+    return test
+}
+
 proc convert(node: List): List {
     alloc kind := node[0]
     alloc source := node
@@ -1047,7 +1149,14 @@ proc convert_comprehension(var1, var2, iter: List, cond: Bool | List, parts: [Li
         if has_key(wants, name) { c_want[c] := wants[name] }
     }
     append(scopes, scope)
-    alloc r := ["comp", source, convert_target(var1), convert_target(var2), over, cond == false ? false : convert(cond), convert_all(parts), -1]
+    alloc begin := []
+    alloc targets := [convert_target_in(var1, source, begin), convert_target_in(var2, source, begin)]
+    alloc asked := cond == false ? false : convert(cond)
+    if length(begin) > 0 {
+        begin := ["with", source, begin]
+        asked := asked == false ? begin : ["and", source, begin, asked]
+    }
+    alloc r := ["comp", source, targets[0], targets[1], over, asked, convert_all(parts), -1]
     list_pop(scopes)
     return r
 }
@@ -1129,7 +1238,9 @@ alloc kept_many := 0
 proc convert_cases(stmt: List): List {
     alloc around := subject
     alloc its := convert(stmt[1])
-    subject := ["kept", stmt[1], kept_many]
+    # A pattern asks for parts of it, so there it is a variable.
+    alloc patterns := length([arm for arm in stmt[2] if cc.cc_case_pattern(arm) != false]) > 0
+    subject := patterns ? hidden(stmt[1]) : ["kept", stmt[1], kept_many]
     kept_many += 1
     alloc arms := [case_as_test(arm) for arm in stmt[2]]
     if is_steady(its) and length([arm for arm in arms if may_run(arm[0])]) == 0 {
@@ -1145,12 +1256,15 @@ proc convert_cases(stmt: List): List {
         alloc [test, body, place] := all[length(all) - 1 - i]
         rest := ["if", ["match", place], test, body, rest]
     }
+    if patterns { return held == its ? rest : ["block", stmt, [["store", stmt, held[2], its, "it"], rest]] }
     return ["keep", stmt, held[0] == "kept" ? held[2] : -1, its, rest]
 }
 
 proc case_as_test(arm: List): List {
     alloc place := arm[-1]
     alloc test := false
+    alloc pattern := cc.cc_case_pattern(arm)
+    if pattern != false { return [pattern_as_test(pattern, arm[0][0][0] == "bin" ? arm[0][0][3] : false, place), arm[1], place] }
     for one in arm[0] {
         alloc its := length(arm) > 3 ? convert(one) : ["eq", ["bin", "eq", one, one, place], subject, convert(one)]
         test := test == false ? its : ["or", its[1], test, its]
@@ -1193,7 +1307,10 @@ proc convert_statement(stmt: List): List {
         case "destr_decl", "destr_assign" {
             alloc v := convert(stmt[2])
             if kind == "destr_decl" { declare(stmt[1]) }
-            return ["take", source, convert_target(stmt[1]), v]
+            if is_simple(stmt[1]) { return ["take", source, convert_target(stmt[1]), v] }
+            alloc parts := []
+            take_apart(stmt[1], v, stmt[2][0] == "id" ? stmt[2] : false, source, parts)
+            return ["block", source, parts]
         }
         case "attr_assign" {
             if class_now != none and stmt[1][0] == "self" { class_now.sets[stmt[2]] := true }
@@ -1221,7 +1338,11 @@ proc convert_statement(stmt: List): List {
             append(assigning, into)
             declare(stmt[1])
             declare(stmt[4])
-            alloc r := ["for", source, convert_target(stmt[1]), convert_target(stmt[4]), over, convert_statement(stmt[3]), into]
+            alloc begin := []
+            alloc targets := [convert_target_in(stmt[1], source, begin), convert_target_in(stmt[4], source, begin)]
+            alloc body := convert_statement(stmt[3])
+            if length(begin) > 0 { body := ["block", source, begin + [body]] }
+            alloc r := ["for", source, targets[0], targets[1], over, body, into]
             list_pop(assigning)
             return r
         }
@@ -1652,6 +1773,7 @@ proc holds(node: List, sense: Bool): Bool {
     }
     match node[0] {
         case "not" { return suppose(node[2], not sense) }
+        case "with" { return sense and value(node) != 0 }
         case "and" { return sense ? suppose(node[2], true) and suppose(node[3], true) : one_of(parts_of(node), false) }
         case "or" { return sense ? one_of(parts_of(node), true) : suppose(node[2], false) and suppose(node[3], false) }
         case "eq" { return suppose_equal(node[2], node[3], sense) }
@@ -1862,6 +1984,14 @@ proc read(node: List, exact: Bool): Int {
     match node[0] {
         case "const" { return node[2] }
         case "any" { return get(node[2]) }
+        case "a_list" {
+            alloc t := value(node[2])
+            return t == 0 ? 0 : to_be_taken_apart(t, node[1])
+        }
+        case "with" {
+            for s in node[2] { if not statement(s) { return 0 } }
+            return T_TRUE
+        }
         case "kept" { return has_key(kept, node[2]) ? kept[node[2]] : ANY }
         case "var" {
             alloc now := c_now[node[2]]
@@ -2178,17 +2308,20 @@ proc go_through(first: Bool | Int | List, second: Bool | Int | List, t: Int, ove
     return true
 }
 
+# What of a type is a list. If nothing is, that is an error, and ANY goes on.
+proc to_be_taken_apart(t: Int, source: List): Int {
+    if kinds[t] & LISTS != 0 { return keep(t, LISTS) }
+    not_right(source, t, "only a list can be taken apart, not " + show(t))
+    return failed()
+}
+
 proc store_into(target: Bool | Int | List, t: Int, source: List) {
     if type_of(target) == 2 {
         if target >= 0 { store(target, t, source, c_name[target]) }
         return true
     }
+    t := t == 0 ? 0 : to_be_taken_apart(t, source)
     if t == 0 { return false }
-    if kinds[t] & LISTS == 0 {
-        not_right(source, t, "only a list can be taken apart, not " + show(t))
-        if failed() == 0 { return false }
-        t := ANY
-    }
     for i, part in target {
         alloc its := 0
         for x in things[t] { if kind_of[x] & LISTS != 0 { its := join(its, at_place(x, i)) } }

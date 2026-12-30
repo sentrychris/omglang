@@ -1981,7 +1981,13 @@ proc parse_type_name(i: Int, what: String): String {
     }
     cc_types_written := true
     cc_typed_files[parse_file()] := true
+    note_type(name)
     return name
+}
+
+# The file has a class, a type or an interface of this name.
+proc note_type(name: String) {
+    if has_key(parse_types, parse_state[0]) { parse_types[parse_state[0]][name] := true }
 }
 
 # `type Pet := Dog | Cat`
@@ -2184,8 +2190,8 @@ proc parse_postfix(i: Int): List {
 }
 
 proc parse_for_target(i: Int, err_msg: String, types: Dict): List {
-    if tok_kind(i) == "LBRACK" {
-        return parse_destr_pattern(i, types)
+    if tok_kind(i) == "LBRACK" or tok_kind(i) == "LBRACE" {
+        return parse_destr_pattern(i, types, false)
     }
     if tok_kind(i) != "ID" {
         syntax_error(err_msg, i)
@@ -2715,6 +2721,10 @@ proc declares_somewhere(tokens: [List], name: String): Bool {
 
 # Of files that were parsed: [does something in it need the class Generator?, what it imports]
 alloc parse_about := {}
+# What a dotted name in a pattern stands for is asked of these (cc_settle): the paths that a file imports
+# by each alias, and the names of its classes, types and interfaces.
+alloc parse_aliases := {}
+alloc parse_types := {}
 alloc lexed_yields := false     # could the text that was tokenized last?
 
 proc may_yield(text: String): Bool { return str_find(text, "yield") >= 0 or str_find(text, "Generator") >= 0 }
@@ -2946,33 +2956,123 @@ proc parse_lvalue(i: Int): List {
     return [node, j]
 }
 
-proc parse_destr_pattern(i: Int, types: Bool | Dict): List {
-    alloc line := tok_place(i)
-    alloc j := expect("LBRACK", i)
-    j := skip_newlines(j)
+# What takes a value apart: `[a, [b, _], *rest]` or `{name, size as s}` (ADR 87). Gives [node, behind it]:
+#
+#     ["pattern", items, place]           a List: one item for each of its own, or ["rest", item, place]
+#     ["fields", [["field", key, item, place], ...], place]
+#
+# An item is ["id", name, place] or a pattern again. Behind `case alloc`, where `asks` is true, it
+# can also be a question:
+#
+#     ["typed", name, type, place]        does it fit the type?
+#     ["equals", value, place]            is it equal to that?
+#     ["either", name, file, value, place]    `{at: zoo.Pet}`: one of the two, see cc_settle
+proc parse_destr_pattern(i: Int, types: Bool | Dict, asks: Bool): List {
+    alloc fields := tok_kind(i) == "LBRACE"
+    alloc closer := fields ? "RBRACE" : "RBRACK"
+    alloc j := skip_newlines(i + 1)
     alloc items := []
-    loop tok_kind(j) != "RBRACK" {
-        alloc tk := tok_kind(j)
-        if tk == "LBRACK" {
-            alloc sub := parse_destr_pattern(j, types)
-            append(items, sub[0])
-            j := skip_newlines(sub[1])
-        } elif tk == "ID" {
-            append(items, ["id", tok_val(j), tok_place(j)])
-            if tok_val(j) == "_" and tok_kind(j + 1) == "COLON" {
-                syntax_error("'_' keeps nothing here, so it has no type", j + 1)
-            }
-            j := skip_newlines(parse_name_type(j, types))
+    alloc rest := false
+    if fields and tok_kind(j) == closer { syntax_error("A pattern in { } needs the name of a field", j) }
+    loop tok_kind(j) != closer {
+        alloc part := false
+        if fields {
+            part := parse_field_pattern(j, types, asks)
+        } elif tok_kind(j) == "STAR" {
+            if rest { syntax_error("Only one part of a pattern can have a '*'", j) }
+            rest := true
+            if tok_kind(j + 1) != "ID" { syntax_error("Expected a name behind '*'", j + 1) }
+            alloc held := parse_pattern_name(j + 1, types, asks)
+            part := [["rest", held[0], tok_place(j)], held[1]]
         } else {
-            syntax_error("Expected identifier or '[' in destructuring pattern", j)
+            part := parse_pattern_item(j, types, asks)
         }
+        append(items, part[0])
+        j := skip_newlines(part[1])
         if tok_kind(j) == "COMMA" {
             j := skip_newlines(j + 1)
-        } elif tok_kind(j) != "RBRACK" {
-            expect("RBRACK", j)
+        } elif tok_kind(j) != closer {
+            expect(closer, j)
         }
     }
-    return [["pattern", items, line], j + 1]
+    return [[fields ? "fields" : "pattern", items, tok_place(i)], j + 1]
+}
+
+# A name with or without a type in a pattern.
+proc parse_pattern_name(i: Int, types: Bool | Dict, asks: Bool): List {
+    alloc name := tok_val(i)
+    if asks and tok_kind(i + 1) == "COLON" {
+        alloc r := parse_type(skip_newlines(i + 2))
+        return [["typed", name, r[0], tok_place(i)], r[1]]
+    }
+    if name == "_" and tok_kind(i + 1) == "COLON" {
+        syntax_error("'_' keeps nothing here, so it has no type", i + 1)
+    }
+    return [["id", name, tok_place(i)], parse_name_type(i, types)]
+}
+
+# What stands for one value in a pattern.
+proc parse_pattern_item(i: Int, types: Bool | Dict, asks: Bool): List {
+    alloc k := tok_kind(i)
+    if k == "LBRACK" or k == "LBRACE" { return parse_destr_pattern(i, types, asks) }
+    if k == "ID" and tok_kind(i + 1) != "DOT" { return parse_pattern_name(i, types, asks) }
+    alloc value := parse_pattern_value(i)
+    if value == false { syntax_error("Expected a name, '[' or '{' in a pattern", i) }
+    if asks == false { syntax_error("Only a pattern behind 'case alloc' can ask what a value is", i) }
+    return value
+}
+
+# `5`, `-1.5`, `"move"`, `true`, `none`, `Color.RED`: what a part of a pattern has to be equal to. Or false.
+proc parse_pattern_value(i: Int): Bool | List {
+    alloc k := tok_kind(i)
+    alloc place := tok_place(i)
+    if k == "MINUS" and tok_kind(i + 1) in ["NUM", "FNUM"] {
+        return [["equals", ["unary", "neg", parse_primary(i + 1)[0], place], place], i + 2]
+    }
+    if k in ["NUM", "FNUM", "STR", "TRUE", "FALSE", "NONE"] { return [["equals", parse_primary(i)[0], place], i + 1] }
+    if k != "ID" or tok_kind(i + 1) != "DOT" { return false }
+    alloc node := ["id", tok_val(i), place]
+    alloc j := i + 1
+    loop tok_kind(j) == "DOT" {
+        if tok_kind(j + 1) != "ID" { syntax_error("Expected identifier after '.'", j + 1) }
+        node := ["dot", node, tok_val(j + 1), tok_place(j + 1)]
+        j := j + 2
+    }
+    return [["equals", node, place], j]
+}
+
+# `name`, `name: Int`, `name as other`, `name as [a, b]`, `"some key" as name`, and behind `case alloc`
+# also `kind: "circle"`.
+proc parse_field_pattern(i: Int, types: Bool | Dict, asks: Bool): List {
+    if is_key(i) == false { syntax_error("Expected the name of a field", i) }
+    alloc key := tok_val(i)
+    alloc place := tok_place(i)
+    alloc named := tok_kind(i) == "ID" and key != "_"
+    if tok_kind(i + 1) == "AS" {
+        alloc r := parse_pattern_item(skip_newlines(i + 2), types, asks)
+        return [["field", key, r[0], place], r[1]]
+    }
+    if asks and tok_kind(i + 1) == "COLON" {
+        alloc j := skip_newlines(i + 2)
+        alloc value := parse_pattern_value(j)
+        if value != false {
+            # `zoo.Pet` may be a class or a type.
+            alloc only := value[0][1]
+            if only[0] != "dot" or only[1][0] != "id" { return [["field", key, value[0], place], value[1]] }
+            if (tok_kind(value[1]) in ["QUESTION", "PIPE", "LBRACK"]) == false {
+                return [["field", key, named ? ["either", key, parse_file(), only, place] : value[0], place], value[1]]
+            }
+        }
+    }
+    if tok_kind(i + 1) == "COLON" and asks == false and parse_pattern_value(skip_newlines(i + 2)) != false {
+        alloc j := skip_newlines(i + 2)
+        if tok_kind(j) != "ID" { syntax_error("Only a pattern behind 'case alloc' can ask what a value is", j) }
+    }
+    if named == false {
+        syntax_error(key == "_" ? "'_' keeps nothing: write the name of a field, as in {size as _}" : "Expected 'as' and a name: '" + key + "' cannot be the name of a variable", i + 1)
+    }
+    alloc r := parse_pattern_name(i, types, asks)
+    return [["field", key, r[0], place], r[1]]
 }
 
 proc is_destr_assign_ahead(i: Int): Bool {
@@ -3004,6 +3104,7 @@ proc parse_class(i: Int): List {
         syntax_error("Expected class name after 'class'", j)
     }
     alloc cls_name := tok_val(j)
+    note_type(cls_name)
     j := j + 1
     alloc parent_expr := false
     if tok_kind(j) == "EXTENDS" {
@@ -3128,7 +3229,17 @@ proc parse_case(i: Int): List {
     alloc tests := []
     alloc asks := false
     alloc j := skip_newlines(i + 1)
-    loop true {
+    if tok_kind(j) == "ALLOC" {
+        asks := true
+        alloc from := skip_newlines(j + 1)
+        alloc p := parse_pattern_item(from, false, true)
+        if p[0][0] == "equals" { syntax_error("Behind 'case alloc' stands a pattern with names. What compares is written without 'alloc'", from) }
+        append(tests, ["fits", subject, p[0], place])
+        j := skip_newlines(p[1])
+        if tok_kind(j) == "COMMA" { syntax_error("A case has one pattern, because its names have to have a value in the block", j) }
+    }
+    alloc compares := asks == false
+    loop compares {
         alloc p := parse_compared(subject, j)
         if p == false {
             p := parse_expr(j)
@@ -3163,9 +3274,9 @@ proc parse_stmt(i: Int): List {
     }
     if k == "ALLOC" {
         alloc j := i + 1
-        if tok_kind(j) == "LBRACK" {
+        if tok_kind(j) == "LBRACK" or tok_kind(j) == "LBRACE" {
             alloc types := {}
-            alloc pat := parse_destr_pattern(j, types)
+            alloc pat := parse_destr_pattern(j, types, false)
             j := expect("ASSIGN", pat[1])
             alloc r := parse_expr(j)
             return [with_types(["destr_decl", pat[0], r[0], line], types, line), r[1]]
@@ -3205,6 +3316,10 @@ proc parse_stmt(i: Int): List {
         }
         alloc alias := tok_val(j)
         if has_key(parse_about, parse_state[0]) { append(parse_about[parse_state[0]][1], path) }
+        if has_key(parse_aliases, parse_state[0]) {
+            alloc known := parse_aliases[parse_state[0]]
+            known[alias] := (has_key(known, alias) ? known[alias] : []) + [path]
+        }
         return [["import", path, alias, line], j + 1]
     }
     if k == "IF" {
@@ -3323,7 +3438,7 @@ proc parse_stmt(i: Int): List {
     }
     if k == "LBRACK" {
         if is_destr_assign_ahead(i) {
-            alloc pat := parse_destr_pattern(i, false)
+            alloc pat := parse_destr_pattern(i, false, false)
             alloc j := expect("ASSIGN", pat[1])
             alloc r := parse_expr(j)
             return [["destr_assign", pat[0], r[0], line], r[1]]
@@ -3458,6 +3573,8 @@ proc parse_stmt(i: Int): List {
 
 proc parse_program(file: String, tokens: [List]): [List] {
     parse_about[file] := [lexed_yields and names_generators(tokens), []]
+    parse_aliases[file] := {}
+    parse_types[file] := {}
     set_parse_state(file, tokens)
     parse_handlers := []
     alloc i := skip_newlines(0)
@@ -4052,23 +4169,76 @@ proc cc_enclosing_nested_key(name: String): Bool | String {
     return false
 }
 
-# Collect every non-`_` identifier [name, line] bound by a destructuring pattern.
+# Every name but `_` that a pattern, or a part of one, gives a value: [name, place].
 proc cc_collect_pattern_names(pat: List, out: [List]): [List] {
-    alloc items := pat[1]
-    alloc i := 0
-    alloc n := length(items)
-    loop i < n {
-        alloc item := items[i]
-        if item[0] == "id" {
-            if item[1] != "_" {
-                append(out, [item[1], item[2]])
-            }
-        } elif item[0] == "pattern" {
-            cc_collect_pattern_names(item, out)
-        }
-        i := i + 1
+    if pat[0] == "either" { cc_settle(pat) }
+    alloc kind := pat[0]
+    if kind == "pattern" or kind == "fields" {
+        for item in pat[1] { cc_collect_pattern_names(item, out) }
+    } elif kind == "rest" {
+        cc_collect_pattern_names(pat[1], out)
+    } elif kind == "field" {
+        cc_collect_pattern_names(pat[2], out)
+    } elif kind != "equals" and pat[1] != "_" {
+        append(out, [pat[1], pat[-1]])
     }
     return out
+}
+
+# `{at: zoo.Pet}` behind `case alloc` declares `at` if zoo.omg has a class, a type or an interface called Pet,
+# and else asks whether `at` is equal to zoo.Pet. From here on the node is "typed" or "equals".
+proc cc_settle(node: List) {
+    alloc [kind, name, file, value, place] := node
+    alloc alias := value[1][1]
+    alloc paths := []
+    if has_key(parse_aliases, file) and has_key(parse_aliases[file], alias) { paths := parse_aliases[file][alias] }
+    elif has_key(cc_file_imports, file) and has_key(cc_file_imports[file], alias) { paths := [cc_file_imports[file][alias]] }
+    alloc types := 0            # in how many of them it is one
+    for path in paths {
+        alloc module := cc_resolve_import_path(path, file)
+        if has_key(parse_types, module) == false and file_exists(module) and is_dir(module) == false { cc_many_trees[module] := cc_tree_of(module) }
+        if has_key(parse_types, module) and has_key(parse_types[module], value[2]) { types := types + 1 }
+    }
+    alloc text := alias + "." + value[2]
+    if types > 0 and types < length(paths) {
+        panic("SyntaxError: '" + text + "' is a type in one of the files that are called " + alias + " here. Write {" + name + " as " + name + ": " + text + "} or {" + name + " as " + text + "} on line " + line_in(place) + " in " + file)
+    }
+    list_truncate(node, 0)
+    if types > 0 {
+        cc_types_written := true
+        cc_typed_files[file] := true
+        for part in ["typed", name, [0, [value], false, false, text, value[3], false, file], place] { append(node, part) }
+    } else {
+        for part in ["equals", value, place] { append(node, part) }
+    }
+}
+
+# The values that a pattern compares with, which are expressions, and the types it asks for.
+proc cc_pattern_values(pat: List, out: [List]): [List] {
+    if pat[0] == "either" { cc_settle(pat) }
+    alloc kind := pat[0]
+    if kind == "equals" { append(out, pat[1]) }
+    elif kind == "pattern" or kind == "fields" { for item in pat[1] { cc_pattern_values(item, out) } }
+    elif kind == "rest" { cc_pattern_values(pat[1], out) }
+    elif kind == "field" { cc_pattern_values(pat[2], out) }
+    return out
+}
+proc cc_pattern_types(pat: List, out: [List]): [List] {
+    if pat[0] == "either" { cc_settle(pat) }
+    alloc kind := pat[0]
+    if kind == "typed" { append(out, pat[2]) }
+    elif kind == "pattern" or kind == "fields" { for item in pat[1] { cc_pattern_types(item, out) } }
+    elif kind == "rest" { cc_pattern_types(pat[1], out) }
+    elif kind == "field" { cc_pattern_types(pat[2], out) }
+    return out
+}
+
+# The pattern behind `case alloc`, or false.
+proc cc_case_pattern(arm: List): Bool | List {
+    if length(arm) < 4 { return false }
+    alloc test := arm[0][0]
+    if test[0] == "bin" and test[1] == "and" { test := test[2] }
+    return test[0] == "fits" ? test[2] : false
 }
 
 proc cc_next_tmp(): Int {
@@ -4185,6 +4355,7 @@ proc cc_collect_declared(node: List, acc: Dict): Dict {
         alloc ai := 0
         alloc an := length(arms)
         loop ai < an {
+            cc_collect_target_names(cc_case_pattern(arms[ai]), acc)
             cc_collect_declared(arms[ai][1], acc)
             ai := ai + 1
         }
@@ -4589,6 +4760,8 @@ proc cc_first_touch(node: List, name: String): Int {
             return 2
         }
         loop i < length(node[2]) and t == 0 {
+            alloc pattern := cc_case_pattern(node[2][i])
+            if pattern != false and cc_mentions(cc_pattern_values(pattern, []), name) == false and has_key(cc_collect_target_names(pattern, {}), name) { return 1 }
             if cc_mentions(node[2][i][0], name) {
                 return 2
             }
@@ -6846,74 +7019,18 @@ proc cc_emit_comp_name(name: String, holder: String, depth: Int, types: Bool | {
     cc_current_line := line
 }
 
-proc cc_emit_destr_comp_pattern(pat: List, tmp_var: String, depth: Int, types: Bool | {List}): Int {
-    alloc items := pat[1]
-    alloc expected := length(items)
-    alloc pushed := 0
-    cc_current_line := pat[2]
-    cc_emit(["LOAD", cc_resolve_load(tmp_var)])
-    cc_emit(["BUILTIN", ["type_of", 1]])
-    cc_emit(["PUSH_INT", 5])
-    cc_emit_simple("EQ")
-    alloc jf_type := cc_placeholder("JUMP_IF_FALSE")
-    alloc jok_type := cc_placeholder("JUMP")
-    cc_patch(jf_type, length(cc_code))
-    cc_emit(["PUSH_STR", "cannot destructure non-list value"])
-    cc_emit(["RAISE", EK_TYPE])
-    cc_patch(jok_type, length(cc_code))
-    cc_emit(["LOAD", cc_resolve_load(tmp_var)])
-    cc_emit(["BUILTIN", ["length", 1]])
-    cc_emit(["PUSH_INT", expected])
-    cc_emit_simple("EQ")
-    alloc jf_len := cc_placeholder("JUMP_IF_FALSE")
-    alloc jok_len := cc_placeholder("JUMP")
-    cc_patch(jf_len, length(cc_code))
-    cc_emit(["PUSH_STR", "destructuring length mismatch: expected " + expected])
-    cc_emit(["RAISE", EK_VALUE])
-    cc_patch(jok_len, length(cc_code))
-    alloc i := 0
-    loop i < expected {
-        alloc item := items[i]
-        if item[0] == "id" {
-            alloc name := item[1]
-            if name != "_" {
-                alloc p_tmp := "__lc_p_" + cc_next_tmp()
-                cc_current_line := item[2]
-                cc_emit(["LOAD", cc_resolve_load(tmp_var)])
-                cc_emit(["PUSH_INT", i])
-                cc_emit_simple("INDEX")
-                cc_declare_local(p_tmp)
-                cc_emit(["STORE_LOCAL", cc_resolve_store(p_tmp)])
-                cc_emit_comp_name(name, p_tmp, depth, types)
-                pushed := pushed + 1
-            }
-        } elif item[0] == "pattern" {
-            alloc sub_tmp := "__lc_d_" + cc_next_tmp()
-            cc_current_line := item[2]
-            cc_emit(["LOAD", cc_resolve_load(tmp_var)])
-            cc_emit(["PUSH_INT", i])
-            cc_emit_simple("INDEX")
-            cc_declare_local(sub_tmp)
-            cc_emit(["STORE_LOCAL", cc_resolve_store(sub_tmp)])
-            pushed := pushed + cc_emit_destr_comp_pattern(item, sub_tmp, depth, types)
-        }
-        i := i + 1
-    }
-    return pushed
-}
-
 proc cc_emit_comp_body(is_dict: Bool, elem_or_key: List, val_expr: Bool | List, cond_expr: Bool | List, res_name: String, var1: String | List, v1_tmp: String, var2, v2_tmp: String, types: Bool | Dict, line: Int) {
     alloc depth := length(cc_local_scopes) - 1
     alloc pushed := 0
     if cc_is_pattern(var1) {
-        pushed := pushed + cc_emit_destr_comp_pattern(var1, v1_tmp, depth, types)
+        pushed := pushed + cc_emit_destr_pattern(var1, v1_tmp, "comp", depth, types)
     } else {
         cc_emit_comp_name(var1, v1_tmp, depth, types)
         pushed := pushed + 1
     }
     if var2 != false {
         if cc_is_pattern(var2) {
-            pushed := pushed + cc_emit_destr_comp_pattern(var2, v2_tmp, depth, types)
+            pushed := pushed + cc_emit_destr_pattern(var2, v2_tmp, "comp", depth, types)
         } else {
             cc_emit_comp_name(var2, v2_tmp, depth, types)
             pushed := pushed + 1
@@ -8723,6 +8840,7 @@ proc cc_count_top_decls(node: List, counts: {Int}): Bool {
         alloc ai := 0
         alloc an := length(arms)
         loop ai < an {
+            cc_count_target_decls(cc_case_pattern(arms[ai]), counts)
             cc_count_top_decls(arms[ai][1], counts)
             ai := ai + 1
         }
@@ -9992,69 +10110,161 @@ proc cc_load_module(path: String, resolved: String, line: Int) {
     cc_loading := cc_loading[0:top]
 }
 
-proc cc_emit_destr_pattern(pat: List, tmp_var: String, is_decl: Bool) {
+# Where in `[a, *b, c]` is the `*`? -1 if there is none.
+proc cc_rest_at(pat: List): Int {
+    if pat[0] == "pattern" { for i, item in pat[1] { if item[0] == "rest" { return i } } }
+    return -1
+}
+
+# What makes part `i` of a value that is on the stack.
+proc cc_part_of(pat: List, i: Int): [List | String] {
+    alloc item := pat[1][i]
+    if item[0] == "field" { return [["ATTR", item[1]]] }
+    alloc behind := i - length(pat[1])          # counted from the end, as -1
+    if item[0] == "rest" { return [["PUSH_INT", i], behind == -1 ? "PUSH_NONE" : ["PUSH_INT", behind + 1], "SLICE"] }
+    alloc rest := cc_rest_at(pat)
+    return [["PUSH_INT", rest >= 0 and i > rest ? behind : i], "INDEX"]
+}
+
+proc cc_emit_part(held: String, steps: [List | String]) {
+    cc_emit(["LOAD", cc_resolve_load(held)])
+    for step in steps { if type_of(step) == 4 { cc_emit_simple(step) } else { cc_emit(step) } }
+}
+
+# What `alloc {split, join} := str` takes from str, as if it were written `str.split`. That is known
+# before the program runs when str is a module.
+proc cc_fields_of(stmt: List): [List] {
+    if stmt[1][0] != "fields" or stmt[2][0] != "id" { return [] }
+    return [["dot", stmt[2], field[1], field[-1]] for field in stmt[1][1]]
+}
+
+# The item in `*item` or `key as item`.
+proc cc_pattern_item(item: List): List {
+    return item[0] == "field" ? item[2] : item[0] == "rest" ? item[1] : item
+}
+
+# Gives the names of a pattern what is in the variable `held`. `how` is "alloc" or "assign", or
+# "comp" for those of a comprehension: then it gives how many there are.
+proc cc_emit_destr_pattern(pat: List, held: String, how: String, depth: Int, types: Bool | {List}): Int {
     alloc items := pat[1]
-    alloc expected := length(items)
-    cc_current_line := pat[2]
-    cc_emit(["LOAD", cc_resolve_load(tmp_var)])
-    cc_emit(["BUILTIN", ["type_of", 1]])
-    cc_emit(["PUSH_INT", 5])
-    cc_emit_simple("EQ")
-    alloc jf_type := cc_placeholder("JUMP_IF_FALSE")
-    alloc jok_type := cc_placeholder("JUMP")
-    cc_patch(jf_type, length(cc_code))
-    cc_emit(["PUSH_STR", "cannot destructure non-list value"])
-    cc_emit(["RAISE", EK_TYPE])
-    cc_patch(jok_type, length(cc_code))
-    cc_emit(["LOAD", cc_resolve_load(tmp_var)])
-    cc_emit(["BUILTIN", ["length", 1]])
-    cc_emit(["PUSH_INT", expected])
-    cc_emit_simple("EQ")
-    alloc jf_len := cc_placeholder("JUMP_IF_FALSE")
-    alloc jok_len := cc_placeholder("JUMP")
-    cc_patch(jf_len, length(cc_code))
-    cc_emit(["PUSH_STR", "destructuring length mismatch: expected " + expected])
-    cc_emit(["RAISE", EK_VALUE])
-    cc_patch(jok_len, length(cc_code))
-    alloc i := 0
-    loop i < expected {
-        alloc item := items[i]
-        if item[0] == "id" {
-            alloc name := item[1]
-            if name != "_" {
-                cc_current_line := item[2]
-                cc_emit(["LOAD", cc_resolve_load(tmp_var)])
-                cc_emit(["PUSH_INT", i])
-                cc_emit_simple("INDEX")
-                if is_decl {
-                    cc_emit_expect_for(name, false)
-                    cc_declare_local(name)
-                    cc_emit(["STORE_LOCAL", cc_resolve_store(name)])
-                } else {
-                    alloc comp_tmp := cc_lookup_comp_var(name)
-                    if comp_tmp != false {
-                        cc_emit_expect_for(name, false)
-                        cc_emit(["STORE", cc_resolve_store(comp_tmp)])
-                    } else {
-                        if cc_in_function_scope(name) == false {
-                            cc_check_declared(name, "STORE")
-                        }
-                        cc_emit_expect_for(name, false)
-                        cc_emit(["STORE", cc_resolve_store(name)])
-                    }
-                }
-            }
-        } elif item[0] == "pattern" {
-            alloc sub_tmp := "__destr_" + cc_next_tmp()
-            cc_current_line := item[2]
-            cc_emit(["LOAD", cc_resolve_load(tmp_var)])
-            cc_emit(["PUSH_INT", i])
-            cc_emit_simple("INDEX")
-            cc_declare_local(sub_tmp)
-            cc_emit(["STORE_LOCAL", cc_resolve_store(sub_tmp)])
-            cc_emit_destr_pattern(item, sub_tmp, is_decl)
+    alloc rest := cc_rest_at(pat)
+    alloc pushed := 0
+    if pat[0] == "pattern" {
+        alloc expected := rest < 0 ? length(items) : length(items) - 1
+        cc_current_line := pat[2]
+        cc_emit_part(held, [["BUILTIN", ["type_of", 1]], ["PUSH_INT", 5], "EQ"])
+        alloc jf_type := cc_placeholder("JUMP_IF_FALSE")
+        alloc jok_type := cc_placeholder("JUMP")
+        cc_patch(jf_type, length(cc_code))
+        cc_emit(["PUSH_STR", "cannot destructure non-list value"])
+        cc_emit(["RAISE", EK_TYPE])
+        cc_patch(jok_type, length(cc_code))
+        cc_emit_part(held, [["BUILTIN", ["length", 1]], ["PUSH_INT", expected], rest < 0 ? "EQ" : "GE"])
+        alloc jf_len := cc_placeholder("JUMP_IF_FALSE")
+        alloc jok_len := cc_placeholder("JUMP")
+        cc_patch(jf_len, length(cc_code))
+        cc_emit(["PUSH_STR", "destructuring length mismatch: expected " + (rest < 0 ? "" : "at least ") + expected])
+        cc_emit(["RAISE", EK_VALUE])
+        cc_patch(jok_len, length(cc_code))
+    }
+    for i, whole in items {
+        alloc item := cc_pattern_item(whole)
+        alloc name := item[1]
+        cc_current_line := whole[-1]
+        if item[0] == "pattern" or item[0] == "fields" {
+            alloc sub := (how == "comp" ? "__lc_d_" : "__destr_") + cc_next_tmp()
+            cc_emit_part(held, cc_part_of(pat, i))
+            cc_declare_local(sub)
+            cc_emit(["STORE_LOCAL", cc_resolve_store(sub)])
+            pushed := pushed + cc_emit_destr_pattern(item, sub, how, depth, types)
+            continue
         }
-        i := i + 1
+        if name == "_" {
+            # A field has to be there all the same.
+            if whole[0] == "field" {
+                cc_emit_part(held, cc_part_of(pat, i))
+                cc_emit_simple("POP")
+            }
+            continue
+        }
+        if how == "comp" {
+            alloc p_tmp := "__lc_p_" + cc_next_tmp()
+            cc_emit_part(held, cc_part_of(pat, i))
+            cc_current_line := item[2]
+            cc_declare_local(p_tmp)
+            cc_emit(["STORE_LOCAL", cc_resolve_store(p_tmp)])
+            cc_emit_comp_name(name, p_tmp, depth, types)
+            pushed := pushed + 1
+            continue
+        }
+        cc_emit_part(held, cc_part_of(pat, i))
+        cc_current_line := item[2]
+        if how == "alloc" {
+            cc_emit_expect_for(name, false)
+            cc_declare_local(name)
+            cc_emit(["STORE_LOCAL", cc_resolve_store(name)])
+            continue
+        }
+        alloc comp_tmp := cc_lookup_comp_var(name)
+        if comp_tmp == false and cc_in_function_scope(name) == false { cc_check_declared(name, "STORE") }
+        cc_emit_expect_for(name, false)
+        cc_emit(["STORE", cc_resolve_store(comp_tmp != false ? comp_tmp : name)])
+    }
+    return pushed
+}
+
+# Does the part of the variable `held` that `steps` make fit this item of a pattern? What it tests
+# leaves through the jumps in `misses`. Names get nothing yet: what they are to get goes into `gets`,
+# as [name, held, steps, place].
+proc cc_emit_tests(item: List, held: String, steps: [List | String], misses: [Int], gets: [List]) {
+    if item[0] == "either" { cc_settle(item) }
+    alloc kind := item[0]
+    alloc place := item[-1]
+    if kind == "equals" {
+        cc_current_line := place
+        cc_emit_part(held, steps)
+        compile_expr(item[1])
+        cc_current_line := place
+        cc_emit(["EQ", cc_asks and item[1][0] != "none"])
+        append(misses, cc_placeholder("JUMP_IF_FALSE"))
+        return none
+    }
+    if kind == "id" or kind == "typed" {
+        if kind == "typed" {
+            cc_check_type(item[2])
+            cc_check_type_names(item[2])
+            if item[2][0] != TY_ANY {
+                cc_current_line := place
+                cc_emit_part(held, steps)
+                cc_emit_fits(item[2], item[2][5])
+                append(misses, cc_placeholder("JUMP_IF_FALSE"))
+            }
+        }
+        if item[1] != "_" { append(gets, [item[1], held, steps, place]) }
+        return none
+    }
+    cc_current_line := place
+    if length(steps) > 0 {
+        cc_emit_part(held, steps)
+        held := "__match_" + cc_next_tmp()
+        cc_declare_local(held)
+        cc_emit(["STORE_LOCAL", cc_resolve_store(held)])
+    }
+    cc_emit_part(held, [["BUILTIN", ["type_of", 1]], ["PUSH_INT", kind == "fields" ? 6 : 5], "EQ"])
+    append(misses, cc_placeholder("JUMP_IF_FALSE"))
+    if kind == "pattern" {
+        alloc rest := cc_rest_at(item)
+        alloc n := length(item[1])
+        cc_emit_part(held, [["BUILTIN", ["length", 1]], ["PUSH_INT", rest < 0 ? n : n - 1], rest < 0 ? "EQ" : "GE"])
+        append(misses, cc_placeholder("JUMP_IF_FALSE"))
+    }
+    for i, part in item[1] {
+        if part[0] == "field" {
+            cc_current_line := part[-1]
+            cc_emit_part(held, [["PUSH_STR", part[1]], ["BUILTIN", ["has_key", 2]]])
+            append(misses, cc_placeholder("JUMP_IF_FALSE"))
+        }
+        cc_emit_tests(cc_pattern_item(part), held, cc_part_of(item, i), misses, gets)
     }
 }
 
@@ -10064,7 +10274,7 @@ proc cc_emit_for_bind(stmt: List, target: String | List, line: Int) {
         cc_current_line := line
         cc_declare_local(dtmp)
         cc_emit(["STORE_LOCAL", cc_resolve_store(dtmp)])
-        cc_emit_destr_pattern(target, dtmp, true)
+        cc_emit_destr_pattern(target, dtmp, "alloc", 0, false)
     } else {
         cc_emit_expect_in(stmt, target, false)
         cc_declare_local(target)
@@ -10302,17 +10512,25 @@ proc cc_compile_is(node: List, line: Int) {
         cc_emit(["PUSH_INT", 1024])
         compile_expr(node)
     } else {
-        cc_current_line := line
-        alloc kinds := type[0] & TY_LIST != 0 ? type[0] & ~TY_BYTES : type[0]
-        if length(type[1]) == 0 and cc_one_kind(kinds) >= 0 {
-            cc_emit(["BUILTIN", ["type_of", 1]])
-            cc_emit(["PUSH_INT", cc_one_kind(kinds)])
-            cc_emit_simple("EQ")
-            return none
-        }
-        cc_emit(["PUSH_INT", kinds])
-        if length(type[1]) == 0 { cc_emit_simple("PUSH_NONE") } else { cc_push_classes(type[1]) }
+        return cc_emit_fits(type, line)
     }
+    cc_current_line := line
+    cc_emit(["BUILTIN", ["_omg_fits", 3]])
+}
+
+# Does what is on the stack fit this type?
+proc cc_emit_fits(type: List, line: Int) {
+    type := cc_opened(type)
+    cc_current_line := line
+    alloc kinds := type[0] & TY_LIST != 0 ? type[0] & ~TY_BYTES : type[0]
+    if length(type[1]) == 0 and cc_one_kind(kinds) >= 0 {
+        cc_emit(["BUILTIN", ["type_of", 1]])
+        cc_emit(["PUSH_INT", cc_one_kind(kinds)])
+        cc_emit_simple("EQ")
+        return none
+    }
+    cc_emit(["PUSH_INT", kinds])
+    if length(type[1]) == 0 { cc_emit_simple("PUSH_NONE") } else { cc_push_classes(type[1]) }
     cc_current_line := line
     cc_emit(["BUILTIN", ["_omg_fits", 3]])
 }
@@ -11117,7 +11335,22 @@ proc cc_compile_match(stmt: List): Bool {
         alloc tests := arm[0]
         alloc place := arm[length(arm) - 1]
         alloc hits := []
-        alloc next := 0
+        alloc misses := []
+        alloc pattern := cc_case_pattern(arm)
+        if pattern != false {
+            alloc gets := []
+            cc_emit_tests(pattern, held, [], misses, gets)
+            for [name, of, steps, at] in gets {
+                cc_current_line := at
+                cc_emit_part(of, steps)
+                cc_emit_expect_for(name, false)
+                cc_declare_once(name, at)
+                cc_declare_local(name)
+                cc_emit(["STORE_LOCAL", cc_resolve_store(name)])
+            }
+            # The condition.
+            tests := tests[0][0] == "bin" ? [tests[0][3]] : []
+        }
         for i, test in tests {
             cc_current_line := place
             if length(arm) > 3 {
@@ -11130,16 +11363,16 @@ proc cc_compile_match(stmt: List): Bool {
                 cc_current_line := place
                 cc_emit(["EQ", cc_asks and test[0] != "none"])
             }
-            next := cc_placeholder("JUMP_IF_FALSE")
+            alloc next := cc_placeholder("JUMP_IF_FALSE")
             if i + 1 < length(tests) {
                 append(hits, cc_placeholder("JUMP"))
                 cc_patch(next, length(cc_code))
-            }
+            } else { append(misses, next) }
         }
         for hit in hits { cc_patch(hit, length(cc_code)) }
         compile_block_node(arm[1])
         append(end_jumps, cc_placeholder("JUMP"))
-        cc_patch(next, length(cc_code))
+        for miss in misses { cc_patch(miss, length(cc_code)) }
     }
     if stmt[3] != false { compile_block_node(stmt[3]) }
     for jump in end_jumps { cc_patch(jump, length(cc_code)) }
@@ -11224,11 +11457,12 @@ proc compile_stmt(stmt: List): Bool {
     if kind == "destr_decl" {
         for bound in cc_collect_pattern_names(stmt[1], []) { cc_declare_once(bound[0], bound[1], true) }
         alloc dtmp := "__destr_" + cc_next_tmp()
+        for field in cc_fields_of(stmt) { cc_check_member(field) }
         compile_expr(stmt[2])
         cc_current_line := stmt[3]
         cc_declare_local(dtmp)
         cc_emit(["STORE_LOCAL", cc_resolve_store(dtmp)])
-        cc_emit_destr_pattern(stmt[1], dtmp, true)
+        cc_emit_destr_pattern(stmt[1], dtmp, "alloc", 0, false)
         return false
     }
     if kind == "destr_assign" {
@@ -11237,7 +11471,7 @@ proc compile_stmt(stmt: List): Bool {
         cc_current_line := stmt[3]
         cc_declare_local(dtmp2)
         cc_emit(["STORE_LOCAL", cc_resolve_store(dtmp2)])
-        cc_emit_destr_pattern(stmt[1], dtmp2, false)
+        cc_emit_destr_pattern(stmt[1], dtmp2, "assign", 0, false)
         return false
     }
     if kind == "assign" {
@@ -13804,6 +14038,30 @@ proc cc_fields_set(node, out: {Bool}) {
     for part in node { cc_fields_set(part, out) }
 }
 
+# Is there a pattern `{name}` in it?
+proc cc_has_fields(node): Bool {
+    if type_of(node) != 5 or length(node) == 0 { return false }
+    if node[0] == "fields" and length(node) == 3 and type_of(node[1]) == 5 { return true }
+    for part in node { if cc_has_fields(part) { return true } }
+    return false
+}
+
+# Does a `case` compare with a list, a dict or a call in which `name` stands? Then it says which of
+# them, else "".
+proc cc_case_with(node, name: String): String {
+    if type_of(node) != 5 or length(node) == 0 { return "" }
+    if node[0] == "match" and length(node) == 5 {
+        for arm in node[2] {
+            for value in arm[0] { if value[0] in ["list", "dict", "call"] and cc_mentions(value, name) { return value[0] } }
+        }
+    }
+    for part in node {
+        alloc found := cc_case_with(part, name)
+        if found != "" { return found }
+    }
+    return ""
+}
+
 # What to say about a name that nothing declares: " (did you mean 'x'?)" or the like, or "".
 # `there` are the names that can be seen, `inside` is the class whose method it is in, or
 # false, and `tree` the statements of the file.
@@ -13815,7 +14073,11 @@ proc cc_hint_for(name: String, how: String, there: [Dict], inside: Bool | List, 
     if how == "TYPE" {
         alloc type := cc_nearest(name, [dict_keys(TYPE_KINDS)])
         if type != "" { return " (did you mean '" + type + "'?)" }
+        if str_find("abcdefghijklmnopqrstuvwxyz", name[0]) >= 0 and cc_has_fields(tree) { return " (a type stands behind ':'; a field gets another name with 'as', as in {name as " + name + "})" }
     }
+    alloc in_case := how == "TYPE" ? "" : cc_case_with(tree, name)
+    if in_case == "call" { return " (an object is taken apart by its fields, 'case alloc {x, y}', and 'case is Point' asks for its class)" }
+    if in_case != "" { return " (names that get the parts of a value stand behind 'case alloc': 'case alloc [first, *rest] { ... }')" }
     if how != "TYPE" and name in cc_builtins { return " (that is a builtin; a variable of this name is made with alloc " + name + " := ...)" }
     alloc members := inside == false ? {} : cc_members_of(inside)
     if has_key(members, name) { return " (did you mean 'self." + name + "'?)" }
@@ -14215,6 +14477,12 @@ proc chk_expr(node: List): Bool {
         return false
     }
     if kind == "named" { return chk_expr(node[2]) }
+    if kind == "fits" {
+        for value in cc_pattern_values(node[2], []) { chk_expr(value) }
+        for type in cc_pattern_types(node[2], []) { chk_type(type) }
+        for name in cc_collect_pattern_names(node[2], []) { chk_declare(name[0]) }
+        return false
+    }
     if kind == "dot" {
         alloc target := node[1]
         alloc member := node[2]
@@ -14407,6 +14675,7 @@ proc chk_stmt(stmt: List): Bool {
     }
     if kind == "destr_decl" {
         chk_expr(stmt[2])
+        for field in cc_fields_of(stmt) { chk_expr(field) }
         chk_name_types(types_in(stmt, 3))
         alloc pnames := cc_collect_pattern_names(stmt[1], [])
         alloc pi := 0

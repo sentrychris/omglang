@@ -1,6 +1,6 @@
 # 87. `case` can test and take apart, and a file can declare enums
 
-2026-12-30. Accepted. Built: tests and conditions, the first of the three steps at the end.
+2026-12-30. Accepted. Built: tests and conditions, and patterns, the first two of the three steps at the end.
 
 ## Context
 
@@ -47,7 +47,8 @@ emit [name for {name} in players]
 - **`*rest`** takes the items that the others leave, as a new list, which may be empty. One in each `[ ]`, at any place. `*_` takes them and keeps nothing.
 - These work wherever a pattern does: `alloc`, `:=` for variables that are there (`[a, *b] := xs`), `for` and comprehensions. A statement cannot begin
   with `{`, so `{a, b} := x` for variables that are there stays an error.
-- As ever, the value is worked out once, and no name gets a value when one of the parts does not fit.
+- As ever, the value is worked out once, before the first name gets one. The parts are gone through from left to right, so what is in front of a part that does not fit has got its value,
+  as it is with `[a, [b]] := [1, 2]` today.
 
 ### 3. `case alloc` tests with a pattern
 
@@ -64,11 +65,13 @@ match message {
   or declares it, the trap of Python and Rust.
 - A pattern fits when each part does: a list with that many items, a dict that has those keys, a value of that type.
   What does not fit is no error here, the next case is tried.
+- `n: Int` asks here whether the value fits the type. The variable has none then, so that two cases can give one name to an Int and to a String.
 - **A number, a text, `true`, `false`, `none` or a name with a dot (`Color.RED`)** in the place of a name has to be equal to what stands there:
-  `["move", x]`, `{kind: "circle"}`, `{state: Color.RED}`. `{at: zoo.Pet}` is a type, as `zoo.Pet` is one. Only in `case`:
+  `["move", x]`, `{kind: "circle"}`, `{state: Color.RED}`. `{at: zoo.Pet}` is a type if the file behind `zoo` has a class or a type of this name, which the
+  compiler knows, and else a value. Only in `case`:
   an `alloc` alone tests nothing, so it is a SyntaxError there.
 - A case has one pattern. Two would have to declare the same names, and what is common to both is better said with `if`.
-- The names belong to the block around, as those of any `alloc`. They have their values as soon as the pattern fits, before the condition is asked.
+- The names belong to the block around, as those of any `alloc`. All of them get their values when the whole pattern fits, before the condition is asked.
 
 ### 4. `enum`
 

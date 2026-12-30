@@ -62,7 +62,7 @@ emit [a, b]                     # [[1, 2], [1]]
 ```
 
 **[statements.pattern]** `alloc [a, b] := e` and `[a, b] := e` take a List apart: one name for each item, and patterns in patterns. `e` is worked out once and wholly before the first name gets a value. What is no List is a TypeError, and
-a List with more or fewer items a ValueError. `_` takes nothing.
+a List with more or fewer items a ValueError. `_` takes nothing. The parts are gone through from left to right, so when one of them is an error, the names in front of it have got their values.
 
 ```omg
 ;;;omg
@@ -70,6 +70,30 @@ alloc [a, [b, _]] := [1, [2, 3]]
 [a, b] := [b, a]
 emit [a, b]                     # [2, 1]
 [a, b] := [1, 2, 3]             # ValueError
+```
+
+**[statements.pattern-rest]** One name in the `[ ]` of a pattern, at any place, can have a `*` in front of it. It gets a new List of the items that the others leave, which may be none. A List that has not enough for the others is a ValueError.
+
+```omg
+;;;omg
+alloc [first, *rest] := [1, 2, 3]
+alloc [*init, [x, *_], last] := [[4, 5], 6]
+emit [first, rest, init, x, last]       # [1, [2, 3], [], 4, 6]
+[first, last, *rest] := [1]     # ValueError
+```
+
+**[statements.pattern-fields]** `{name}` in the place of a name gives `name` what `e.name` gives, of a Dict, an object, a class or a module, with the errors that this has: a KeyError if there is no such field, a TypeError if `e` has no fields.
+What `e` has besides does not matter. `{key as other}` gives it to another name or to a pattern, and there the key may also be a word of the language or a text. A statement cannot begin with `{`, so fields are given to names that are there already only within `[ ]`.
+
+```omg
+;;;omg
+import "std/math" as math
+alloc person := {name: "Ada", "born in": 1815, address: {city: "London", zip: "W1"}}
+alloc {name, "born in" as born, address as {city}} := person
+alloc {gcd} := math
+emit [name, born, city, gcd(12, 18)]    # ["Ada", 1815, "London", 6]
+for {name as key, on} in [{name: "a", on: true}] { emit [key, on] }     # ["a", true]
+alloc {phone} := person         # KeyError
 ```
 
 ## Showing and testing
@@ -169,6 +193,71 @@ proc sign(x, strict) {
 emit [sign(0, true), sign(0, false), sign(-3, true)]    # ["zero", "plus", "minus"]
 ```
 
+**[statements.case-pattern]** `case alloc p { }` asks whether the value of the `match` fits the pattern `p`. It fits
+
+- a name, whatever it is, and `n: T` if it [fits the type](08-types.md);
+- `[ ]` if it is a List with as many items, or with a `*` at least as many as the others, and each of them fits its part;
+- `{ }` if it is a Dict, an object, a class or a module that has each of the fields, and each of them fits its part;
+- a number, a text, `true`, `false`, `none` and a name with a dot, such as `limits.MOST`, if it is equal to that. These can stand for an item, behind `as`, and behind the key of a field: `{kind: "circle"}`.
+
+What does not fit is no error, the next `case` is tried then. A case has one pattern and nothing beside it but `if` and a condition.
+
+```omg
+;;;omg
+proc told(m) {
+    match m {
+        case alloc ["move", dx: Int, dy: Int] { return f"by {dx} and {dy}" }
+        case alloc [command, *more] if length(more) > 0 { return f"{command} with {length(more)}" }
+        case alloc {error as {code: 404, text}} { return text }
+        case alloc {error} { return f"error {error}" }
+        case alloc n: Int | Float { return n + 1 }
+    }
+}
+emit [told(["move", 1, 2]), told(["move", "a", 2]), told(["stop"])]     # ["by 1 and 2", "move with 2", none]
+emit [told({error: {code: 404, text: "not there"}}), told({error: 5, at: 1}), told(7)]     # ["not there", "error 5", 8]
+```
+
+**[statements.case-names]** The names of such a pattern are declared in the block around the `match`, as `alloc` does it, and have no type: a type behind them is only asked for. All of them get their values when the whole pattern fits, and before the condition is worked out.
+
+```omg
+;;;omg
+proc last(m) {
+    match m {
+        case alloc [a, 5] { return a }
+        case alloc {a: Int} if a > 9 { return -a }
+        else { return a }
+    }
+}
+emit [last([1, 5]), last({a: 10}), last({a: 3})]        # [1, -10, 3]
+```
+
+**[statements.case-type]** Behind the key of a field a name with a dot is a type if the file that is imported by the name in front of it has a class or a type of the other name, and else a value. `{at: zoo.Pet}` declares `at`, `{level: log.WARN}` compares.
+
+<!-- file: zoo.omg -->
+```omg
+;;;omg
+class Pet { proc init(name) { self.name := name } }
+alloc HOME := "a cage"
+```
+
+```omg
+;;;omg
+import "zoo.omg" as zoo
+for x in [{at: zoo.Pet("Rex")}, {at: "a cage"}, {at: 1}] {
+    match x {
+        case alloc {at: zoo.HOME} { emit "at home" }
+        case alloc {at: zoo.Pet} { emit at.name }
+        else { emit "nobody" }
+    }
+}
+```
+
+```output
+Rex
+at home
+nobody
+```
+
 ## Loops
 
 **[statements.loop]** `loop c { }` works out `c` and carries out the block as long as it counts as true.
@@ -201,7 +290,7 @@ one
 two
 ```
 
-**[statements.for-two]** `for i, x in y { }` has the place, from 0, and the item, and for a Dict the key and the value. For each of the names a pattern may stand, as in [statements.pattern].
+**[statements.for-two]** `for i, x in y { }` has the place, from 0, and the item, and for a Dict the key and the value. For each of the names a pattern may stand, as in [statements.pattern], [statements.pattern-rest] and [statements.pattern-fields].
 
 ```omg
 ;;;omg

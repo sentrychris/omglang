@@ -67,6 +67,16 @@ wildcards):
 alloc [first, _, last] := [10, 20, 30]
 [first, last] := [last, first]      # simultaneous swap without a temp
 alloc [head, [mid, _]] := [1, [2, 3]]
+alloc [lead, *others] := [1, 2, 3]  # others is [2, 3]
+```
+
+`{ }` takes fields by their names, of a dict, an object or a module, and leaves the others alone.
+`as` gives one another name or takes it apart further:
+
+```omg
+alloc person := {name: "Ada", born: 1815, address: {city: "London"}}
+alloc {name, born as year, address as {city}} := person
+emit f"{name}, {city}, {year}"      # Ada, London, 1815
 ```
 
 This catches typos. Without `alloc`, a misspelled name like `cont` instead
@@ -142,6 +152,12 @@ match status {                     # structural `==` dispatch; subject evaluated
     else { emit "other" }
 }
 
+match {kind: "circle", radius: 2} {     # `case alloc` asks how a value is made, and names its parts
+    case alloc {kind: "circle", radius} if radius > 0 { emit radius * radius * 3.14 }
+    case alloc {kind: "box", size as [w, h]} { emit w * h }
+    case alloc text: String { emit text }
+}
+
 loop x < 100 {
     x += 1
     if x % 2 == 0 { continue }     # back to the test
@@ -164,7 +180,7 @@ for k, v in {a: 1, b: 2} {         # (key, value) on dicts, in insertion order
     emit f"{k}={v}"
 }
 
-for [a, b] in [[1, 2], [3, 4]] {   # destructuring in `for` (nested patterns & `_` ok)
+for [a, b] in [[1, 2], [3, 4]] {   # patterns in `for`, also `{name, age}`
     emit a + b
 }
 
@@ -176,7 +192,10 @@ and newlines are allowed before `elif`, `else`, `except`, and `finally`.
 `match` tests comma-separated `case` expressions left-to-right with `==`
 and runs the optional `else` arm if none match. A comparison without its left side
 (`case < 0`, `case in 1..=9`, `case not in known`, `case is Circle`) asks the value of the
-`match`, and behind all of them can stand `if` and a condition. `for x in xs` evaluates
+`match`, and behind all of them can stand `if` and a condition. `case alloc PATTERN` runs when the
+value fits: a list with as many items, a dict or an object that has these fields, values of these types
+(`n: Int`), and what is written there as a number, a text or a dotted name has to be equal. Only
+there a `case` declares names. `for x in xs` evaluates
 `xs` once; ranges `a..b` and `a..=b` iterate directly without allocating
 a list, dicts iterate in insertion order, and destructuring patterns work
 in both 1-variable (`for [a, b] in pairs`) and 2-variable
