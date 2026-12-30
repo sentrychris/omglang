@@ -136,6 +136,7 @@ charset.encode("5 €", "latin1")                        # ValueError
 ```
 
 The Japanese sets have `〜`, `−`, `¢` and four other signs only once where Unicode has two that look alike: both are written.
+Of Big5 the characters that Hong Kong added are read, and only those that browsers write are written.
 
 | Option | Usually | What it says |
 | --- | --- | --- |

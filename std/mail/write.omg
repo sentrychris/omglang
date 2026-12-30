@@ -1,0 +1,528 @@
+;;;omg
+
+# std/mail/write.omg: a part of std/mail, nothing is promised about it.
+#
+# Mails as they are sent: ASCII, with lines that end in CR LF and that are short enough for every server on the way.
+
+import "../fetch/names.omg" as names
+import "../str.omg" as str
+import "../charset/sets.omg" as sets
+import "read.omg" as read
+
+alloc LINE := 76
+alloc SIXTY := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+alloc HEX := "0123456789ABCDEF"
+alloc WHO := "mail.stringify"
+
+proc is_ascii(text: String): Bool {
+    for c in string_bytes(text) { if c > 126 or c < 32 { return false } }
+    return true
+}
+
+# Something from outside in an error: one line, and not all of it when it is long.
+proc shown(text: String): String {
+    text := one_line(text)
+    return f"'{length(text) > 60 ? text[:60] + "..." : text}'"
+}
+
+# === Bytes as letters =======================================================================
+
+# In base64, in lines of 76 letters, or in one line when `lines` is false.
+proc base64(b: Bytes, lines: Bool): Bytes {
+    alloc n: Int := length(b)
+    alloc full: Int := (n + 2) // 3 * 4
+    alloc out: Bytes := bytes_repeat(61, lines ? full + (full + LINE - 1) // LINE * 2 : full)
+    alloc table: Bytes := string_bytes(SIXTY)
+    alloc i: Int := 0
+    alloc o: Int := 0
+    alloc in_line: Int := 0
+    loop i < n {
+        alloc x: Int := b[i] << 16
+        if i + 1 < n { x := x | b[i + 1] << 8 }
+        if i + 2 < n { x := x | b[i + 2] }
+        out[o] := table[x >> 18]
+        out[o + 1] := table[x >> 12 & 63]
+        if i + 1 < n { out[o + 2] := table[x >> 6 & 63] }
+        if i + 2 < n { out[o + 3] := table[x & 63] }
+        i += 3
+        o += 4
+        in_line += 4
+        if lines and (in_line == LINE or i >= n) {
+            out[o] := 13
+            out[o + 1] := 10
+            o += 2
+            in_line := 0
+        }
+    }
+    return out
+}
+
+# In quoted-printable. `b` has lines that end in LF, the answer such that end in CR LF.
+proc quoted(b: Bytes): Bytes {
+    alloc n: Int := length(b)
+    # three letters for each byte, and three more for every 73 of them
+    alloc out: Bytes := bytes_repeat(0, n * 3 + n * 3 // 73 * 3 + 16)
+    alloc hex: Bytes := string_bytes(HEX)
+    alloc o: Int := 0
+    alloc col: Int := 0
+    alloc i: Int := 0
+    loop i < n {
+        alloc c: Int := b[i]
+        if c == 10 {
+            out[o] := 13
+            out[o + 1] := 10
+            o += 2
+            col := 0
+            i += 1
+            continue
+        }
+        alloc last: Bool := i + 1 >= n or b[i + 1] == 10
+        alloc as_is: Bool := c >= 33 and c <= 126 and c != 61 or (c == 32 or c == 9) and not last
+        # "From " begins the next mail in old files of mails, and a single dot ends it on the way
+        if col == 0 and as_is and (c == 46 or c == 70 and is_from(b, i)) { as_is := false }
+        # room for the = at the end of a line that goes on
+        alloc wide: Int := as_is ? 1 : 3
+        if col + wide > (last ? 76 : 75) {
+            out[o] := 61
+            out[o + 1] := 13
+            out[o + 2] := 10
+            o += 3
+            col := 0
+            continue
+        }
+        if as_is {
+            out[o] := c
+            o += 1
+        } else {
+            out[o] := 61
+            out[o + 1] := hex[c >> 4]
+            out[o + 2] := hex[c & 15]
+            o += 3
+        }
+        col += wide
+        i += 1
+    }
+    list_truncate(out, o)
+    return out
+}
+
+proc is_from(b: Bytes, i: Int): Bool { return i + 4 < length(b) and b[i] == 70 and b[i + 1] == 114 and b[i + 2] == 111 and b[i + 3] == 109 and b[i + 4] == 32 }
+
+# === Headers ================================================================================
+
+# A text in a header: without line ends, which would begin another header.
+proc one_line(text: String): String {
+    alloc out := []
+    for c in text { append(out, ascii(c) < 32 or ascii(c) == 127 ? " " : c) }
+    return str.trim(list_join(out, ""))
+}
+
+# Characters that belong to the one before them: accents, joiners, colours of skin.
+proc goes_on(c: Int): Bool {
+    return c >= 0x300 and c <= 0x36F or c == 0x200D or c >= 0xFE00 and c <= 0xFE0F or c >= 0x1F3FB and c <= 0x1F3FF or c >= 0x20D0 and c <= 0x20FF
+}
+
+# The words of RFC 2047 for a text that is not ASCII.
+proc coded(text: String): [String] {
+    alloc words := []
+    alloc held := to_bytes([])
+    alloc after := false                 # was the last character one that joins?
+    proc done() {
+        append(words, "=?UTF-8?B?" + bytes_to_string(base64(held, false)) + "?=")
+        held := to_bytes([])
+    }
+    for c in text {
+        alloc b := string_bytes(c)
+        # 45 bytes are 60 letters, and "=?UTF-8?B?" with "?=" 12 more
+        if length(held) + length(b) > 45 or length(held) > 30 and not after and not goes_on(ascii(c)) { done() }
+        for x in b { append(held, x) }
+        after := ascii(c) == 0x200D
+    }
+    if length(held) > 0 { done() }
+    return words
+}
+
+# The pieces of a text, between which a line may end.
+proc pieces(text: String): [String] {
+    alloc t := one_line(text)
+    # what looks like such a word has to become one, or it would be read as one
+    if not is_ascii(t) or str_find(t, "=?") >= 0 { return coded(t) }
+    alloc words := []
+    for w in str.split(t, " ") {
+        # blanks stay as they are: several in a row belong to the word before
+        if w == "" and length(words) > 0 { words[-1] += " " } else { append(words, w) }
+    }
+    # a line may have 998 letters, and a word of more has to be cut
+    for w in words { if length(w) > 900 { return coded(t) } }
+    return words
+}
+
+# "Name: words" in lines of at most 78 letters, where that can be.
+proc folded(name: String, words: [String]): String {
+    alloc out := [name + ":"]
+    alloc col := length(name) + 1
+    for i, w in words {
+        if col + 1 + length(w) > 78 and i > 0 {
+            append(out, "\r\n")
+            col := 0
+        }
+        append(out, " " + w)
+        col += 1 + length(w)
+    }
+    return list_join(out, "") + "\r\n"
+}
+
+# The characters that may be in a name without quotes, RFC 5322's atext and blanks.
+proc is_simple(name: String): Bool {
+    for c in name { if not (c >= "a" and c <= "z" or c >= "A" and c <= "Z" or c >= "0" and c <= "9" or c in " !#$%&'*+-/=?^_`{|}~") { return false } }
+    return str_find(name, "  ") < 0
+}
+
+# === People =================================================================================
+
+# An address as the network has it: the name of the computer in small letters, those of other alphabets as "xn--". An error for
+# what is none.
+proc plain_address(text: String, who: String): String {
+    alloc t := str.trim(text)
+    proc no(why: String) { raise("ValueError", f"{who}: {shown(t)} is no address{why}") }
+    alloc at := str.last_index_of(t, "@")
+    if at < 1 or at == length(t) - 1 { no(" such as name@example.org") }
+    alloc local := t[:at]
+    alloc host := t[at + 1:]
+    if not is_ascii(local) { no(" that can be sent to: only a to z, digits and signs may stand before the @") }
+    for c in local { if c in " \t<>,;:()[]\\\"@" { no(f": '{c}' cannot stand before the @") } }
+    if local[0] == "." or local[-1] == "." or str_find(local, "..") >= 0 or length(local) > 64 { no("") }
+    if host[0] == "[" and host[-1] == "]" and is_ascii(host) {
+        for c in host[1:-1] { if not (c >= "0" and c <= "9" or c >= "a" and c <= "z" or c >= "A" and c <= "Z" or c in ".:-") { no("") } }
+        return local + "@" + host
+    }
+    alloc name := length(host) > 253 ? false : names.ascii_name([ascii(c) for c in host])
+    if name == false or name == "" or length(name) > 253 { no(f": {shown(host)} cannot be the name of a computer") }
+    for part in str.split(name, ".") {
+        alloc good := part != "" and length(part) < 64 and part[0] != "-" and part[-1] != "-"
+        for c in part { if not (c >= "a" and c <= "z" or c >= "0" and c <= "9" or c == "-" or c == "_") { good := false } }
+        if not good { no(f": {shown(host)} cannot be the name of a computer") }
+    }
+    return local + "@" + name
+}
+
+# Exactly one person: "ada@example.org", "Ada <ada@example.org>", "\"Lovelace, Ada\" <ada@example.org>" or {name, address}.
+proc person(x: String | Dict, who: String): Dict {
+    if type_of(x) == 6 {
+        for key in dict_keys(x) { if key != "name" and key != "address" { raise("ValueError", f"{who}: a person has a name and an address, no {shown(key)}") } }
+        alloc name := x["name"] ?? ""
+        alloc address := x["address"] ?? ""
+        if type_of(name) != 4 or type_of(address) != 4 { raise("TypeError", f"{who}: the name and the address of a person are texts") }
+        return {name: one_line(name), address: plain_address(address, who)}
+    }
+    if type_of(x) != 4 { raise("TypeError", f"{who}: a person is a text such as 'Ada <ada@example.org>', or a dict with name and address") }
+    alloc t := str.trim(x)
+    if t == "" or t[-1] != ">" { return {name: "", address: plain_address(t, who)} }
+    alloc at := str.last_index_of(t, "<")
+    if at < 0 { return {name: "", address: plain_address(t, who)} }
+    alloc name := one_line(t[:at])
+    if length(name) > 1 and name[0] == "\"" and name[-1] == "\"" {
+        alloc out := []
+        alloc skip := false
+        for c in name[1:-1] { if c == "\\" and not skip { skip := true } else {
+            append(out, c)
+            skip := false
+        } }
+        name := str.trim(list_join(out, ""))
+    }
+    return {name: name, address: plain_address(t[at + 1:-1], who)}
+}
+
+# The people of a field: none, one of them, or a list.
+proc people(x, who: String): [Dict] {
+    if x == none { return [] }
+    return type_of(x) == 5 ? [person(one, who) for one in x] : [person(x, who)]
+}
+
+# The pieces of one person in a header.
+proc written_person(p: Dict): [String] {
+    alloc name := p.name
+    if name == "" { return [p.address] }
+    if not is_ascii(name) or str_find(name, "=?") >= 0 { return [*coded(name), f"<{p.address}>"] }
+    if is_simple(name) { return [*str.split(name, " "), f"<{p.address}>"] }
+    return [quoted_text(name), f"<{p.address}>"]
+}
+
+proc quoted_text(text: String): String { return "\"" + str.replace_all(str.replace_all(text, "\\", "\\\\"), "\"", "\\\"") + "\"" }
+
+proc written_people(name: String, list: [Dict]): String {
+    if length(list) == 0 { return "" }
+    alloc words := []
+    for i, p in list {
+        for w in written_person(p) { append(words, w) }
+        if i + 1 < length(list) { words[-1] += "," }
+    }
+    return folded(name, words)
+}
+
+# === Names of mails =========================================================================
+
+proc id_of(x, what: String): String {
+    if type_of(x) != 4 { raise("TypeError", f"{WHO}: '{what}' is a text") }
+    alloc id := str.trim(x)
+    if length(id) > 2 and id[0] == "<" and id[-1] == ">" { id := id[1:-1] }
+    alloc good := id != "" and length(id) <= 900 and is_ascii(id)
+    for c in id { if c in " <>" { good := false } }
+    if not good { raise("ValueError", f"{WHO}: {shown(x)} cannot be '{what}', which looks like xyz@example.org") }
+    return id
+}
+
+# A name for a mail that no other has: nothing but the part behind the @ says where it is from.
+proc fresh_id(address: String): String {
+    alloc letters := "abcdefghijklmnopqrstuvwxyz234567"
+    return list_join([letters[c & 31] for c in random_bytes(26)], "") + "@" + address[str.last_index_of(address, "@") + 1:]
+}
+
+# === Parameters =============================================================================
+
+# "name=value", RFC 2231 for what is not ASCII or long.
+proc parameter(name: String, value: String): [String] {
+    alloc v := one_line(value)
+    # "=?" would be read as a word of RFC 2047 by many
+    if is_ascii(v) and length(v) <= 60 and str_find(v, "=?") < 0 { return [name + "=" + quoted_text(v)] }
+    alloc out := []
+    alloc held := "UTF-8''"
+    for c in v {
+        alloc s := ""
+        for b in string_bytes(c) {
+            alloc simple := b >= 48 and b <= 57 or b >= 65 and b <= 90 or b >= 97 and b <= 122 or b == 45 or b == 46 or b == 95
+            s += simple ? chr(b) : "%" + HEX[b >> 4] + HEX[b & 15]
+        }
+        if length(held) + length(s) > 60 {
+            append(out, held)
+            held := ""
+        }
+        held += s
+    }
+    if length(out) == 0 { return [f"{name}*={held}"] }
+    append(out, held)
+    return [f"{name}*{i}*={x}" for i, x in out]
+}
+
+proc with_parameters(name: String, value: String, list: [String]): String {
+    alloc words := [value]
+    for p in list {
+        words[-1] += ";"
+        append(words, p)
+    }
+    return folded(name, words)
+}
+
+# === Parts ==================================================================================
+# Each is [head, bytes].
+
+proc written_text(text: String, kind: String): List {
+    alloc t := str.replace_all(str.replace_all(text, "\r\n", "\n"), "\r", "\n")
+    if t != "" and t[-1] != "\n" { t += "\n" }
+    alloc b: Bytes := string_bytes(t)
+    alloc plain := true                  # as it is?
+    alloc odd := 0
+    alloc col := 0
+    for i, c in b {
+        if c == 10 {
+            if col > 78 or i > 0 and (b[i - 1] == 32 or b[i - 1] == 9) { plain := false }
+            col := 0
+            continue
+        }
+        if c > 126 or c < 32 and c != 9 {
+            odd += 1
+            plain := false
+        }
+        if col == 0 and (c == 46 or is_from(b, i)) { plain := false }
+        col += 1
+    }
+    alloc head := with_parameters("Content-Type", kind, ["charset=utf-8"])
+    if plain { return [head, string_bytes(str.replace_all(t, "\n", "\r\n"))] }
+    # text of other alphabets is shorter in base64
+    if odd * 6 > length(b) { return [head + "Content-Transfer-Encoding: base64\r\n", base64(string_bytes(str.replace_all(t, "\n", "\r\n")), true)] }
+    return [head + "Content-Transfer-Encoding: quoted-printable\r\n", quoted(b)]
+}
+
+# What the end of a name says about a file.
+proc kind_by_name(name: String): String {
+    alloc known := {pdf: "application/pdf", txt: "text/plain", csv: "text/csv", html: "text/html", ics: "text/calendar", md: "text/markdown", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg",
+        gif: "image/gif", webp: "image/webp", svg: "image/svg+xml", json: "application/json", xml: "application/xml", zip: "application/zip", gz: "application/gzip", mp3: "audio/mpeg",
+        mp4: "video/mp4", eml: "message/rfc822", doc: "application/msword", xls: "application/vnd.ms-excel", odt: "application/vnd.oasis.opendocument.text",
+        ods: "application/vnd.oasis.opendocument.spreadsheet", docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation"}
+    alloc at := str.last_index_of(name, ".")
+    return at < 0 ? "application/octet-stream" : known[str.to_lower(name[at + 1:])] ?? "application/octet-stream"
+}
+
+# A file as {word, params, name, data, id}, after a look at all of it.
+proc checked_file(f): Dict {
+    if type_of(f) != 6 { raise("TypeError", f"{WHO}: a file is a dict with name and data") }
+    for key in dict_keys(f) { if not key in ["name", "kind", "data", "id"] { raise("ValueError", f"{WHO}: a file has no {shown(key)}, only name, kind, data and id") } }
+    alloc name := f["name"] ?? ""
+    alloc kind := f["kind"] ?? ""
+    alloc data := f["data"] ?? none
+    if type_of(name) != 4 or type_of(kind) != 4 { raise("TypeError", f"{WHO}: the name and the kind of a file are texts") }
+    if type_of(data) != 4 and type_of(data) != 5 { raise("TypeError", f"{WHO}: the data of a file are bytes or a text") }
+    alloc b := to_bytes(data)
+    alloc [word, params] := read.with_params(kind == "" ? kind_by_name(name) : one_line(kind))
+    if not read.is_kind(word) or word[:10] == "multipart/" { raise("ValueError", f"{WHO}: {shown(kind)} is no kind of file such as application/pdf") }
+    for key in dict_keys(params) { for c in key { if not (c >= "a" and c <= "z" or c >= "0" and c <= "9" or c in "-_.") { raise("ValueError", f"{WHO}: {shown(kind)} is no kind of file such as application/pdf") } } }
+    if word == "message/rfc822" {
+        # a mail in a mail may not be packed, so it has to be ready for the way
+        alloc ready := with_crlf(b)
+        if is_ready(ready) { b := ready } else { word := "application/octet-stream" }
+    } elif word[:5] == "text/" and not has_key(params, "charset") and sets.is_utf8(b) { params["charset"] := "utf-8" }
+    return {word: word, params: params, name: one_line(name), data: b, id: (f["id"] ?? none) == none ? "" : id_of(f.id, "id")}
+}
+
+proc with_crlf(b: Bytes): Bytes {
+    alloc out := to_bytes([])
+    for i, c in b {
+        if c == 10 and (i == 0 or b[i - 1] != 13) { append(out, 13) }
+        append(out, c)
+    }
+    return out
+}
+
+# Only ASCII, and no line of more than 998 letters?
+proc is_ready(b: Bytes): Bool {
+    alloc col := 0
+    for i, c in b {
+        if c > 127 or c == 0 or c == 13 and (i + 1 == length(b) or b[i + 1] != 10) { return false }
+        col := c == 10 ? 0 : col + 1
+        # the \r counts here too
+        if col > 999 { return false }
+    }
+    return true
+}
+
+# `way`: "attachment", "inline", or "" for an invitation, which stands beside the text.
+proc written_file(f: Dict, way: String): List {
+    alloc list := []
+    for key, value in f.params { for w in key == "charset" and is_plain_word(value) ? [f"charset={value}"] : parameter(key, value) { append(list, w) } }
+    if way == "" and f.name != "" and not has_key(f.params, "name") { for w in parameter("name", f.name) { append(list, w) } }
+    alloc head := with_parameters("Content-Type", f.word, list)
+    if f.word != "message/rfc822" { head += "Content-Transfer-Encoding: base64\r\n" }
+    if f.id != "" { head += folded("Content-ID", [f"<{f.id}>"]) }
+    if way != "" { head += with_parameters("Content-Disposition", way, f.name == "" ? [] : parameter("filename", f.name)) }
+    return [head, f.word == "message/rfc822" ? f.data : base64(f.data, true)]
+}
+
+proc is_plain_word(text: String): Bool {
+    for c in text { if not (c >= "a" and c <= "z" or c >= "A" and c <= "Z" or c >= "0" and c <= "9" or c == "-" or c == "_") { return false } }
+    return text != ""
+}
+
+# Parts as one.
+proc together(kind: String, parts: [List]): List {
+    if length(parts) == 1 { return parts[0] }
+    # 128 random bits: nothing that somebody else wrote has them
+    alloc mark := "=_" + list_join([f"{x:02x}" for x in random_bytes(16)], "")
+    alloc all := []
+    for p in parts {
+        # the line end before a mark belongs to the mark, so a part gets one more
+        append(all, f"--{mark}\r\n{p[0]}\r\n{bytes_to_string(p[1])}\r\n")
+    }
+    append(all, f"--{mark}--\r\n")
+    alloc more := kind == "multipart/related" ? ["type=\"text/html\""] : []
+    return [with_parameters("Content-Type", kind, [f"boundary=\"{mark}\"", *more]), string_bytes(list_join(all, ""))]
+}
+
+# === The whole ==============================================================================
+
+alloc DAYS := ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"]
+alloc MONTHS := ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+proc written_date(x): String {
+    if type_of(x) == 4 {
+        if read.date(x) == none or not is_ascii(x) { raise("ValueError", f"{WHO}: {shown(x)} is no date such as 'Tue, 29 Dec 2026 12:46:24 +0100'") }
+        return x
+    }
+    if type_of(x) != 2 { raise("TypeError", f"{WHO}: 'date' is an Int, the milliseconds of time_ms(), or a text") }
+    alloc sec := x // 1000
+    alloc day := sec // 86400
+    alloc left := sec - day * 86400
+    if day < -25567 or day > 2932896 { raise("ValueError", f"{WHO}: the year of the date is not between 1900 and 9999") }
+    # Howard Hinnant's way from days to a date
+    alloc z := day + 719468
+    alloc era := z // 146097
+    alloc doe := z - era * 146097
+    alloc yoe := (doe - doe // 1460 + doe // 36524 - doe // 146096) // 365
+    alloc doy := doe - (365 * yoe + yoe // 4 - yoe // 100)
+    alloc mp := (5 * doy + 2) // 153
+    alloc month := mp < 10 ? mp + 3 : mp - 9
+    alloc year := yoe + era * 400 + (month <= 2 ? 1 : 0)
+    return f"{DAYS[(day % 7 + 7) % 7]}, {doy - (153 * mp + 2) // 5 + 1:02} {MONTHS[month - 1]} {year} {left // 3600:02}:{left // 60 % 60:02}:{left % 60:02} +0000"
+}
+
+proc text_or(x, name: String): String {
+    if type_of(x) != 4 { raise("TypeError", f"{WHO}: '{name}' is a text") }
+    return x
+}
+
+# The headers that a program adds: a dict of texts, or pairs [name, text].
+proc more_headers(given): [String] {
+    alloc out := []
+    if type_of(given) == 6 { given := [[name, text] for name, text in given] }
+    if type_of(given) != 5 { raise("TypeError", f"{WHO}: 'headers' is a dict of texts, or a list of [name, text]") }
+    for one in given {
+        if type_of(one) != 5 or length(one) != 2 or type_of(one[0]) != 4 or type_of(one[1]) != 4 { raise("TypeError", f"{WHO}: 'headers' is a dict of texts, or a list of [name, text]") }
+        alloc [name, text] := one
+        alloc good := name != "" and length(name) <= 76
+        for c in name { if c <= " " or c > "~" or c == ":" { good := false } }
+        if not good { raise("ValueError", f"{WHO}: {shown(name)} cannot be the name of a header") }
+        if read.has_a_field(str.to_lower(name)) { raise("ValueError", f"{WHO}: the header {name} is not one of 'headers': the mail has a field for it, or it is written by itself") }
+        append(out, folded(name, pieces(text)))
+    }
+    return out
+}
+
+proc mail(m: Dict, with_bcc: Bool): String {
+    alloc from := people(m.from, WHO)
+    if length(from) != 1 { raise("ValueError", f"{WHO}: 'from' has to be one person") }
+    alloc to := people(m.to, WHO)
+    alloc cc := people(m.cc, WHO)
+    alloc bcc := people(m.bcc, WHO)
+    alloc out := [folded("Date", [written_date(m.date ?? time_ms())]), written_people("From", from), written_people("Reply-To", people(m.reply_to, WHO)), written_people("To", to), written_people("Cc", cc)]
+    if with_bcc { append(out, written_people("Bcc", bcc)) }
+    # who gets it only in secret is told so, and some servers want one of the three
+    if length(to) + length(cc) == 0 and not (with_bcc and length(bcc) > 0) { append(out, "To: undisclosed-recipients:;\r\n") }
+    alloc subject := one_line(text_or(m.subject, "subject"))
+    if subject != "" { append(out, folded("Subject", pieces(subject))) }
+    append(out, folded("Message-ID", [f"<{m.id == none ? fresh_id(from[0].address) : id_of(m.id, "id")}>"]))
+    if type_of(m.references) != 5 { raise("TypeError", f"{WHO}: 'references' is a list of texts") }
+    alloc before := []
+    for x in m.references {
+        alloc id := id_of(x, "references")
+        if not id in before { append(before, id) }
+    }
+    if m.answers != none {
+        alloc id := id_of(m.answers, "answers")
+        append(out, folded("In-Reply-To", [f"<{id}>"]))
+        # the one that is answered comes last
+        before := [*[x for x in before if x != id], id]
+    }
+    # the first, which began it, and the last ones
+    if length(before) > 20 { before := [before[0], *before[-19:]] }
+    if length(before) > 0 { append(out, folded("References", [f"<{x}>" for x in before])) }
+    for line in more_headers(m.headers) { append(out, line) }
+    append(out, "MIME-Version: 1.0\r\n")
+
+    if type_of(m.files) != 5 { raise("TypeError", f"{WHO}: 'files' is a list of dicts") }
+    alloc beside := []
+    alloc near := []
+    alloc files := []
+    for f in m.files {
+        alloc one := checked_file(f)
+        if one.word == "text/calendar" and has_key(one.params, "method") { append(beside, written_file(one, "")) } elif m.html != none and one.id != "" and str_find(text_or(m.html, "html"), "cid:" + one.id) >= 0 {
+            append(near, written_file(one, "inline"))
+        } else { append(files, written_file(one, "attachment")) }
+    }
+    alloc texts := []
+    if m.text != none or m.html == none { append(texts, written_text(text_or(m.text ?? "", "text"), "text/plain")) }
+    if m.html != none { append(texts, together("multipart/related", [written_text(text_or(m.html, "html"), "text/html"), *near])) }
+    alloc whole := together("multipart/mixed", [together("multipart/alternative", [*texts, *beside]), *files])
+    append(out, whole[0] + "\r\n")
+    append(out, bytes_to_string(whole[1]))
+    return list_join(out, "")
+}
