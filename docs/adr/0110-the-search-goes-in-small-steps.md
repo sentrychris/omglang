@@ -53,10 +53,15 @@ free what is in use: only the test decides that.
 **What makes a step safe.** A step is done where a search was always done: where the program
 is about to make a list, a dict, a closure or a cell, and `rt_cycles_due` is set. No proc of the runtime
 is in the middle of changing one there, and every place that holds a value has a count
-for it, also the stack of a coroutine that waits. So the test sees the truth: what only
-a waiting coroutine holds has a count that no value explains, and stays.
+for it, also the stack of a coroutine that stands still.
 Between two steps a value of the guess can be freed (its number then says so), and
 its place can be used again (it has no number then, and is not in the guess).
+
+**Coroutines.** An object often holds a generator that knows the object: `self.tokens := self.scan()`. So the steps
+and the test also see what the stack of a coroutine that stands still holds: exactly what would be given back if
+nobody held the coroutine any more, and read by the same procs. What runs, or stands on more than 64 KB of
+stack, is not looked into: what it holds has counts that no value explains, and stays. The search of the young
+does not look into any. The stacks count as memory for the limits below.
 
 **The young ones** are still searched in one go, but there are never many: only the
 pages that were taken into use since the last two searches. A list or dict of more

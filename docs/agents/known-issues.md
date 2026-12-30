@@ -60,6 +60,8 @@ match across all four back ends (`tests/conformance/parity_wave1.omg`).
   single ring of very many values goes, such as a tree of a million parts that
   know their parents ([ADR 110](../adr/0110-the-search-goes-in-small-steps.md)). To let go of a large
   structure without circles takes its time at once, too.
+- An object that holds a coroutine which stands still and knows the object is given back, but not when the
+  coroutine is in calls so deep that its stack has more than 64 KB (through C 4,096 values).
 - A raw-mode runtime proc may not have 500 or more locals.
 
 ## Windows
