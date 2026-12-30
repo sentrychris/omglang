@@ -256,6 +256,7 @@ proc rt_co_make(wt, w, ot, o, is_task) {
         rt_co_drop := rt_co_gone
         rt_co_poll := rt_co_polled
         rt_co_await := rt_co_awaits
+        rt_co_errand := os_errand_way()
         rt_co_fork := rt_co_forked
     }
     alloc c := Co(rt_alloc(CO_SIZE))
@@ -507,7 +508,7 @@ proc rt_co_waits_over(c, room) {
         if os_watches() { os_unwatch(w) } else { rt_unwatch(w) }
         i := i + 1
     }
-    rt_free(c.waits, room * __sizeof(Wait))
+    if c.waits != 0 { rt_free(c.waits, room * __sizeof(Wait)) }
     c.waits := 0
     rt_co_waiting := rt_co_waiting - 1
     rt_drop(T_CLOSURE, c.shell)
@@ -532,6 +533,115 @@ proc rt_co_closed(w) {
     w := Wait(w)
     os_poll_lost(w.entry)
     return rt_co_can(w.task)
+}
+
+# Some functions of the system wait and cannot be told not to: getaddrinfo, which looks up a name. A
+# task sends a thread there, os_errand() in windows.omg and macos.omg, and stands still until that is back.
+# The thread touches nothing but its Errand, and what happens to that happens here, in the first thread. If
+# the task does not want to know any more, the Errand goes when the answer comes.
+
+alloc Errand := __layout({
+    next: "Errand",            # of all that are out
+    before: "Errand",
+    task: "Co",                # who waits for it, or 0
+    over: 8,                   # it is back
+    left: 8,                   # and nobody wants to know
+    queue: 8,                  # where the thread says so
+    said: 8,                   # what the function gave back
+    list: 8,                   # and the addresses that it found
+    hints: [8, 6],             # what is asked: see getaddrinfo
+    service: 8,                # 0, or where that stands
+    name: 8,
+    size: 8                    # of all of it
+})
+
+alloc rt_errands := Errand(0)
+alloc rt_errands_n := 0
+alloc ERRANDS := 64            # more threads than these are never out
+
+# One for this name, a copy. `service` is a string or 0.
+proc rt_errand_new(name, service) {
+    alloc n := __peek64(name + S_BYTES) + 1
+    alloc more := service == 0 ? 0 : __peek64(service + S_BYTES) + 1
+    alloc size := __sizeof(Errand) + n + more
+    alloc e := Errand(rt_alloc(size))
+    __memset(e, 0, size)
+    e.size := size
+    e.name := e + __sizeof(Errand)
+    __memcpy(e.name, name + S_DATA, n - 1)
+    if more > 0 {
+        e.service := e.name + n
+        __memcpy(e.service, service + S_DATA, more - 1)
+    }
+    return e
+}
+
+# Send it out and wait: 1 when it is back, 0 when the system has no thread for us and somebody
+# has to do it here. Below 0 the task is to end, and the Errand is not the caller's any more.
+proc rt_errand(e) {
+    e := Errand(e)
+    alloc c := Co(rt_co_task)
+    if rt_co_held_here() { return 0 }
+    loop rt_errands_n >= ERRANDS and c.fail == 0 { rt_co_polled(0, 0, 5) }
+    if c.fail != 0 {
+        rt_free(e, e.size)
+        return 0 - E_STOPPED
+    }
+    if os_errand_out(e) == 0 { return 0 }
+    e.next := rt_errands
+    if rt_errands != 0 { rt_errands.before := e }
+    rt_errands := e
+    rt_errands_n := rt_errands_n + 1
+    loop e.over == 0 {
+        e.task := c
+        rt_inc(T_CLOSURE, c.shell)
+        rt_co_waiting := rt_co_waiting + 1
+        os_names_aside(c)
+        rt_co_pause(T_INT, -1)
+        os_names_back(c)
+        if e.task != 0 {
+            e.task := 0
+            rt_co_waits_over(c, 0)
+        }
+        if c.fail != 0 {
+            e.left := 1
+            if e.over { rt_errand_drop(e) }
+            return 0 - E_STOPPED
+        }
+    }
+    return 1
+}
+
+# The thread has said that this one is back.
+proc rt_errand_back(e) {
+    e := Errand(e)
+    if e.before == 0 { rt_errands := e.next } else { e.before.next := e.next }
+    if e.next != 0 { e.next.before := e.before }
+    rt_errands_n := rt_errands_n - 1
+    e.over := 1
+    if e.left { return rt_errand_drop(e) }
+    alloc c := e.task
+    e.task := 0
+    if c != 0 { rt_co_can(c) }
+    return 0
+}
+
+proc rt_errand_drop(e) {
+    if Errand(e).list != 0 { os_errand_list_over(Errand(e).list) }
+    return rt_free(e, Errand(e).size)
+}
+
+# In a copy of the program: the threads are not here.
+proc rt_errands_forget() {
+    loop rt_errands != 0 {
+        alloc e := rt_errands
+        rt_errands := e.next
+        alloc c := e.task
+        e.task := 0
+        if c != 0 { rt_co_let_wait(c) }
+    }
+    rt_errands_n := 0
+    return 0
 }
 
 # Where the system has nothing better than os_poll(): all that wait are in one list, and it is
@@ -616,6 +726,7 @@ proc rt_watch_over(fd, sock) {
 # still, or 0 instead of false when it ends.)
 proc rt_co_forked() {
     if os_watches() { os_known_forget() }
+    rt_errands_forget()
     loop rt_watched != 0 { rt_co_let_wait(rt_watched.task) }
     if rt_co_list != 0 { rt_drop(T_LIST, rt_co_list) }
     rt_co_list := 0

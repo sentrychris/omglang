@@ -49,6 +49,8 @@
 #include <sys/shm.h>
 #include <ucontext.h>
 #include <grp.h>
+#include <pthread.h>
+#include <sys/eventfd.h>
 #include "mac_const.h"
 
 typedef long L;
@@ -63,7 +65,7 @@ typedef long L;
 #endif
 #define USED (void)a,(void)b,(void)c,(void)d,(void)e,(void)f,(void)g,(void)h,(void)on_stack
 
-static int mac_errno;
+static __thread int mac_errno;
 static char *program;
 static size_t stack_size;
 
@@ -431,10 +433,53 @@ struct mac_kevent {
 #define KQ_FILES 65536
 static int kq_only = -1;
 static unsigned char kq_has[KQ_FILES];
+/* EVFILT_USER: an entry that a thread makes speak up. By an eventfd, and once only. */
+#define KQ_USERS 256
+#define KQ_USER 0x100000000ull
+static struct { uintptr_t ident; int fd; } kq_users[KQ_USERS];
+static pthread_mutex_t kq_lock = PTHREAD_MUTEX_INITIALIZER;
+static int kq_user(uintptr_t ident) {
+    for (int i = 0; i < KQ_USERS; i++) if (kq_users[i].ident == ident) return i;
+    return -1;
+}
+static void kq_user_over(int at) {
+    /* Copies of the program can have it too, so closing it is not enough. */
+    epoll_ctl(kq_only, EPOLL_CTL_DEL, kq_users[at].fd, NULL);
+    close(kq_users[at].fd);
+}
+static L kevent_user(struct mac_kevent *k) {
+    pthread_mutex_lock(&kq_lock);
+    int at = kq_user(k->ident), r = 0;
+    if (k->flags == 0x11 && !k->fflags) { /* EV_ADD | EV_ONESHOT */
+        if (at >= 0) stop("an EVFILT_USER twice");
+        if ((at = kq_user(0)) < 0) stop("too many EVFILT_USER");
+        struct epoll_event x = {EPOLLIN, {.u64 = KQ_USER + at}};
+        kq_users[at].ident = k->ident;
+        kq_users[at].fd = eventfd(0, EFD_CLOEXEC);
+        r = epoll_ctl(kq_only, EPOLL_CTL_ADD, kq_users[at].fd, &x);
+    } else if (at < 0) {
+        errno = ENOENT;
+        r = -1;
+    } else if (k->flags == 2 && !k->fflags) { /* EV_DELETE */
+        kq_user_over(at);
+        kq_users[at].ident = 0;
+    } else if (!k->flags && k->fflags == 0x01000000) { /* NOTE_TRIGGER */
+        if (eventfd_write(kq_users[at].fd, 1) != 0) stop("eventfd_write");
+    } else stop("EVFILT_USER with flags %x and %x", k->flags, k->fflags);
+    pthread_mutex_unlock(&kq_lock);
+    return ret(r);
+}
+FN(pthread_create) {
+    USED;
+    if (b) stop("pthread_create with attributes");
+    return pthread_create((pthread_t *)a, NULL, (void *(*)(void *))c, (void *)d);
+}
+FN(pthread_detach) { USED; return pthread_detach((pthread_t)a); }
 FN(kqueue) {
     USED;
     if (kq_only >= 0) stop("a second kqueue");
     memset(kq_has, 0, sizeof kq_has);
+    memset(kq_users, 0, sizeof kq_users);
     return ret(kq_only = epoll_create1(0));
 }
 FN(kevent) {
@@ -442,6 +487,7 @@ FN(kevent) {
     if ((int)a != kq_only) return ret((errno = EBADF, -1));
     if ((int)c == 1 && (int)e == 0) {
         struct mac_kevent *k = (void *)b;
+        if (k->filter == -10) return kevent_user(k);
         if (k->flags != 0x21) stop("kevent with flags %x", k->flags); /* EV_ADD | EV_CLEAR */
         if (k->filter != -1 && k->filter != -2) stop("kevent with filter %d", k->filter);
         if (k->fflags || k->data) stop("kevent with fflags or data");
@@ -465,6 +511,15 @@ FN(kevent) {
     int n = epoll_wait(kq_only, got, most, t ? (int)(t->tv_sec * 1000 + (t->tv_nsec + 999999) / 1000000) : -1);
     if (n < 0) return ret(-1);
     for (int i = 0; i < n; i++) {
+        if (got[i].data.u64 >= KQ_USER) {
+            int at = (int)(got[i].data.u64 - KQ_USER);
+            pthread_mutex_lock(&kq_lock);
+            out[m++] = (struct mac_kevent){kq_users[at].ident, -10, 0x11, 0, 0, NULL};
+            kq_user_over(at);
+            kq_users[at].ident = 0;
+            pthread_mutex_unlock(&kq_lock);
+            continue;
+        }
         int fd = (int)got[i].data.u64, over = (got[i].events & (EPOLLHUP | EPOLLERR)) != 0;
         if ((kq_has[fd] & 1) && (over || (got[i].events & (EPOLLIN | EPOLLRDHUP))))
             out[m++] = (struct mac_kevent){fd, -1, 0x21 | (over || (got[i].events & EPOLLRDHUP) ? 0x8000 : 0), 0, 0, NULL};
@@ -642,6 +697,8 @@ FN(sigaction) {
     if (o) { *o = before; if (y.sa_handler == SIG_DFL) o->handler = 0; if (y.sa_handler == SIG_IGN) o->handler = 1; }
     return ret(0);
 }
+static L m_sigprocmask(A);
+FN(pthread_sigmask) { USED; return m_sigprocmask(a, b, c, d, e, f, g, h, on_stack) == 0 ? 0 : EINVAL; }
 FN(sigprocmask) {
     USED;
     sigset_t n, o;
@@ -882,7 +939,7 @@ static const struct { const char *name; L (*fn)(A);
                 T(closedir) T(mkdirat) T(mkfifo) T(unlinkat) T(renameat) T(linkat) T(symlinkat) T(readlinkat)
                     T(fchmod) T(fchmodat) T(fchown) T(fchownat) T(utimensat) T(getcwd) T(chdir) T(fchdir) T(realpath)
                         T(_NSGetExecutablePath) T(tcgetattr) T(tcsetattr) T(ioctl) T(grantpt) T(unlockpt) T(ptsname)
-                            T(if_nametoindex) T(clock_gettime) T(clock_settime) T(nanosleep) T(poll) T(kqueue) T(kevent) T(getentropy)
+                            T(if_nametoindex) T(clock_gettime) T(clock_settime) T(nanosleep) T(poll) T(kqueue) T(kevent) T(getentropy) T(pthread_create) T(pthread_detach) T(pthread_sigmask)
                                 T(getpid) T(_exit) T(exit) T(fork) T(execve) T(wait4) T(waitid) T(kill) T(setpgid)
                                     T(getpgid) T(setsid) T(getuid) T(geteuid) T(getegid) T(setuid) T(setgid)
                                         T(getgroups) T(setgroups) T(getpriority) T(setpriority) T(getrlimit)
