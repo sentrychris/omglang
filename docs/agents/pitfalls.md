@@ -187,6 +187,9 @@ them are in [language.md](language.md).
 - A name that nothing declares stops the program before it begins, but a
   wrong field, key or kind of value only fails when the line is reached. Run
   `bin/omg --check file.omg`, which finds many of these without running.
+- A proc gives back only what `return` says, not its last value. `list.sort(xs)`, `str.trim(s)` and the like
+  change nothing and give a new value. `list_repeat([], 3)` holds one list three times; write
+  `[[] for _ in 0..3]`. `--check` names all three, and still ends with 0.
 
 ## Toolchain traps
 

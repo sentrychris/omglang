@@ -98,6 +98,17 @@ in its place. That is no mistake: the program works, and `--check` ends with 0.
 File "shop.omg", line 9: list.min_val: Outdated since 0.4.0: use list.min(xs).
 ```
 
+Nor is a line that does nothing, but then the program does something else than it seems to:
+
+```
+File "shop.omg", line 3: a value alone does nothing: 'return' gives it back, 'emit' shows it
+File "shop.omg", line 7: total is not called here: 'total()' does it
+File "shop.omg", line 12: list.sort changes nothing, it gives a new list: 'names := list.sort(names)'
+```
+
+It also finds a list whose rows are all the same list. `list_repeat(row, 3)` puts `row` in three times and
+makes no copies, so `board[0][0] := 1` changes them all. `[[0, 0, 0] for _ in 0..3]` makes three.
+
 A syntax error comes with its line, the column (`12:18` is line 12,
 column 18, counted in characters) and often a hint. Errors further down
 are shown as well, so that one run is enough to mend several. When a `}`

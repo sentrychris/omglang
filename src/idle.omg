@@ -1,0 +1,206 @@
+;;;omg
+
+# src/idle.omg
+#
+# Lines that do nothing, for `omg --check` and the language server (docs/adr/0126-lines-that-do-nothing.md):
+#
+#   proc age(p) { p.age }          # without `return`: gives none
+#   list.sort(xs)                  # gives a new list, which nobody takes
+#   list_repeat([0, 0], 3)         # three times the same list, not three lists
+#
+# All of these run without an error, so they are no mistakes that end `omg --check` with 1, but the
+# program does something else than it seems to. Only what is
+# certain is told: where such a line can be there for the error that it raises, in a `try` or
+# in a proc given to `test.raises`, nothing is said.
+
+import "compiler.omg" as cc
+import "std/list.omg" as list
+
+# The procs of the library that do nothing but give a result, though the name can be read as if they
+# changed what they get. In Python and JavaScript some of them do. Without `map`: who gives it a proc
+# that shows something wants just that.
+alloc GIVES := freeze({
+    list: ["filter", "concat", "flatten", "chunk", "zip", "enumerate", "take", "drop", "unique", "sort", "sort_on",
+        "sort_by", "reverse", "copy", "partition", "group_by"],
+    str: ["trim", "trim_left", "trim_right", "trim_prefix", "trim_suffix", "replace", "replace_all", "upper", "lower",
+        "to_upper", "to_lower", "capitalize", "repeat", "pad_left", "pad_right", "center", "wrap", "reverse", "quoted"],
+    dict: ["merge", "copy", "filter", "invert", "pick", "omit", "sort"],
+    path: ["normalize", "join", "join_all", "with_ext"],
+    random: ["shuffle", "sample"],
+    time: ["add"]
+})
+alloc NEW := freeze({list: "list", str: "text", dict: "dict", path: "text", random: "list", time: "moment"})
+
+alloc ALONE := "a value alone does nothing: 'return' gives it back, 'emit' shows it"
+
+# Values that are there, and never end in an error.
+alloc PLAIN := freeze({num: true, fnum: true, str: true, bool: true, none: true, id: true, self: true, anon_func: true})
+
+# Those that are made of others. Making them asks nobody, but it can fail, as `p.age` can.
+alloc MADE := freeze({
+    fstr: true, format: true, list: true, dict: true, spread: true, dot: true, index: true, slice: true, slice_step: true,
+    unary: true, bin: true, coalesce: true, range: true, "in": true, not_in: true, "is": true, is_not: true, ternary: true
+})
+
+# Does nothing happen when this value is worked out, but for an error?
+proc is_idle(node: List): Bool {
+    if has_key(PLAIN, node[0]) { return true }
+    if has_key(MADE, node[0]) == false { return false }
+    if node[0] == "dict" {
+        for pair in node[1] { if is_idle(pair[1]) == false { return false } }
+        return true
+    }
+    for part in node[1:] {
+        if type_of(part) != 5 or length(part) == 0 { continue }
+        for one in type_of(part[0]) == 5 ? part : [part] { if is_idle(one) == false { return false } }
+    }
+    return true
+}
+
+# Does this make a list or a dict that is new each time?
+proc makes_new(node: List): Bool {
+    return node[0] in ["list", "dict", "list_comp", "dict_comp"] or is_call_of(node, "list_repeat")
+}
+
+proc is_call_of(node: List, name: String): Bool {
+    return node[0] == "call" and length(node) == 4 and type_of(node[1]) == 5 and node[1][0] == "id" and node[1][1] == name
+}
+
+# What is found in this file: [place, what to say].
+alloc found := []
+alloc modules := {}            # {alias: module} for the imports of std/ in this file
+alloc procs := {}              # the names of the procs at the top level of this file
+alloc methods := {}            # those of methods in all files
+
+# `tried`: can this be there for the error that it raises?
+proc look(node, tried: Bool) {
+    if type_of(node) != 5 or length(node) == 0 { return none }
+    if type_of(node[0]) != 4 {
+        for part in node { look(part, tried) }
+        return none
+    }
+    match node[0] {
+        case "str" { }
+        # In these there are names where others have a kind.
+        case "func" { inside(node[2], node[3], tried) }
+        case "anon_func" { inside(node[1], node[2], tried) }
+        case "class" {
+            for field in node[3] + node[4] { look(field[1], tried) }
+            for method in node[5] + node[6] { inside(method[1], method[2], tried) }
+        }
+        case "dict" { for pair in node[1] { look(pair[1], tried) } }
+        case "try" {
+            look(node[1], true)
+            look(node[3:5], tried)
+        }
+        case "call" {
+            look(node[1], tried)
+            # What `raises` gets is there for its error.
+            look(node[2], tried or node[1][0] == "dot" and node[1][2] == "raises")
+        }
+        else {
+            if node[0] == "expr_stmt" and tried == false and length(node) == 3 { statement(node[1], node[2]) }
+            for part in node[1:] { look(part, tried) }
+        }
+    }
+}
+
+# What a proc does. A parameter can have the name of a module, and is meant then.
+proc inside(params: List, block, tried: Bool) {
+    alloc outside := modules
+    modules := {name: module for name, module in modules if name not in params}
+    body(block, tried)
+    modules := outside
+}
+
+# Of a proc, or of the file: also what is done here with variables.
+proc body(node, tried: Bool) {
+    look(node, tried)
+    alloc rows := {}                # {name: place} of lists with the same row n times
+    alloc changed := {}
+    changes(node, rows, changed)
+    for name, place in rows {
+        if (changed[name] ?? "") == "row" { append(found, [place, f"list_repeat puts the same list into {name} each time, so a change of {name}[0] is in {name}[1] too: '[[0, 0] for _ in 0..3]' makes a new one each time"]) }
+    }
+}
+
+# Which variables get a list of one row n times, and whether a part of a row is changed then
+# ("row") or whole rows are put in ("all"), which is the usual way to fill such a list.
+proc changes(node, rows: {Int}, changed: {String}) {
+    if type_of(node) != 5 or length(node) == 0 { return none }
+    if node[0] in ["func", "anon_func", "class", "str"] { return none }
+    # Where names stand in the tree there are lists of texts, and one of them can be "decl".
+    alloc whole := length(node) > 3
+    if whole and node[0] == "decl" and type_of(node[2]) == 5 and is_one_row(node[2]) { rows[node[1]] := node[3] }
+    alloc into := none
+    if whole and node[0] in ["index_assign", "aug_index_assign"] and type_of(node[1]) == 5 { into := node[1] }
+    if is_call_of(node, "append") and length(node[2]) == 2 { into := node[2][0] }
+    if into != none {
+        if into[0] == "id" and node[0] != "call" { changed[into[1]] := "all" }
+        if into[0] == "index" and into[1][0] == "id" { changed[into[1][1]] := changed[into[1][1]] ?? "row" }
+    }
+    for part in node { changes(part, rows, changed) }
+}
+
+# `list_repeat([0, 0], 3)`
+proc is_one_row(node: List): Bool {
+    if is_call_of(node, "list_repeat") == false or length(node[2]) != 2 or makes_new(node[2][0]) == false { return false }
+    return node[2][1][0] != "num" or node[2][1][1] > 1
+}
+
+# `save` or `self.save`, where a proc or a method has this name.
+proc not_called(value: List): String? {
+    alloc name := value[0] == "id" ? value[1] : (value[0] == "dot" ? value[2] : "")
+    if has_key(value[0] == "id" ? procs : methods, name) == false { return none }
+    return f"{name} is not called here: '{name}()' does it"
+}
+
+proc statement(value: List, place: Int) {
+    if is_idle(value) {
+        append(found, [place, not_called(value) ?? ALONE])
+        return none
+    }
+    if value[0] != "call" or value[1][0] != "dot" or value[1][1][0] != "id" { return none }
+    alloc module := modules[value[1][1][1]] ?? ""
+    alloc name := value[1][2]
+    if name not in (GIVES[module] ?? []) { return none }
+    alloc called := value[1][1][1] + "." + name
+    alloc args := value[2]
+    alloc how := length(args) > 0 and args[0][0] == "id" ? f": '{args[0][1]} := {called}({args[0][1]}{length(args) > 1 ? ", ..." : ""})'" : ""
+    append(found, [place, f"{called} changes nothing, it gives a new {NEW[module]}{how}"])
+}
+
+# In the files of a program, [[file, its statements], ...] as cc.checked_units() gives them, without
+# std/ and packages. What is found, as `omg --check` says it. `wrong`: what it has said already, and
+# about these lines there is nothing more to say.
+proc notes(units: [List], main: String, wrong: [String]): [String] {
+    methods := {}
+    for unit in units {
+        for stmt in unit[1] {
+            if stmt[0] == "class" { for method in stmt[5] + stmt[6] { methods[method[0]] := true } }
+        }
+    }
+    alloc told := {}
+    for line in wrong { told[line[:str_find(line, ": ", str_find(line, "\", line "))]] := true }
+    alloc out := []
+    for unit in units {
+        alloc file := unit[0]
+        if not cc.is_own_file(file, main) { continue }
+        modules := {}
+        procs := {}
+        for stmt in unit[1] {
+            if stmt[0] == "func" { procs[stmt[1]] := true }
+            if stmt[0] == "import" and stmt[1][:4] == "std/" {
+                alloc name := stmt[1][4:]
+                modules[stmt[2]] := name[-4:] == ".omg" ? name[:-4] : name
+            }
+        }
+        found := []
+        body(unit[1], false)
+        for [place, said] in list.sort_on(found, proc(one) { return cc.line_in(one[0]) }) {
+            alloc where := f"File \"{file}\", line {cc.line_in(place)}"
+            if has_key(told, where) == false { append(out, f"{where}: {said}") }
+        }
+    }
+    return out
+}

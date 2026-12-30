@@ -183,7 +183,8 @@ emit file_exists("no such file")        # false
 - Read the message from below, and look at the line it names.
 - A misspelt name and a call with too few values or too many are found before the first line runs.
   `omg --check program.omg` also finds fields that an object does not have and values of the wrong kind,
-  without running anything.
+  without running anything. And it names lines that do nothing, such as `list.sort(names)`, which gives a new list that
+  nobody takes, and a proc whose last line is a value without `return`.
 - Put `emit f"here: {width}"` where you want to know what a variable holds.
 - `facts width > 0` ends the program with an AssertionError when it is not so. It says what
   you take for granted, and shows when you are wrong about it.

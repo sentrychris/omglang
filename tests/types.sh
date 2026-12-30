@@ -1,7 +1,7 @@
 #!/bin/bash
 # Types that are written in a program, and what `omg --check` finds out
-# about kinds of values without running it (src/types.omg, src/flow.omg), and
-# about what will go away (src/outdated.omg).
+# about kinds of values without running it (src/types.omg, src/flow.omg),
+# about what will go away (src/outdated.omg) and about lines that do nothing (src/idle.omg).
 # What a type does while a program runs is in tests/conformance/types.omg.
 
 set -u
@@ -41,6 +41,11 @@ assert_eq "a wrong type makes --check fail" 1 $?
 types_marks outdated.omg outdated.omg
 "$OMG_NATIVE" --check tests/types/outdated.omg >/dev/null 2>&1
 assert_eq "what is outdated does not" 0 $?
+types_marks idle.omg idle.omg
+"$OMG_NATIVE" --check tests/types/idle.omg >/dev/null 2>&1
+assert_eq "nor do lines that do nothing" 0 $?
+assert_eq "the library has all the procs that change nothing" "" \
+    "$("$OMG_NATIVE" tests/types/idle_names.omg 2>&1 | tr -d '\r')"
 
 # Real programs are right, so there is nothing to say about them. Those of the
 # tests use the rest of tools/ with other values than the programs do; the ones in

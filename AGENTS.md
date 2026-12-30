@@ -151,6 +151,7 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
 | `src/types.omg` | Finds wrong kinds of values for `omg --check`, from types that are written and from what is stored where |
 | `src/flow.omg` | The same for the whole program: follows every value from the line that makes it to those that use it |
 | `src/outdated.omg` | What a program uses that will go away, for `omg --check` |
+| `src/idle.omg` | Lines that do nothing (a value alone, `list.sort(xs)`), for `omg --check` |
 | `src/profile.omg` | Watches a program for `omg --profile` and writes the report |
 | `src/cover.omg` | Adds up which statements ran for `omg --cover` and writes the report |
 | `src/doc.omg`, `src/words.omg` | What `omg --doc` says: reads the comments of modules (for `docs/std` too); the words about builtins, keywords and operators, which the language server shows as well |

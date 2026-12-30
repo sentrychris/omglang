@@ -252,6 +252,13 @@ The compiler notes every `module.name` while it checks (`cc_members_used`), so s
 no trouble; this file reads the comments and picks those that are marked. The language server
 reads the same comments with `marks()`, and finds the uses itself.
 
+### `src/idle.omg`: what does nothing?
+
+`omg --check` names a value that stands alone, a proc of `std/` whose result nobody takes though it does nothing else, and rows of
+a list that are one and the same list ([ADR 126](../adr/0126-lines-that-do-nothing.md)). It reads the trees of
+`cc.checked_units()`, the language server calls it too (`tools/lsp/kinds.omg`), and the exit code stays 0. It must not say anything
+about a line that somebody can mean: try a change with `omg --check` on all programs of the repository.
+
 ## The bytecode (`.omgb`)
 
 Defined three times, in `src/compiler.omg` (writer), `src/vm.omg`

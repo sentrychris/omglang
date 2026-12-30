@@ -76,6 +76,7 @@ procs here, of the language or of a module:
 | `xs.append(x)`, `xs.pop()` | `append(xs, x)`, `list_pop(xs)` |
 | `sorted(xs)`, `sorted(xs, key=len)`, `reversed(xs)` | `list.sort(xs)`, `list.sort_on(xs, length)`, `list.reverse(xs)` |
 | `[0] * 9`, `"-" * 40` | `list_repeat(0, 9)`, `str.repeat("-", 40)` |
+| `[[0] * 3 for _ in range(3)]` | `[list_repeat(0, 3) for _ in 0..3]` |
 | `sum(xs)`, `min(xs)`, `max(xs)` | `list.sum(xs)`, `list.min(xs)`, `list.max(xs)` |
 | `s.split(",")`, `s.split()` | `str.split(s, ",")`, `str.words(s)` |
 | `", ".join(xs)` | `list_join(xs, ", ")` |
