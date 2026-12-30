@@ -550,6 +550,8 @@ for key: String, value: Int in {a: 1} { emit key + value }
 | `(proc(): Int)?` | brackets put a type together. `proc(): Int?` gives an `Int?`; `proc(): Int \| Bool` is a SyntaxError that asks for them |
 | `Json`, `m.Json` | what stands behind `type Json :=` here, or in the file that is imported as `m` |
 | `Shape`, `m.Shape` | what has all that the [interface](#interfaces) asks for |
+| `T` | in what is declared with `<T>` behind its name: a [type parameter](#type-parameters) |
+| `Stack<Int>`, `m.Pair<Int, String>` | a class, interface or `type` that has type parameters, with these for them. `Stack` alone has `Any` for each |
 | `Any` | everything, the same as no type |
 
 - **What is written holds.** A value of another kind raises a TypeError
@@ -653,6 +655,47 @@ emit {name: "x"} is Shape               # false
 - It is declared at the top level of a file, before or after it is used, and is a type like those of `type NAME :=`:
   no value, one of the names that the file declares once, `m.Shape` in another file. `interface` is a word only in
   front of a name; a variable may be called so.
+
+### Type parameters
+
+```omg
+class Box<T> {
+    alloc of: T
+    proc init(of: T) { self.of := of }
+    proc map<U>(f: proc(T): U): Box<U> { return Box(f(self.of)) }
+}
+type Maybe<T> := T | None
+interface Source<T> { proc next(): T? }
+class Counter extends Box<Int> { proc next(): Int? { self.of += 1  return self.of } }
+
+proc take<T>(from: Source<T>, n: Int): [T] {
+    alloc out: [T] := []
+    for _ in 0..n {
+        alloc x: Maybe<T> := from.next()
+        if x == none { break }
+        append(out, x)
+    }
+    return out
+}
+proc sum<N: Int | Float>(xs: [N], zero: N): N {
+    for x in xs { zero += x }
+    return zero
+}
+emit sum(take(Counter(0), 3), 0)            # 6
+```
+
+- `<A, B: Bound>` stands behind the name of a proc, a method, a class, an interface or a `type`, never behind a `proc` without a name.
+  A bound is a type and may speak of the parameters before it.
+- **They are gone while the program runs.** A value for `T` only has to fit the bound, and without one everything does. `Box<Int>` tests for a
+  `Box`. Only what `type` names is tested with the types put in: `Maybe<Int>` takes an Int or `none`.
+- So `T` is no value (`T()`, `x is T` and `emit T` are UndefinedIdentErrors), and calls, `is` and what makes an object take the name alone:
+  `Box(5)`, `x is Box`. `Box<Int>(5)` compares, and is a SyntaxError in the end.
+- `T` hides a class or type of the file with that name. The name of a kind (`Int`), a name twice, and that of a parameter around it are SyntaxErrors,
+  and so is a class's `T` in something `static`, which belongs to no object.
+- As many types as there are parameters, or none at all. A list of Ints is `[Int]`, not `List<Int>`.
+- `omg --check` works out what they stand for: `Box(5)` is a `Box<Int>`, `sum([1, 2], 0)` an Int, and `box.of` of a `Box<Int>` an Int. A variable that is to
+  hold Ints from the start says so: `alloc xs: Stack<Int> := Stack()`. Where the values say nothing of a parameter, or `init` does not use it, it is `Any`,
+  and nothing is reported.
 
 ### Asking with `is`
 
