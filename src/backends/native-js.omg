@@ -77,7 +77,7 @@ proc js_fn_name(idx: Int): String {
 # How many arguments the builtins take; `name` is omg_name in omg_rt.js.
 alloc JS_BUILTINS := freeze({
     length: [1], chr: [1], ascii: [1], freeze: [1], dict_keys: [1],
-    has_key: [2], _omg_has: [2], dict_delete: [2], list_repeat: [2], bytes_repeat: [2], bytes_shared: [1],
+    has_key: [2], _omg_has: [2], _omg_fits: [3], dict_delete: [2], list_repeat: [2], bytes_repeat: [2], bytes_shared: [1],
     shared_make: [1], shared_open: [1], shared_remove: [1], process_confine: [0],
     to_bytes: [1], value_to_bytes: [1, 2], bytes_to_value: [1, 2],
     bytes_copy: [5], append: [2], list_pop: [1, 2], list_truncate: [2],
@@ -87,7 +87,7 @@ alloc JS_BUILTINS := freeze({
     string_bytes: [1], bytes_to_string: [1], float_bits: [1],
     bits_to_float: [1], exit_with_error: [1], exit: [1], print: [1],
     call_builtin: [2], read_file: [1], file_open: [2, 3], file_read: [1, 2],
-    file_size: [1], file_mtime: [1], umask: [0, 1], user_ids: [0],
+    file_size: [1], file_mtime: [1], umask: [0, 1], user_ids: [0], system_authorities: [0],
     file_set_owner: [3], tcp_peer_user: [1], file_info: [1, 2],
     disk_space: [1], link_target: [1], make_link: [2], file_set_mtime: [2],
     file_set_times: [3, 4], file_sync: [1], disk_sync: [0], file_truncate: [2], make_hard_link: [2], make_fifo: [2],
@@ -107,14 +107,14 @@ alloc JS_BUILTINS := freeze({
     tcp_read: [2], tcp_write: [2, 3], tcp_close: [1], tcp_nonblocking: [2],
     tcp_peer: [1], tcp_local: [1], tcp_poll: [3], udp_open: [2],
     udp_send: [4], udp_recv: [2], udp_set: [2], udp_error: [1], tcp_finish: [1], dns_lookup: [1], interrupted: [0],
-    window_open: [3], window_draw: [3], window_poll: [1], window_close: [1],
+    window_open: [3, 4], window_scale: [0], window_draw: [3], window_poll: [1], window_close: [1],
     window_title: [2], window_cursor: [2], clipboard_get: [1],
     clipboard_set: [2], random_bytes: [1], type_of: [1], same: [2], audio_open: [2],
     audio_write: [3], audio_played: [1], audio_pause: [2], audio_close: [1],
     ffi_open: [1], ffi_sym: [2], ffi_call: [3], ffi_close: [1],
     ffi_alloc: [1], ffi_free: [1], ffi_read: [3], ffi_write: [4],
-    ffi_callback: [2], ffi_callback_free: [1], fork: [0],
-    co_make: [1, 2], co_run: [1, 2], co_fail: [2], co_value: [1], co_rest: [1], co_wait: [1],
+    ffi_callback: [2], ffi_callback_free: [1], fork: [0, 1],
+    co_make: [1, 2], co_run: [1, 2], co_fail: [2], co_value: [1, 2], co_rest: [1], co_wait: [1], co_ready: [1],
     error_trail: [0], error_trail_back: [2], error_taken: [1], traceback: [0]
 })
 
@@ -591,7 +591,7 @@ proc call_raw(b: Dict, stack: [List], name: String, n: Int, at: Int) {
 # them. True: it yields what this gives. The others are called like a value.
 alloc WAITING := freeze({
     co_rest: ["omg_go_rest", true], co_wait: ["omg_go_wait", true],
-    co_run: ["omg_go_run", false], co_fail: ["omg_go_fail", false], call_builtin: ["omg_go_builtin", false]
+    co_run: ["omg_go_run", false], co_fail: ["omg_go_fail", false], sleep_ms: ["omg_go_sleep", false], call_builtin: ["omg_go_builtin", false]
 })
 
 # The procs in which that can happen.
@@ -673,6 +673,8 @@ proc now_set(b: Dict, name: String) {
 # Of what was noted, only the first `n` still hold: where ways meet, what is
 # known is what was known before they parted.
 proc forget(b: Dict, n: Int) {
+    # Nothing has been noted since, so no scope kept more than that either.
+    if length(b.trail) <= n { return none }
     loop length(b.trail) > n { dict_delete(b.is_set, list_pop(b.trail)) }
     for s in b.scopes {
         if s.kept > n { s.kept := n }
@@ -955,7 +957,7 @@ proc make_value(b: Dict, stack: [List], i: Int): Bool {
             }
             return true
         }
-        call_of(b, stack, builtin_js(arg[0], arg[1]), arg[1], position(b, i), arg[0] == "has_key" or arg[0] == "_omg_has" or arg[0] == "same" ? K_BOOL : K_VALUE)
+        call_of(b, stack, builtin_js(arg[0], arg[1]), arg[1], position(b, i), arg[0] == "has_key" or arg[0] == "_omg_has" or arg[0] == "_omg_fits" or arg[0] == "same" ? K_BOOL : K_VALUE)
         return true
     }
     if op == "EXPECT" {
@@ -1007,17 +1009,21 @@ proc make_value(b: Dict, stack: [List], i: Int): Bool {
 # The expression that a conditional jump at `i` and its two ways come to,
 # if each of them only leaves one value on the stack: [expression, where to
 # go on], or false. That is how `a ? b : c`, `and` and `or` are compiled.
-proc choice(b: Dict, i: Int, test: List): Bool | List {
+# `around`: how many others it is in. Each makes the expression one deeper, so
+# at some point it cannot be one any more, and there is no need to read on: in a
+# long chain each `? :` would read all that follow it, only to find that out.
+proc choice(b: Dict, i: Int, test: List, around: Int := 0): Bool | List {
+    if around > X_MOST { return false }
     alloc second := b.code[b.lo + i][1] - b.lo
     if second <= i + 1 or b.flow.sources[second] != 1 { return false }
     alloc jump := b.code[b.lo + second - 1]
     if jump[0] != "JUMP" or jump[1] - b.lo <= second { return false }
     alloc goal := jump[1] - b.lo
     alloc known := length(b.trail)
-    alloc yes := one_value(b, i + 1, goal)
+    alloc yes := one_value(b, i + 1, goal, around + 1)
     forget(b, known)
     if yes == false or yes[1] != second - 1 { return false }
-    alloc no := one_value(b, second, goal)
+    alloc no := one_value(b, second, goal, around + 1)
     forget(b, known)
     if no == false { return false }
     alloc x := yes[0]
@@ -1071,7 +1077,7 @@ proc is_truth(x: List): Bool {
 # What the instructions from `i` on leave on the stack before they get to
 # `goal`, if that is one value and they do nothing else: [expression, where
 # they stop], or false.
-proc one_value(b: Dict, i: Int, goal: Int): Bool | List {
+proc one_value(b: Dict, i: Int, goal: Int, around: Int): Bool | List {
     alloc stack := []
     loop i < goal {
         alloc instr := b.code[b.lo + i]
@@ -1087,7 +1093,7 @@ proc one_value(b: Dict, i: Int, goal: Int): Bool | List {
         }
         if b.flow.loop_end[i] >= 0 or length(stack) < be.stack_effect(instr, b.ctx["funcs"])[0] { return false }
         if op == "JUMP_IF_FALSE" {
-            alloc x := choice(b, i, list_pop(stack))
+            alloc x := choice(b, i, list_pop(stack), around)
             if x == false { return false }
             append(stack, x[0])
             i := x[1]

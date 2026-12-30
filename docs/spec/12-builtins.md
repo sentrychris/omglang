@@ -18,7 +18,7 @@ emit length([1])                # mine
 ```omg
 ;;;omg
 alloc measure := length
-emit [measure("abc"), [n |> hex for n in [10, 255]], measure == length]         # [3, [a, ff], true]
+emit [measure("abc"), [n |> hex for n in [10, 255]], measure == length]         # [3, ["a", "ff"], true]
 ```
 
 **[builtins.arguments]** What is given is tested before anything happens: a wrong number of arguments is a TypeError, and in a call by the name of the function a [SyntaxError](06-procs.md) before the program runs. A value of a kind that the function does not take is a TypeError, and one of the right kind with which it can do nothing a ValueError.
@@ -129,7 +129,7 @@ emit [pow(2, 10), pow(2, -1)]   # [1024, 0.5]
 
 ```omg
 ;;;omg
-emit [hex(255), hex(-255), binary(5), binary(5, 8), binary(-1, 4)]      # [ff, -ff, 101, 00000101, 1111]
+emit [hex(255), hex(-255), binary(5), binary(5, 8), binary(-1, 4)]      # ["ff", "-ff", "101", "00000101", "1111"]
 binary(5, 0)                    # ValueError
 ```
 
@@ -162,7 +162,7 @@ str_find("a5", 5)               # TypeError
 
 ```omg
 ;;;omg
-emit [chr(0x20AC), ascii("€")]  # [€, 8364]
+emit [chr(0x20AC), ascii("€")]  # ["€", 8364]
 chr(0xD800)                     # ValueError
 ```
 
@@ -170,7 +170,7 @@ chr(0xD800)                     # ValueError
 
 ```omg
 ;;;omg
-emit [string_bytes("é"), bytes_to_string([72, 105])]    # [[195, 169], Hi]
+emit [string_bytes("é"), bytes_to_string([72, 105])]    # [[195, 169], "Hi"]
 ```
 
 **[builtins.join]** `list_join(xs, s)` is the Strings of a List with the String `s` between them. An item that is no String is a TypeError.
@@ -236,7 +236,7 @@ bytes_copy(b, 0, b, 2, 3)       # IndexError
 
 ```omg
 ;;;omg
-emit [dict_keys({b: 1, a: 2}), has_key({a: none}, "a"), has_key(5, "a")]        # [[b, a], true, false]
+emit [dict_keys({b: 1, a: 2}), has_key({a: none}, "a"), has_key(5, "a")]        # [["b", "a"], true, false]
 ```
 
 **[builtins.delete]** `dict_delete(d, k)` takes a key out of the Dict itself and says whether it was there. The others keep their order.
@@ -305,4 +305,16 @@ emit stdin_readline() == false          # true
 ```omg
 ;;;omg
 read_file("there is no such file")      # FileError.NotFound
+```
+
+**[builtins.authorities]** `system_authorities()` gives the certificates that the system trusts as authorities for servers of TLS and those that it refuses: a Dict with the Lists `trusted` and `refused`, each certificate as a byte list (DER). What is refused goes before what is trusted. The order in them means nothing, and the same certificate can be there twice. Where a system does not say it, as Linux and JavaScript, it is `SystemError.Unsupported`, not two empty Lists. Nobody is asked anything, and nothing is fetched from the network.
+
+```omg
+;;;omg
+try {
+    emit [type_of(l) == type_of([]) for l in list_of(system_authorities())] == [true, true]     # true
+} except _: SystemError.Unsupported {
+    emit true
+}
+proc list_of(all) { return [all.trusted, all.refused] }
 ```

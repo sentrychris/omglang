@@ -29,15 +29,21 @@ kinds_watch() {
 if "$OMG_NATIVE" --build tests/kinds/watch.omg "$KINDS_DIR/watch" >"$KINDS_DIR/build.log" 2>&1; then
     pass "the watcher builds"
     # Four at a time. A call behind each instruction makes deep_values and
-    # stdlib_long, which go through millions of them, take minutes.
+    # stdlib_long, which go through millions of them, take minutes. Those of
+    # the others that take longest begin.
     corpus_place "$KINDS_DIR/place"
-    for kinds_file in tests/conformance/*.omg; do
-        case $(basename "$kinds_file") in deep_values.omg | stdlib_long.omg) continue ;; esac
+    kinds_seen=" deep_values stdlib_long "
+    kinds_long=(operators_errors bytes_shared stdlib_time copying stdlib_files int_edges large_lists dict_holes)
+    for kinds_file in "${kinds_long[@]/#/tests/conformance/}" tests/conformance/*.omg; do
+        kinds_file="${kinds_file%.omg}.omg"
+        case "$kinds_seen" in *" $(basename "$kinds_file" .omg) "*) continue ;; esac
+        [ -f "$kinds_file" ] || continue
+        kinds_seen="$kinds_seen$(basename "$kinds_file" .omg) "
         while [ "$(jobs -rp | wc -l)" -ge 4 ]; do wait_for_one; done
         kinds_watch "$kinds_file" &
     done
     wait
-    kinds_wrong=$(grep -a -m 3 '^KINDS:' "$KINDS_DIR"/*.out | sed 's|.*/||' | head -n 20)
+    kinds_wrong=$(grep -a -m 3 '^KINDS:' "$KINDS_DIR"/*.said "$KINDS_DIR"/*.out | sed 's|.*/||' | head -n 20)
     assert_eq "nothing wrong is said of the programs in tests/conformance" "" "$kinds_wrong"
     kinds_part=$(cat "$KINDS_DIR"/*.said | awk '{said += $1; all += $3} END {print (all > 0 && said * 2 > all) ? "yes" : "only of " said " in " all}')
     assert_eq "something is said of more than half of what leaves a value" "yes" "$kinds_part"

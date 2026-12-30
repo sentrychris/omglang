@@ -42,6 +42,7 @@ Working with text. [More](str.md)
 - [`str.center(s: String, width: Int, ch: String := " "): String`](str.md#center): `s` in the middle of `width` characters.
 - [`str.wrap(s: String, width: Int): String`](str.md#wrap): `s` in lines of at most `width` characters, broken between words.
 - [`str.chars(s: String): [String]`](str.md#chars): The characters of a text as a list.
+- [`str.quoted(s: String): String`](str.md#quoted): `s` as it is written in a program: in quotes, with `\n` for the end of a line.
 - [`str.reverse(s: String): String`](str.md#reverse): `s` from its end to its beginning.
 - [`str.index_of(s: String, sub: String): Int`](str.md#index_of): Where `sub` begins in `s`, or -1.
 - [`str.last_index_of(s: String, sub: String): Int`](str.md#last_index_of): Where the last `sub` in `s` begins, or -1.
@@ -123,8 +124,8 @@ Queues in which the most urgent comes first, and the largest few of many. [More]
 - [`heap.make_min_heap(): Dict`](heap.md#make_min_heap): A queue for numbers or texts in which the smallest comes first.
 - [`heap.make_max_heap(): Dict`](heap.md#make_max_heap): A queue for numbers or texts in which the greatest comes first.
 - [`heap.heap_sort(xs: List): List`](heap.md#heap_sort): The items of a list in order, as a new list.
-- [`heap.nlargest(xs: List, k: Int): List`](heap.md#nlargest): The `k` greatest of a list, the greatest first.
-- [`heap.nsmallest(xs: List, k: Int): List`](heap.md#nsmallest): The `k` smallest of a list, the smallest first.
+- [`heap.nlargest(xs: List, k: Int, key_fn: Proc | Dict | None := none): List`](heap.md#nlargest): The `k` greatest of a list, the greatest first: numbers, texts, or lists of those, of which the second counts when the first are equal.
+- [`heap.nsmallest(xs: List, k: Int, key_fn: Proc | Dict | None := none): List`](heap.md#nsmallest): The `k` smallest of a list, the smallest first, or those for which `key_fn` gives the least.
 
 ## std/math
 
@@ -242,7 +243,7 @@ Reading and writing files, and folders with everything in them. [More](files.md)
 
 Taking paths of files apart and putting them together. [More](path.md)
 
-- [`path.is_abs(p: String): Bool`](path.md#is_abs): Does this path begin at the top, with `/`, `\` or a drive such as `C:/`?
+- [`path.is_abs(p: String): Bool`](path.md#is_abs): Does this path begin at the top, with `/`?
 - [`path.normalize(p: String): String`](path.md#normalize): The same path written in the shortest way: without `.`, `..`, doubled separators and one at the end.
 - [`path.join(a: String, b: String): String`](path.md#join): Two parts of a path put together.
 - [`path.join_all(parts: [String]): String`](path.md#join_all): Any number of parts put together.
@@ -258,6 +259,7 @@ Taking paths of files apart and putting them together. [More](path.md)
 
 What a program is told on the command line. [More](cli.md)
 
+- [`cli.warn(text: String)`](cli.md#warn): A line for the person who started the program: a warning, a mistake, how far it is.
 - [`cli.Program(name: String, about: String := "", version: String? := none)`](cli.md#program): A program, or one of its commands: `cli.Program("tasks", "Keep a list of things to do", "1.0")`.
 - [`flag(name: String, help: String := "", options: Dict := {})`](cli.md#programflag): Something that is switched on by its name: `--loud`.
 - [`option(name: String, help: String := "", options: Dict := {})`](cli.md#programoption): Something with a value: `--port 8080`.
@@ -314,7 +316,7 @@ Checks for your own programs. [More](test.md)
 - [`test.approx(actual: Int | Float, expected: Int | Float, eps: Int | Float := 0.000000001, label := none)`](test.md#approx): Do two numbers differ by `eps` at most?
 - [`test.raises(fn: Proc | Dict, kind: String := "", label := none): String`](test.md#raises): Does calling `fn` raise an error of this kind, or any if none is named?
 - [`test.skip(why: String)`](test.md#skip): Leave the test that is running, because it cannot be done here.
-- [`test.run(module: Dict, only: String := "", all: Bool := false): Dict`](test.md#run): Run the tests of a module: each proc whose name begins with `test_`, or only those with `only` in their names.
+- [`test.run(module: Dict, only: String := "", all: Bool := false, before: Proc? := none): Dict`](test.md#run): Run the tests of a module: each proc whose name begins with `test_`, or only those with `only` in their names.
 - [`test.suite(name: String): Dict`](test.md#suite): The other way, for a program that is its own test: a set of checks that are counted, and go on after one that does not hold.
 
 ## std/time
@@ -441,12 +443,12 @@ Programs with windows: buttons, texts, lists, tables, menus and dialogs. [More](
 - [`ui.Area(name: String, text: String := "", fn: Proc? := none)`](ui.md#area): Many lines to type into, otherwise as a `Field`.
 - [`ui.List(name, items := [], fn := none)`](ui.md#list): A list of texts of which one can be chosen; with `many` several.
 - [`ui.Table(name, columns, rows := [], fn := none)`](ui.md#table): Rows of values below the names of columns, which are made with `column`.
-- [`ui.column(title: String, width: Int := 0): Dict`](ui.md#column): A column of a `Table`: its name, and how wide it is, 0 for what is left over.
+- [`ui.column(title: String, width: Int := 0): Dict`](ui.md#column-1): A column of a `Table`: its name, and how wide it is, 0 for what is left over.
 - [`ui.MenuBar(menus: [List])`](ui.md#menubar): The menus at the top of a window: `ui.MenuBar([["File", items], ["Help", items]])`.
 - [`ui.item(text: String, key: String := "", fn: Proc? := none): Dict`](ui.md#item): Something in a menu: its text, a key that does the same, such as "Ctrl+S" or "" for none, and what it does.
 - [`ui.tick(text: String, on: Bool, fn: Proc): Dict`](ui.md#tick): Something in a menu that is on or off.
 - [`ui.more(text: String, items: [Dict] | Proc): Dict`](ui.md#more): A menu in a menu.
-- [`ui.line(): Dict`](ui.md#line): A line between the items of a menu.
+- [`ui.line(): Dict`](ui.md#line-1): A line between the items of a menu.
 - [`ui.message(win, title: String, says: String, kind: String := "info"): Dict`](ui.md#message): Tell something in a dialog.
 - [`ui.confirm(win, title: String, says: String, yes: String, danger: Bool, fn: Proc): Dict`](ui.md#confirm): Ask whether to do something.
 - [`ui.prompt(win, title: String, name: String, start: String, yes: String, fn: Proc): Dict`](ui.md#prompt): Ask for a line of text.
@@ -468,13 +470,50 @@ Programs with windows: buttons, texts, lists, tables, menus and dialogs. [More](
 - [`ui.use_wishes(): Bool`](ui.md#use_wishes): The scale and the theme from the environment, once more.
 - [`ui.save_picture(win, path: String)`](ui.md#save_picture): Save what a window shows as a picture.
 
+## std/tasks
+
+Do several things at once: answer many connections, wait for several programs, stop what takes too long. [More](tasks.md)
+
+- [`tasks.Task(work, scope, group)`](tasks.md#task): What `start` gives: a task that runs or has ended.
+- [`result()`](tasks.md#taskresult): What its proc has returned.
+- [`cancel()`](tasks.md#taskcancel): Tells it to end: a CancelledError is raised where it waits.
+- [`tasks.Group(owner)`](tasks.md#group): What `group` hands to its proc, to start tasks with.
+- [`start(work: Proc | Dict): Dict`](tasks.md#groupstart): A new task that does `work()`.
+- [`cancel()`](tasks.md#groupcancel): Ends all its tasks, and its proc where that waits the next time.
+- [`tasks.group(work: Proc | Dict)`](tasks.md#group-1): Does `work(g)`, which starts tasks with `g.start`, and returns what that returns, once all the tasks have ended.
+- [`tasks.within(ms: Int, work: Proc | Dict)`](tasks.md#within): Does `work()` and returns what that returns, if it takes at most so many milliseconds.
+- [`tasks.shielded(ms: Int, work: Proc | Dict)`](tasks.md#shielded): The same for what still has to be done after the task was cancelled, such as telling the other side: `work()` can wait once more, for so many milliseconds.
+- [`tasks.pause()`](tasks.md#pause): Lets the others go on that can.
+- [`tasks.current()`](tasks.md#current): The task that runs, or `none` outside of tasks.
+- [`tasks.until_interrupted()`](tasks.md#until_interrupted): Waits until somebody wants the program to end: with Ctrl-C, or the system.
+- [`tasks.map(items: List, work: Proc | Dict, most: Int := 100): List`](tasks.md#map): Does `work(item)` for all of them, at most so many at a time, and returns the results in the order of the items.
+- [`tasks.first(works: List)`](tasks.md#first): Does all of these at once and returns what the first to end returns; the others are cancelled.
+- [`tasks.serve(listener: Int, handler: Proc | Dict, options: Dict := {})`](tasks.md#serve): Accepts connections and does `handler(connection)` in a task for each, for ever; closes the connection when that has ended.
+- [`tasks.Channel(room: Int := 0)`](tasks.md#channel): Hands values from one task to another.
+- [`send(value)`](tasks.md#channelsend): Puts a value in, and waits while there is no room.
+- [`more(): Bool`](tasks.md#channelmore): Is there a value, now or later?
+- [`receive()`](tasks.md#channelreceive): The oldest value; waits until there is one.
+- [`close()`](tasks.md#channelclose): Nothing more will be sent.
+- [`tasks.Lock(most: Int := 1)`](tasks.md#lock): For what only one task may do at a time, or only so many: `l.hold(work)` does `work()` when it is its turn, and lets the next one in when that has ended, also with an error.
+- [`hold(work: Proc | Dict)`](tasks.md#lockhold): Does `work()` when it is its turn, and returns what that returns.
+- [`take()`](tasks.md#locktake): Waits for its turn, and keeps the others out until somebody calls `give()`.
+- [`give()`](tasks.md#lockgive): Lets the next one in.
+
 ## std/workers
 
 Spread work over the processors of the machine. [More](workers.md)
 
 - [`workers.count(): Int`](workers.md#count): How many processors this program may use.
-- [`workers.map(work: Proc | Dict, items: List): List`](workers.md#map): What `work` makes of each item, in their order.
-- [`workers.map_with(work: Proc | Dict, items: List, options: Dict): List`](workers.md#map_with): The same with options: `workers`, how many copies, at most one for each item, and `classes`, those of the objects in the results.
+- [`workers.map(items: List | Proc | Dict, work: Proc | Dict | List): List`](workers.md#map): What `work` makes of each item, in their order.
+- [`workers.map_with(items: List | Proc | Dict, work: Proc | Dict | List, options: Dict): List`](workers.md#map_with): The same with options: `workers`, how many copies, at most one for each item, and `classes`, those of the objects in the results.
+- [`workers.crew(work: Proc | Dict, copies: Int? := none, classes: List := []): Dict`](workers.md#crew): Copies of this program that stay and wait for work: one for each processor, or `copies` of them.
+- [`workers.Crew(work: Proc | Dict, copies: Int? := none, classes: List := [])`](workers.md#crew-1): What `crew` gives.
+- [`ask(item)`](workers.md#crewask): What `work(item)` returns, done by one of the copies; waits until one is free.
+- [`map(items: List): List`](workers.md#crewmap): What `work` makes of each item, in their order.
+- [`close()`](workers.md#crewclose): The copies end; those that work do so when they are ready.
+- [`workers.listen(host: String, port: Int): Int`](workers.md#listen): The listening socket for this address, as `tcp_listen(host, port)` gives it.
+- [`workers.copies(work: Proc | Dict, n: Int? := none, options: Dict := {})`](workers.md#copies): Does `work(i)` in several copies of this program at once, with 0, 1, 2 and so on for `i`: one for each processor, or `n` of them.
+- [`workers.leaving(): Bool`](workers.md#leaving): Is this a copy that is to take no more work, since the program is to end or a later version does the work?
 
 ## std/ffi
 
@@ -508,11 +547,11 @@ Calling libraries that are written in C, and the memory they work with. [More](f
 - [`ffi.Callback(sig, fn)`](ffi.md#callback): A proc that C can call, at the address `ptr`: what `ffi.callback` gives.
 - [`free()`](ffi.md#callbackfree): C may not call it any more.
 - [`ffi.open(path: String): Library`](ffi.md#open): Load a library: a name that the system finds, or a path.
-- [`ffi.buffer(size: Int): Buffer`](ffi.md#buffer): Memory of so many bytes, all zero.
+- [`ffi.buffer(size: Int): Buffer`](ffi.md#buffer-1): Memory of so many bytes, all zero.
 - [`ffi.from_bytes(b: List): Buffer`](ffi.md#from_bytes): Memory with these bytes in it.
 - [`ffi.from_cstr(s: String): Buffer`](ffi.md#from_cstr): Memory with a text in it as C has them, with a zero byte at its end.
 - [`ffi.from_wstr(s: String): Buffer`](ffi.md#from_wstr): Memory with a text in it as functions of Windows want them whose names end with `W`.
 - [`ffi.struct_def(fields: List): Struct`](ffi.md#struct_def): A `struct`, from a list of its fields in their order: `[name, kind]`, or `[name, kind, count]` for an array.
-- [`ffi.callback(sig: String, fn: Proc | Dict): Callback`](ffi.md#callback): A proc for a function that wants the address of one.
+- [`ffi.callback(sig: String, fn: Proc | Dict): Callback`](ffi.md#callback-1): A proc for a function that wants the address of one.
 - [`ffi.is_windows(): Bool`](ffi.md#is_windows): Is this Windows?
 - [`ffi.libc(): Library`](ffi.md#libc): The C library of the system: `msvcrt.dll` on Windows, and what every program is linked with elsewhere.

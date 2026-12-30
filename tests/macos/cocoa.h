@@ -6,24 +6,25 @@
  *   up CODE FLAGS CHARACTERS PLAIN
  *   mouse TYPE X Y FLAGS BUTTON         (from the bottom left, as AppKit has it)
  *   wheel Y PRECISE X Y                 (how far, and where)
- *   size W H    red    quit    blur    focus    window N    wait
+ *   size W H    scale S    red    quit    blur    focus    window N    wait
  *
  * "window N" is the window that what comes next is for, from 1. "wait" is an end
- * of the queue, once. It is strict: a message that it does not know, or one to an
+ * of the queue, once. "scale S" is how many pixels make a point, side by side, on the
+ * screen that the window is on now; at first it is MACHRUN_SCALE. It is strict: a message that it does not know, or one to an
  * object that is gone, ends the program with 99. Whether AppKit behaves like this
  * is what a real Mac has to say (tests/macos-window.sh there). */
 
 enum { K_CLASS = 1, K_OBJECT, K_STRING, K_NUMBER, K_DICT, K_ARRAY, K_WINDOW, K_VIEW, K_LAYER, K_BUTTON, K_MENU,
-       K_ITEM, K_APP, K_EVENT, K_SIGNATURE, K_CALL, K_COLOR, K_CURSOR, K_BOARD, K_SURFACE, K_GONE };
+       K_ITEM, K_APP, K_EVENT, K_SIGNATURE, K_CALL, K_COLOR, K_CURSOR, K_BOARD, K_SURFACE, K_TEXT, K_SCREEN, K_GONE };
 typedef struct Obj {
-    long magic; int kind, refs; const char *name; char *text; long n; double box[4]; int type, code, button, precise;
-    long flags; struct Obj *window, *target, *view, *layer, *red, *contents, *to; long action; long args[8]; char out[32];
-    long w, h; unsigned char *pixels; int locked;
+    long magic; int kind, refs; const char *name; char *text; long n; double box[4], scale; int type, code, button, precise;
+    long flags; struct Obj *window, *target, *view, *layer, *red, *contents, *to; long action; long args[16]; char out[32];
+    long w, h; unsigned char *pixels; int locked, counted;
 } Obj;
 #define MAGIC 0x4F424A4543544F4DL
 static FILE *mw_log;
 static Obj *mw_windows[64], *mw_keywin, *mw_cur, *mw_menu, *mw_string, *mw_plain, *mw_quit_item;
-static int mw_n, mw_pools, mw_at = 1, mw_in_change, mw_named_n;
+static int mw_n, mw_pools, mw_at = 1, mw_in_change, mw_named_n, mw_dead;
 static struct { const char *name; Obj o; } mw_named[64];
 static char *mw_names[256];
 
@@ -89,6 +90,7 @@ static Obj *mw_next(void) {
         }
         /* A thing of the system's, that the program hears of by an event of no kind it knows. */
         if (!strcmp(word, "size")) sscanf(line, "%*s %lf %lf", &w->box[2], &w->box[3]);
+        else if (!strcmp(word, "scale")) sscanf(line, "%*s %lf", &w->scale);
         else if (!strcmp(word, "red")) mw_press(w->red->target, w->red->action, w->red);
         else if (!strcmp(word, "quit")) mw_press(mw_quit_item->target, mw_quit_item->action, mw_quit_item);
         else if (!strcmp(word, "blur")) mw_keywin = NULL;
@@ -99,6 +101,7 @@ static Obj *mw_next(void) {
     }
     return NULL;
 }
+static double mw_scale_now(void) { return getenv("MACHRUN_SCALE") ? atof(getenv("MACHRUN_SCALE")) : 1; }
 static unsigned mw_sum(Obj *s) {
     unsigned v = 2166136261u;
     for (long i = 0; i < s->w * s->h * 4; i++) v = (v ^ s->pixels[i]) * 16777619u;
@@ -122,10 +125,13 @@ static long mw_msg(Obj *o, char *sel, long a, long b, long c, long d) {
     switch (o->kind) {
     case K_CLASS:
         if (IS("alloc")) return (long)mw_make(!strcmp(o->name, "NSWindow") ? K_WINDOW : !strcmp(o->name, "NSMutableArray") ? K_ARRAY :
-            !strcmp(o->name, "NSMenu") ? K_MENU : !strcmp(o->name, "NSMenuItem") ? K_ITEM : (stop("alloc of %s", o->name), 0), o->name);
+            !strcmp(o->name, "NSMenu") ? K_MENU : !strcmp(o->name, "NSMenuItem") ? K_ITEM :
+            !strcmp(o->name, "NSTextView") ? K_TEXT : (stop("alloc of %s", o->name), 0), o->name);
         if (!strcmp(o->name, "NSString") && IS("stringWithUTF8String:")) return (long)mw_str((char *)a);
         if (!strcmp(o->name, "NSNumber") && IS("numberWithLongLong:")) { Obj *n = mw_make(K_NUMBER, "NSNumber"); n->n = a; return (long)n; }
+        if (!strcmp(o->name, "NSArray") && IS("arrayWithObject:")) { Obj *n = mw_make(K_ARRAY, "NSArray"); n->to = (Obj *)a; n->n = 1; return (long)n; }
         if (IS("dictionary")) return (long)mw_make(K_DICT, "NSMutableDictionary");
+        if (IS("mainScreen")) return (long)mw_one(K_SCREEN, "NSScreen");
         if (IS("sharedApplication")) return (long)mw_one(K_APP, "NSApplication");
         if (IS("invocationWithMethodSignature:")) { Obj *i = mw_make(K_CALL, "NSInvocation"); i->to = (Obj *)a; return (long)i; }
         if (IS("layer")) return (long)mw_make(K_LAYER, "CALayer");
@@ -145,7 +151,7 @@ static long mw_msg(Obj *o, char *sel, long a, long b, long c, long d) {
         break;
     case K_CURSOR: if (IS("set")) { mw_cur = o; say("cursor %s", o->name); return 0; } break;
     case K_COLOR: if (IS("CGColor")) return (long)o; break;
-    case K_STRING: if (IS("UTF8String")) return (long)o->text; break;
+    case K_STRING: if (IS("UTF8String")) return (long)o->text; if (IS("length")) return strlen(o->text); break;
     case K_DICT:
         if (IS("setObject:forKey:")) {
             Obj *v = (Obj *)a, *k = (Obj *)b;
@@ -173,6 +179,7 @@ static long mw_msg(Obj *o, char *sel, long a, long b, long c, long d) {
             if (o->to->action != o->action) stop("the signature of another message");
             if (t->kind == K_WINDOW && !strcmp(s, "initWithContentRect:styleMask:backing:defer:")) {
                 memcpy(t->box, (void *)o->args[0], 32);
+                t->scale = mw_scale_now();
                 if (*(long *)o->args[1] != 15 || *(long *)o->args[2] != 2 || *(char *)o->args[3] != 0) stop("another style of window");
                 t->view = mw_make(K_VIEW, "NSView"); t->view->window = t;
                 t->red = mw_make(K_BUTTON, "NSButton");
@@ -180,6 +187,12 @@ static long mw_msg(Obj *o, char *sel, long a, long b, long c, long d) {
                 memcpy(o->out, &t, o->n = 8);
             } else if ((t->kind == K_VIEW || t->kind == K_WINDOW) && !strcmp(s, "frame")) {
                 memcpy(o->out, t->kind == K_VIEW ? t->window->box : t->box, o->n = 32);
+            } else if ((t->kind == K_WINDOW || t->kind == K_SCREEN) && !strcmp(s, "backingScaleFactor")) {
+                double scale = t->kind == K_WINDOW ? t->scale : mw_scale_now();
+                memcpy(o->out, &scale, o->n = 8);
+            } else if (t->kind == K_LAYER && !strcmp(s, "setContentsScale:")) {
+                say("a layer with %g pixels to a point", *(double *)o->args[0]);
+                o->n = 0;
             } else if (t->kind == K_EVENT && !strcmp(s, "locationInWindow")) {
                 memcpy(o->out, t->box, o->n = 16);
             } else if (t->kind == K_EVENT && !strcmp(s, "scrollingDeltaY")) {
@@ -264,10 +277,22 @@ static long mw_msg(Obj *o, char *sel, long a, long b, long c, long d) {
         if (IS("window")) return (long)o->window;
         if (IS("modifierFlags")) return o->flags;
         if (IS("keyCode")) return 0x7F0000 | o->code;
-        if (IS("characters")) return (long)mw_str(o->text);
+        /* Two keys become one letter only when both went to a text view before. */
+        if (IS("characters")) return (long)(o->precise || o->flags & 0x80000 ? mw_str(o->text) : o->to);
         if (IS("charactersIgnoringModifiers")) return (long)o->to;
         if (IS("buttonNumber")) return o->button;
         if (IS("hasPreciseScrollingDeltas")) return 0x7F00 | o->precise;
+        break;
+    case K_TEXT:
+        if (IS("init") || IS("inputContext")) return (long)o;
+        if (IS("discardMarkedText")) return mw_dead = 0;
+        if (IS("interpretKeyEvents:")) {
+            Obj *e = ((Obj *)a)->to;
+            if (e->kind != K_EVENT || e->type != 10) stop("another event than a key for the text view");
+            e->precise = mw_dead;
+            mw_dead = !*e->text && !*e->to->text ? 0 : !*e->text;
+            return 0;
+        }
         break;
     case K_BOARD:
         if (IS("clearContents")) { mw_string = NULL; return 1; }
@@ -283,7 +308,12 @@ FN(objc_msgSend) { return mw_msg((Obj *)a, (char *)b, c, d, e, f); }
 FN(sel_registerName) { return mw_sel((char *)a); }
 FN(objc_getClass) { return (L)mw_one(K_CLASS, (char *)a); }
 FN(objc_autoreleasePoolPush) { return ++mw_pools; }
-FN(objc_autoreleasePoolPop) { if (a != mw_pools--) stop("pools in another order"); return 0; }
+static int trust_out;      /* what security.h has given out and not got back */
+FN(objc_autoreleasePoolPop) {
+    if (a != mw_pools--) stop("pools in another order");
+    if (trust_out) stop("%d things of Security.framework were not given back", trust_out);
+    return 0;
+}
 FN(IOSurfaceCreate) {
     Obj *w = (Obj *)a, *s = mw_make(K_SURFACE, "IOSurface");
     if (w->n != 4 || w->flags != 0x42475241 || w->w < 1 || w->h < 1) stop("another kind of surface");
@@ -301,7 +331,7 @@ FN(IOSurfaceUnlock) {
 FN(IOSurfaceGetBaseAddress) { return (L)((Obj *)a)->pixels; }
 FN(IOSurfaceGetBytesPerRow) { return ((Obj *)a)->w * 4 + 64; }
 FN(IOSurfaceIsInUse) { return 0x7F00000000; }
-FN(CFRelease) { Obj *o = (Obj *)a; if (--o->refs < 0) stop("released too often: %s", o->name); return 0; }
+FN(CFRelease) { Obj *o = (Obj *)a; if (--o->refs < 0) stop("released too often: %s", o->name); trust_out -= o->counted; return 0; }
 FN(CGSessionCopyCurrentDictionary) { return getenv("MACHRUN_NO_SCREEN") ? 0 : (L)mw_make(K_DICT, "session"); }
 FN(pthread_main_np) { return 0x7F00000001; }
 

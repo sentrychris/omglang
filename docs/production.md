@@ -50,7 +50,7 @@ What stands between today and 1.0, the most important first. The number is the i
 | **1.0** | What it makes is right | Random programs give the same as an interpreter that shares no code with it. Before a release, 100,000 of them since the last change of `src/`, on each way | partly: some hundred in every run, thousands by hand, nobody counts them for a release |
 | **1.0** | A mistake that can be known before the program runs is told before it runs, with line, column, and what was probably meant | `syntax`, `places`; [ADR 95](adr/0095-a-name-that-nothing-declares.md), [ADR 107](adr/0107-a-wrong-number-of-values.md) | yes for names and the number of arguments. Kinds of values are told by `omg --check` |
 | **1.0** | A mistake that shows while it runs names the file, line and column of every call on the way | `places` on all four ways; [ADR 90](adr/0090-a-place-is-a-line-and-a-column.md) | yes |
-| **1.0** | A large program compiles, or is told which limit it has reached | `spec`: 20,000 variables in one proc, 5,000 blocks in each other; the browser | partly: macOS interprets programs of more than about 4 MB without a word (L56) |
+| **1.0** | A large program compiles, or is told which limit it has reached | `spec`: 20,000 variables in one proc, 5,000 blocks in each other, and what is too much is told with its line; the browser | yes |
 | | The same source gives the same bytes on every computer, and the compiler can be built from its source without trusting its authors | `rebuild`, `scripts/check-bin.sh` in CI; [ADR 39](adr/0039-binaries-anybody-can-check.md) | yes |
 | | It gets no slower without anybody noticing | `speed.yml` compares each change with main | yes |
 | | There is one front end | The language server is made of the compiler; ADR 91 | partly: being joined, the extension for VS Code had its own |
@@ -81,7 +81,7 @@ What stands between today and 1.0, the most important first. The number is the i
 | | What has to be true | How it is seen | Today |
 | - | ------------------- | -------------- | ----- |
 | **1.0** | What `omg --check` calls wrong is wrong | `types`: 15,040 lines of random programs that it called wrong did fail | yes |
-| **1.0** | The formatter changes no program and does nothing the second time | `fuzz` formats what it makes; all files of this repository | yes |
+| **1.0** | The formatter changes no program and does nothing the second time. There is one for the command, the editors and `tools/dev` | `fuzz` formats what it makes; `fmt` gives programs other spaces, and they have to come out the same; all files of this repository | yes |
 | | The debugger works on every system, for every program | `debug` on Linux, Windows, macOS, x86-64 and ARM | partly: at full speed on Linux with x86-64, through the interpreter elsewhere; not yet seen on a real Mac |
 | | An editor shows mistakes, names and help in less than 50 ms after a key, for a file of 10,000 lines | `lsp` | yes on Linux |
 | | `--profile` names the procs and lines that take the time, and `--test` runs tests beside each other | `driver` | partly |
@@ -140,9 +140,9 @@ and of `tests/kept` do.
 | ----- | ------ | --------------- |
 | `"5" * 3` is 15 but `"5" + 2` is `"52"`, `"2" ** 3` is 8.0, `"3" & 1` is 1, `-"5"` is -5, and `sqrt("4")` is 2.0 where `floor("4")` is a TypeError: texts are numbers in some places | A TypeError. `int()` says what is meant | open; first count who uses it |
 | `int(none)` is 0, `+none` is `none`, `+[]` is `[]`, `+true` is `true` where `-true` is -1 and `true + 1` is 2 | A TypeError | open |
-| `["1", none]` is shown as `[1, ]`, so nobody sees what is a text and what is nothing | As it is written in a program: `["1", none]` | decided ([ADR 103](adr/0103-texts-in-lists-are-in-quotes.md)), not built |
+| `["1", none]` is shown as `[1, ]`, so nobody sees what is a text and what is nothing | As it is written in a program: `["1", none]` | done ([ADR 103](adr/0103-texts-in-lists-are-in-quotes.md)) |
 | `"total: " + none` is `"total: "`, and `emit none` prints an empty line | `none` as a word, or a TypeError for `+` | open |
-| A file that is no UTF-8, one saved as Latin-1, compiles, and its texts have broken letters | A SyntaxError with the line | being built |
+| A file that is no UTF-8, one saved as Latin-1, compiles, and its texts have broken letters | A SyntaxError with the line | done |
 | Every key is a text: `d[none]` and `d[""]` are the same entry, and so are `d[1]` and `d["1"]`, `d[[1]]` and `d["[1]"]` | A key that is no text and no whole number is a TypeError, until there are maps with any key (ADR 89) | open |
 | `stdin_readline()`, `pty_read()` and `executable_path()` give `false` when there is nothing, `env_get()` and `udp_recv()` give `none` | `none` everywhere | open |
 | `type_of()` gives numbers | Names, as in types: `"Int"` | open |

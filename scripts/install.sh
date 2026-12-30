@@ -109,8 +109,7 @@ all_shell_files() {
 
 path_line() {
     case "$1" in
-        # Not fish_add_path: that keeps the folder in a variable of its own for good.
-        *.fish) printf 'contains "%s" $PATH; or set -gx PATH "%s" $PATH %s\n' "$BIN" "$BIN" "$MARK" ;;
+        *.fish) printf 'fish_add_path "%s" %s\n' "$BIN" "$MARK" ;;
         *) printf 'export PATH="%s:$PATH" %s\n' "$BIN" "$MARK" ;;
     esac
 }
@@ -129,12 +128,6 @@ unlink_all() {
         [ -L "$link" ] || continue
         case "$(readlink "$link")" in "$ROOT"/*) rm "$link" ;; esac
     done
-}
-
-# At the end, however it comes: the same version as before is back if the new one is not there.
-clean() {
-    if [ -d "$work/before" ] && [ ! -e "$ROOT/$folder" ]; then mv "$work/before" "$ROOT/$folder"; fi
-    rm -rf "$work"
 }
 
 uninstall() {
@@ -187,7 +180,7 @@ main() {
     mkdir -p "$ROOT" "$BIN"
     [ -e "$ROOT/installed-by-script" ] || : > "$ROOT/installed-by-script"
     work=$(mktemp -d "$ROOT/new.XXXXXX")
-    trap clean EXIT
+    trap 'rm -rf "$work"' EXIT
     trap 'exit 1' HUP INT TERM
 
     # SHA256SUMS names the files, and with them the version.

@@ -35,6 +35,7 @@ Take Five: 5.4
 | `while (c) { }` | `loop c { }` |
 | `for (let i = 0; i < 5; i++) { }` | `for i in 0..5 { }` |
 | `for (const x of xs) { }` | `for x in xs { }` |
+| `function* f() { yield 1 }`, `g.next().value` | `proc f() { yield 1 }`, `g.next()`, which is `none` at the end |
 | `for (const [k, v] of Object.entries(o)) { }` | `for k, v in o { }` |
 | `switch (x) { case 1: ...; break; default: ... }` | `match x { case 1 { ... } else { ... } }` |
 | `!a`, `a && b`, `a \|\| b` | `not a`, `a and b`, `a or b` |
@@ -43,10 +44,12 @@ Take Five: 5.4
 | `` `Hi ${name}` `` | `f"Hi {name}"` |
 | `'text'` | `"text"` |
 | `console.log(x)` | `emit x` |
+| `console.error(x)` | `cli.warn(text)`, of `std/cli` |
 | `null`, `undefined` | `none` |
 | `const [a, b] = pair` | `alloc [a, b] := pair` |
 | `[...a, ...b]`, `{...a, x: 1}` | `[*a, *b]`, `{**a, x: 1}` |
 | `{name, age}` | `{name: name, age: age}` |
+| `{[key]: 1}` | `{[key]: 1}` |
 | `throw new Error("no")` | `raise("no")`, or `raise("ValueError", "no")` |
 | `try { } catch (e) { } finally { }` | `try { } except e { } finally { }` |
 | `import * as util from "./util.js"` | `import "util.omg" as util` |

@@ -225,6 +225,24 @@ proc more() { return 3 }
 emit later()
 quit')"
 
+# So does an interface, until it is typed again.
+assert_eq "an interface holds on later lines" "true false true
+true
+false
+Traceback (most recent call last):
+  File \"<repl>\", line 1, column 7, in <top-level>
+TypeError: s must be Shape, not Dog, which has no 'size'" \
+    "$(run_repl 'interface Shape { alloc legs: Int }
+type Some := Shape | None
+class Dog { alloc legs := 4 }
+alloc dog := Dog()
+emit "" + (dog is Shape) + " " + (5 is Shape) + " " + (none is Some)
+dog is Some
+interface Shape { alloc size: Int }
+dog is Shape
+alloc s: Shape := dog
+quit')"
+
 # Compile errors don't kill the REPL either.
 assert_contains "syntax error keeps REPL alive" "ok" \
     "$(run_repl 'this is not valid OMG
@@ -285,8 +303,8 @@ section "REPL: what was typed before"
 
 # Two procs of one name that are inside others, and two classes.
 assert_eq "nested procs of one name stay apart" "[1, 2]
-[A, B]
-[mk, mk2]" \
+[\"A\", \"B\"]
+[\"mk\", \"mk2\"]" \
     "$(run_repl 'proc f() { proc h() { return 1 } return h() }
 proc g() { proc h() { return 2 } return h() }
 emit [f(), g()]
@@ -382,7 +400,7 @@ quit')"
 
 # What an expression gives is shown as its class says; inside of others as it is written.
 assert_eq "an object with __str__ alone, and in a list" "P5
-[P {x: 5}]
+[P5]
 none there
 Q {}" \
     "$(run_repl 'class P { proc init(x) { self.x := x }
@@ -410,13 +428,41 @@ assert_contains "an empty line ends it" "Expected 'except' or 'finally' after 't
 
 quit')"
 
+section "REPL: procs with a yield"
+
+# What was compiled before the first `yield` goes through a generator too.
+assert_eq "a generator across turns" "0
+3
+2
+true
+[0, 1]
+[4]
+true
+9" \
+    "$(run_repl 'proc total(xs) { alloc n := 0 for x in xs { n += x } return n }
+proc up(n) { for i in 0..n { yield i } }
+alloc g := up(3)
+g.next()
+total(g)
+total([1, 1])
+g is Generator
+[*up(2)]
+proc up(n) { yield n }
+[*up(4)]
+4 in up(4)
+alloc Generator := 9
+Generator
+quit')"
+assert_contains "and one that has been gone through" "ValueError: this generator has been gone through already" \
+    "$(run_repl 'proc one() { yield 1 }
+alloc g := one()
+[*g]
+for x in g { x }
+quit')"
+
 section "REPL: at a terminal"
 
-# Windows has no terminals that a program can make: there the keys are tested alone.
-case "$(uname -s)" in
-    MINGW* | MSYS* | CYGWIN*) repl_typed=$("$OMG_NATIVE" "$REPO_ROOT/tests/repl/typing_test.omg" 2>&1 | tr -d '\r') ;;
-    *) repl_typed=$("$OMG_NATIVE" "$REPO_ROOT/tests/repl/typing_test.omg" "$OMG_NATIVE" 2>&1) ;;
-esac
+repl_typed=$("$OMG_NATIVE" "$REPO_ROOT/tests/repl/typing_test.omg" "$OMG_NATIVE" 2>&1 | tr -d '\r')
 assert_contains "arrows, the lines before, and names that Tab completes" "checks passed" "$repl_typed"
 
 section "REPL: termination"

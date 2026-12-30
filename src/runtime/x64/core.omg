@@ -469,6 +469,9 @@ alloc rt_dying := 0
 # proc that gives one back. It is 0 until there is one, so other programs have none of it.
 alloc STANDING := -2
 alloc rt_co_drop := 0
+alloc rt_co_poll := 0          # and what a task does instead of waiting (see "waiting" in builtins.omg)
+alloc rt_co_await := 0
+alloc rt_co_fork := 0          # and this in the copy, after fork()
 
 # Some calls cannot be left standing by a coroutine: those of C, and of a proc of the
 # program that the runtime itself calls and that must come back before anybody else
@@ -1813,8 +1816,8 @@ proc rt_int_to_str(n) {
     return s
 }
 
-# Append the text of any value, as `emit` and string concatenation show
-# it. A list or dict that contains itself prints as [...] or {...}.
+# The text of a value, as `emit` and string concatenation show it. A list
+# or dict that contains itself is shown as [...] or {...}.
 alloc rt_print_path := 0
 alloc rt_print_depth := 0
 alloc PRINT_MAX_DEPTH := 256
@@ -1838,6 +1841,84 @@ proc rt_print_enter(p) {
     return 1
 }
 
+# Has one of these eight bytes to be written in another way between quotes?
+alloc EACH_BYTE := 72340172838076673        # 0x0101010101010101
+
+proc rt_has_escape(w) {
+    alloc quote := w ^ EACH_BYTE * 34
+    alloc back := w ^ EACH_BYTE * 92
+    alloc last := w ^ EACH_BYTE * 127
+    # The highest bit of a byte is set in x - 1 & ~x when it is 0, in x - 32 & ~x when it is
+    # below 32: right for the lowest such byte, and that is enough here.
+    return ((w - EACH_BYTE * 32 & ~w) | (quote - EACH_BYTE & ~quote) | (back - EACH_BYTE & ~back) | (last - EACH_BYTE & ~last)) & HIGH_BITS
+}
+
+# Append a String as it is written in a program.
+proc rt_buf_quoted(b, s) {
+    alloc p := s + S_DATA
+    alloc n := __peek64(s + S_BYTES)
+    rt_buf_reserve(b, n + 2)
+    rt_buf_byte(b, 34)
+    alloc from := 0             # not appended yet
+    alloc i := 0
+    loop i < n {
+        if i + 8 <= n and rt_has_escape(__peek64(p + i)) == 0 {
+            i := i + 8
+            continue
+        }
+        alloc c := __peek8(p + i)
+        if c < 32 or c == 34 or c == 92 or c == 127 {
+            rt_buf_add(b, p + from, i - from)
+            from := i + 1
+            rt_buf_byte(b, 92)
+            if c == 34 or c == 92 {
+                rt_buf_byte(b, c)
+            } elif c == 10 {
+                rt_buf_byte(b, 110)
+            } elif c == 9 {
+                rt_buf_byte(b, 116)
+            } elif c == 13 {
+                rt_buf_byte(b, 114)
+            } else {
+                rt_buf_byte(b, 120)
+                rt_buf_byte(b, 48 + (c >> 4))
+                rt_buf_byte(b, (c & 15) < 10 ? 48 + (c & 15) : 87 + (c & 15))
+            }
+        }
+        i := i + 1
+    }
+    rt_buf_add(b, p + from, n - from)
+    return rt_buf_byte(b, 34)
+}
+
+# Append a key as it can stand in a program: without quotes when it is a word.
+proc rt_buf_key(b, s) {
+    alloc p := s + S_DATA
+    alloc n := __peek64(s + S_BYTES)
+    alloc i := 0
+    loop i < n {
+        alloc c := __peek8(p + i)
+        alloc letter := c | 32
+        if (letter < 97 or letter > 122) and c != 95 and (c < 48 or c > 57 or i == 0) {
+            return rt_buf_quoted(b, s)
+        }
+        i := i + 1
+    }
+    return n == 0 ? rt_buf_quoted(b, s) : rt_buf_str(b, s)
+}
+
+# Append what a List or Dict holds: as it is written in a program (ADR 103).
+proc rt_buf_inside(b, tag, v) {
+    if tag == T_STR {
+        return rt_buf_quoted(b, v)
+    }
+    if tag == T_NONE {
+        return rt_buf_str(b, "none")
+    }
+    return rt_buf_value(b, tag, v)
+}
+
+# Append the text of any value.
 proc rt_buf_value(b, tag, v) {
     if tag == T_STR {
         return rt_buf_str(b, v)
@@ -1868,7 +1949,7 @@ proc rt_buf_value(b, tag, v) {
             # The list can change under us only if printing ran user
             # code, which it does not.
             alloc it := __peek64(v + L_ITEMS) + i * 16
-            rt_buf_value(b, __peek64(it + 8), __peek64(it))
+            rt_buf_inside(b, __peek64(it + 8), __peek64(it))
             i := i + 1
         }
         rt_buf_byte(b, 93)
@@ -1919,9 +2000,9 @@ proc rt_buf_value(b, tag, v) {
                     rt_buf_str(b, ", ")
                 }
                 first := 0
-                rt_buf_str(b, __peek64(e))
+                rt_buf_key(b, __peek64(e))
                 rt_buf_str(b, ": ")
-                rt_buf_value(b, __peek64(e + 24), __peek64(e + 16))
+                rt_buf_inside(b, __peek64(e + 24), __peek64(e + 16))
             }
             i := i + 1
         }
@@ -2598,6 +2679,8 @@ proc rt_traceback(bp, known) {
         p := __peek64(p)
     }
     alloc pcs := rt_alloc(depth * 8 + 8)
+    alloc last := known == 1 ? 0 - 1 : 0
+    alloc code_end := __peek32(rt_prog_at + 96)
     depth := 0
     p := bp
     loop p != 0 {
@@ -2606,10 +2689,12 @@ proc rt_traceback(bp, known) {
             __poke64(pcs + depth * 8, pc)
             depth := depth + 1
         }
+        # Where it is raised again. In a proc of the compiler's own that is no line.
+        if last < 0 and __ult(pc - rt_code_at, code_end) { last := depth }
         p := __peek64(p)
     }
     # Outermost first. The one that is raised again is in the trail.
-    alloc last := known == 1 ? 1 : 0
+    if last < 0 { last := 0 }
     alloc more := depth - last - 2 * TRACE_ENDS
     alloc i := depth
     loop i > last {
@@ -2863,11 +2948,13 @@ proc rt_closure_code(c, n) {
 
 alloc UNDERSCORES := 24415     # what the names of all of that begin with
 alloc rt_hash_class := 0
+alloc rt_hash_parent := 0
 alloc rt_hash_methods := 0
 alloc rt_hash_call := 0
 
 proc rt_class_init() {
     rt_hash_class := rt_str_hash("__class__")
+    rt_hash_parent := rt_str_hash("__parent__")
     rt_hash_methods := rt_str_hash("__methods__")
     rt_hash_call := rt_str_hash("__call__")
     return 0
@@ -3050,8 +3137,13 @@ proc rt_methods_changed() {
         site := __peek64(site + 24)
     }
     if rt_method_ways != 0 { __memset(rt_method_ways, 0, METHOD_WAYS * 32) }
+    rt_fits_changed()
     return 0
 }
+
+# Goes up when a class gets other methods or another parent. What rt_types_note has noted
+# about the class of a value holds for one age only.
+alloc rt_classes_age := 0
 
 # The dict d gets another value for a key that begins with two underscores and has
 # this hash, or loses it.
@@ -3064,6 +3156,7 @@ proc rt_key_changed(d, h) {
     if shape >= HAS_SHAPES and (h == rt_hash_methods or h == rt_hash_call or h == rt_str_hash("__new__")) {
         rt_methods_changed()
     }
+    if h == rt_hash_parent { rt_fits_changed() }
     return 0
 }
 
@@ -3087,7 +3180,8 @@ proc rt_dict_guard(d) {
 # and all others pay nothing.
 
 # Is the value of this type? The bits of `kinds` are the numbers of type_of(), 256 is
-# a list of bytes, 512 what can be called and is no proc.
+# a list of bytes, 512 what can be called and is no proc. In the list `classes` stand
+# classes, and for an interface a list with the names that it asks for.
 proc rt_fits(tag, v, kinds, classes) {
     if tag == T_DICT {
         if kinds & 64 { return 1 }
@@ -3096,9 +3190,9 @@ proc rt_fits(tag, v, kinds, classes) {
             if rt_dict_find(v, "__omg_class__", rt_str_hash("__omg_class__")) != 0 { return 1 }
         }
         alloc i := 0
-        loop i < __peek64(classes + L_LEN) {
+        loop classes != 0 and i < __peek64(classes + L_LEN) {
             alloc at := __peek64(classes + L_ITEMS) + i * 16
-            if __peek64(at + 8) == T_DICT and rt_is_a(v, __peek64(at)) { return 1 }
+            if rt_fits_one(v, __peek64(at + 8), __peek64(at)) { return 1 }
             i := i + 1
         }
         return 0
@@ -3120,12 +3214,78 @@ proc rt_kind_number(tag) {
 # Is v an object of the class c, or of one below it?
 proc rt_is_a(v, c) { return rt_is_below(rt_dict_in(v, "__class__"), c) }
 
+# Whether objects of a shape are of a class or fit an interface is noted, in rows with [0] the
+# shape [4] the answer [8] the number that the class gives to its objects, or the list with the names of
+# the interface. The answer is another one when the methods of a class change (rt_methods_changed) or the
+# class above it (rt_key_changed).
+alloc rt_fits_rows := 0
+alloc FITS_ROWS := 256
+proc rt_fits_one(v, tag, c) {
+    alloc shape := __peek32(v + D_CLASS)
+    alloc key := tag == T_DICT ? __peek32(c + D_CLASS) : c + 1       # no class has the number of a list
+    if rt_fits_rows == 0 {
+        rt_fits_rows := rt_alloc(FITS_ROWS * 16)
+        __memset(rt_fits_rows, 0, FITS_ROWS * 16)
+    }
+    alloc row := rt_fits_rows + ((shape * 7 + key ^ key >> 5) & (FITS_ROWS - 1)) * 16
+    if __peek32(row) == shape and __peek64(row + 8) == key { return __peek32(row + 4) }
+    alloc fits := tag == T_DICT ? rt_is_a(v, c) : rt_has_all(v, c)
+    if shape <= SHAPE_NONE or shape >= PLAIN { return fits }
+    if tag == T_DICT {
+        if rt_dict_find(c, "__omg_class__", rt_str_hash("__omg_class__")) == 0 or rt_shape_of_class(c) == SHAPE_NONE { return fits }
+        key := __peek32(c + D_CLASS)
+        row := rt_fits_rows + ((shape * 7 + key ^ key >> 5) & (FITS_ROWS - 1)) * 16
+    } else {
+        # The methods are watched.
+        alloc methods := rt_dict_in(rt_dict_in(v, "__class__"), "__methods__")
+        if methods == 0 { return fits }
+        __poke32(methods + D_FROZEN, __peek32(methods + D_FROZEN) | WATCHED)
+    }
+    alloc before := __peek64(row + 8)
+    # The row holds the list, so that no other one can be where it is.
+    if key > 0xFFFFFFFF { rt_inc(T_LIST, c) }
+    __poke32(row, shape)
+    __poke32(row + 4, fits)
+    __poke64(row + 8, key)
+    if before > 0xFFFFFFFF { rt_drop(T_LIST, before - 1) }
+    return fits
+}
+
+proc rt_fits_changed() {
+    rt_classes_age := rt_classes_age + 1
+    alloc i := 0
+    loop rt_fits_rows != 0 and i < FITS_ROWS * 16 {
+        alloc key := __peek64(rt_fits_rows + i + 8)
+        __poke64(rt_fits_rows + i, 0)
+        __poke64(rt_fits_rows + i + 8, 0)
+        if key > 0xFFFFFFFF { rt_drop(T_LIST, key - 1) }
+        i := i + 16
+    }
+    return 0
+}
+
+# Has the dict all these names, itself or as methods?
+proc rt_has_all(d, names) {
+    alloc at := __peek64(names + L_ITEMS)
+    alloc end := at + __peek64(names + L_LEN) * 16
+    loop at < end {
+        alloc name := __peek64(at)
+        if __peek64(at + 8) != T_STR { return 0 }
+        alloc h := rt_str_hash(name)
+        if rt_dict_find(d, name, h) == 0 and rt_method_of(d, name, h) == 0 { return 0 }
+        at := at + 16
+    }
+    return 1
+}
+
 # Is `up` the class c, or one below it? The class itself counts, not a copy of it.
 proc rt_is_below(up, c) {
+    alloc at := up
     alloc steps := 0
-    loop up != 0 and steps < 100000 {
-        if up == c { return 1 }
-        up := rt_dict_in(up, "__parent__")
+    loop at != 0 and steps < 100000 {
+        if at == c { return 1 }
+        alloc e := rt_dict_find(at, "__parent__", rt_hash_parent)
+        at := e != 0 and __peek64(e + 24) == T_DICT ? __peek64(e + 16) : 0
         steps := steps + 1
     }
     return 0
@@ -3277,7 +3437,7 @@ proc rt_types_refused(d) {
 
 # The place that stores into fields called `name` has seen a TYPED object of this shape, and
 # the value fitted: note [16] the shape [20] the tags of all values that fit, a bit for
-# each [24] the shape of this value, when its class had to be looked at.
+# each [24] the shape of this value, when its class had to be looked at [28] rt_classes_age then.
 proc rt_types_note(site, shape, d, name, tag, v) {
     if shape <= SHAPE_NONE or shape >= PLAIN or __peek16(name + S_DATA) == UNDERSCORES { return 0 }
     if __peek32(site + 16) != shape {
@@ -3303,7 +3463,14 @@ proc rt_types_note(site, shape, d, name, tag, v) {
     }
     if tag == T_DICT {
         alloc its := __peek32(v + D_CLASS)
-        if its > SHAPE_NONE and its < PLAIN { __poke32(site + 24, its) }
+        if its > SHAPE_NONE and its < PLAIN {
+            # It can fit because of a method, `__call__`, so somebody has to say when that goes.
+            alloc c := rt_dict_in(v, "__class__")
+            alloc methods := c == 0 ? 0 : rt_dict_in(c, "__methods__")
+            if methods != 0 { __poke32(methods + D_FROZEN, __peek32(methods + D_FROZEN) | WATCHED) }
+            __poke32(site + 24, its)
+            __poke32(site + 28, rt_classes_age)
+        }
     }
     return 0
 }
@@ -3312,7 +3479,7 @@ proc rt_types_note(site, shape, d, name, tag, v) {
 proc rt_types_known(site, d, tag, v) {
     if __peek32(d + D_FROZEN) != TYPED or __peek32(site + 16) != __peek32(d + D_CLASS) { return 0 }
     if (__peek32(site + 20) >> tag) & 1 { return 1 }
-    return tag == T_DICT and __peek32(site + 24) != 0 and __peek32(site + 24) == __peek32(v + D_CLASS)
+    return tag == T_DICT and __peek32(site + 24) != 0 and __peek32(site + 24) == __peek32(v + D_CLASS) and __peek32(site + 28) == rt_classes_age
 }
 
 # The method m of the object d as a value.
@@ -4090,6 +4257,7 @@ proc rt_dict_add(d, key, h, tag, v) {
         shape := __peek64(d + D_USED) >= PLAIN_MOST and shape >= PLAIN ? PLAIN + SHAPE_NONE : rt_shape_with(shape, key)
     }
     if h == rt_hash_call and shape >= HAS_SHAPES { rt_methods_changed() }
+    if h == rt_hash_parent { rt_fits_changed() }
     if tag == T_DICT and __peek32(v + D_FROZEN) & (FROZEN | GIVES_TYPES) { rt_marks_for(d, key, v) }
     if h == rt_hash_class and rt_str_eq(key, "__class__") {
         shape := SHAPE_NONE
@@ -4964,6 +5132,8 @@ proc rt_err_order(at, bt) {
     rt_buf_str(b, " and ")
     rt_buf_kind(b, bt)
     rt_buf_str(b, " have no order")
+    # `a < b < c` compares what `a < b` gives with `c`.
+    if at == T_BOOL and (bt == T_INT or bt == T_FLOAT) { rt_buf_str(b, ": a < b < c is written a < b and b < c") }
     return rt_throw("TypeError", rt_buf_finish(b))
 }
 

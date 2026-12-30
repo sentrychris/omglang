@@ -78,10 +78,10 @@ emit [a, b]                     # [2, 1]
 
 ```omg
 ;;;omg
-emit [1, "two"]                 # [1, two]
+emit [1, "two"]                 # [1, "two"]
 ```
 
-**[statements.emit-full]** When the disk is full to which the output goes, `emit` and `print` raise a `FileError.Full`. An output that nobody reads any longer, as in `program | head -1`, ends the program without a word: on Linux and macOS by the signal PIPE, on Windows with the exit code 1. To have no output at all is no error.
+**[statements.emit-full]** When the disk is full to which the output goes, `emit` and `print` raise a `FileError.Full`. An output that nobody reads any longer, as in `program | head -1`, ends the program without a word: on Linux and macOS by the signal PIPE, on Windows with the exit code 1. That is also so when whoever started the program has that signal ignored; only a program that itself asks for that, with `signal_action`, goes on. To have no output at all is no error.
 
 Tested with `tests/builtins.sh` and `tests/process.sh`.
 
@@ -120,7 +120,7 @@ is carried out. `else if` is the same as `elif`.
 proc size(n) {
     if n < 10 { return "small" } elif n < 100 { return "middling" } else { return "large" }
 }
-emit [size(5), size(50), size(500)]     # [small, middling, large]
+emit [size(5), size(50), size(500)]     # ["small", "middling", "large"]
 ```
 
 **[statements.match]** `match e { case a, b { } case c { } else { } }` works out `e` once and then the values behind `case`, one after the other, until one is [equal](02-values.md) to it. The block of that one
@@ -136,7 +136,7 @@ proc kind(x) {
         else { return "something" }
     }
 }
-emit [kind(0), kind(2.0), kind([1, 2]), kind("0")]      # [nothing, few, a list, something]
+emit [kind(0), kind(2.0), kind([1, 2]), kind("0")]      # ["nothing", "few", "a list", "something"]
 ```
 
 ## Loops
@@ -150,7 +150,7 @@ loop n > 1 { n := n // 3 }
 emit n                          # 1
 ```
 
-**[statements.for]** `for x in y { }` carries out its block once for each item of a List, each number of a range, each character of a String or each key of a Dict, in their order. Another value is a TypeError. `y` is worked out once.
+**[statements.for]** `for x in y { }` carries out its block once for each item of a List, each number of a range, each character of a String or each key of a Dict, in their order. Another value is a TypeError. `y` is worked out once. For [a generator](06-procs.md) see [procs.generator-for], for an object [classes.op-for].
 
 ```omg
 ;;;omg
@@ -200,7 +200,7 @@ for x in xs {
 emit seen                       # [1, 2, 3, 4]
 alloc d := {a: 1, b: 2}
 for k in d { d[k + k] := 0 }
-emit dict_keys(d)               # [a, b, aa, bb]
+emit dict_keys(d)               # ["a", "b", "aa", "bb"]
 ```
 
 **[statements.jumps]** `break` ends the innermost loop around it in the same proc, and `continue` its turn. Outside of a loop they are a SyntaxError, and so is `return` outside of a proc.

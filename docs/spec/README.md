@@ -13,7 +13,7 @@ do not agree.
 | [3. Names](03-names.md) | variables, where they are known, what a nested proc sees |
 | [4. Expressions](04-expressions.md) | operators, the order in which things are worked out, lists and dicts |
 | [5. Statements](05-statements.md) | giving values, decisions, loops, `match`, `defer` |
-| [6. Procs](06-procs.md) | calls, parameters, results |
+| [6. Procs](06-procs.md) | calls, parameters, results, `yield` |
 | [7. Classes](07-classes.md) | objects, methods, inheritance |
 | [8. Types](08-types.md) | what a type says and when it is tested |
 | [9. Errors](09-errors.md) | raising and catching, `finally`, the kinds |
@@ -21,6 +21,7 @@ do not agree.
 | [11. Memory and limits](11-memory.md) | when something is given back, how much there may be of it |
 | [12. Built-in functions](12-builtins.md) | what holds for all of them |
 | [13. What differs](13-differences.md) | between machine code, the interpreter, C, JavaScript, and the systems |
+| [14. Tasks](14-tasks.md) | several things at once: when another goes on, how one is ended, where errors go |
 
 ## How it is written
 

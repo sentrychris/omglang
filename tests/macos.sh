@@ -85,10 +85,34 @@ mac_shows() {
         assert_eq "$name.omg does what it says ($MAC_TARGET)" "$(cat "tests/macos/$name.expected")" \
             "$(cat "$MAC_D/said"; echo "=="; cat "$MAC_D/shown" 2>/dev/null)"
     done
+    if mac_build tests/macos/sharp.omg "$MAC_D/sharp" > "$MAC_W/log" 2>&1; then
+        rm -f "$MAC_D/shown"
+        MACHRUN_SCALE=2 MACHRUN_EVENTS=tests/macos/sharp.events MACHRUN_LOG="$MAC_D/shown" mac "$MAC_D/sharp" > "$MAC_D/said" 2>&1
+        assert_eq "sharp.omg does what it says ($MAC_TARGET)" "$(cat tests/macos/sharp.expected)" \
+            "$(cat "$MAC_D/said"; echo "=="; cat "$MAC_D/shown" 2>/dev/null)"
+        assert_contains "the scale of no screen is an error ($MAC_TARGET)" "SystemError: window_scale: " \
+            "$(MACHRUN_NO_SCREEN=1 mac "$MAC_D/sharp" 2>&1)"
+    else
+        fail "sharp.omg builds for $MAC_TARGET" "$(cat "$MAC_W/log")"
+    fi
     assert_contains "no screen is an error ($MAC_TARGET)" "SystemError: window_open: " \
         "$(MACHRUN_NO_SCREEN=1 mac "$MAC_D/window" 2>&1)"
     assert_contains "nor is a computer without sound something else ($MAC_TARGET)" "SystemError: audio_open: " \
         "$(MACHRUN_NO_SOUND=1 mac "$MAC_D/sound" 2>&1)"
+}
+
+# The certificates that the person and the administrator trust and refuse, with what stands
+# for Security.framework in tests/macos/security.h.
+mac_trusts() {
+    if ! mac_build tests/macos/authorities.omg "$MAC_D/authorities" > "$MAC_W/log" 2>&1; then
+        fail "authorities.omg builds for $MAC_TARGET" "$(cat "$MAC_W/log")"
+        return
+    fi
+    assert_eq "what is set for certificates ($MAC_TARGET)" "$(cat tests/macos/authorities.expected)" \
+        "$(MACHRUN_TRUST=tests/macos/trust.settings mac "$MAC_D/authorities" 2>&1)"
+    echo "user fails" > "$MAC_D/no-trust"
+    assert_eq "settings that cannot be read are an error ($MAC_TARGET)" "SystemError
+SystemError" "$(MACHRUN_TRUST="$MAC_D/no-trust" mac "$MAC_D/authorities" 2>&1)"
 }
 
 for MAC_TARGET in macos-arm64 macos-x64; do
@@ -169,7 +193,7 @@ mac_all() {
     conformance_backend macos "$MAC_TARGET"
 
     section "Machine code for $MAC_TARGET, in a stand-in: programs that start others"
-    for name in process_test exec_test signals_test terminal_test address_test udp_test local_test std_test workers_test shared_test segments_test; do
+    for name in tasks_test process_test exec_test signals_test terminal_test address_test udp_test local_test std_test copies_test workers_test shared_test segments_test; do
         if ! mac_build "tests/process/$name.omg" "$MAC_D/$name" > "$MAC_W/log" 2>&1; then
             fail "$name builds for $MAC_TARGET" "$(cat "$MAC_W/log")"
             continue
@@ -187,6 +211,7 @@ mac_all() {
 
     section "Machine code for $MAC_TARGET, in a stand-in: windows and sound"
     mac_shows
+    mac_trusts
 
     section "Machine code for $MAC_TARGET, in a stand-in: omg itself"
     mkdir -p "$MAC_D/bin" "$MAC_D/there"

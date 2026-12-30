@@ -128,6 +128,13 @@ bad_program "power missing rhs"          'emit 2 **\n'                    "Unexp
 bad_program "dict comp missing in"       'emit {k: k for k [1, 2]}\n'     "Expected 'in'"
 bad_program "dict comp bad var"          'emit {k: 1 for 1 in [1]}\n'     "Expected identifier after 'for'"
 bad_program "dict comp missing rbrace"   'emit {k: k for k in [1]\n'      "Expected '}'"
+bad_program "a key in brackets without a value" 'alloc a := 1\nemit {[a]}\n' "Invalid dict key"
+bad_program "the second one"              'alloc a := 1\nemit {b: 1, [a]}\n' "Expected ':' but got '}'"
+bad_program "two keys in brackets"        'alloc a := 1\nemit {[a, a]: 1}\n' "Expected ']' but got ','"
+bad_program "a comma behind a key"        'alloc a := 1\nemit {[a,]: 1}\n' "Expected ']' but got ','"
+bad_program "all of a list for a key"     'alloc a := [1]\nemit {[*a]: 1}\n' "Unexpected token '*'"
+bad_program "nothing for a key"           'emit {[]: 1}\n'                 "Unexpected token ']'"
+bad_program "a list and more for a key"   'emit {["a"] + ["b"]: 1}\n'     "Expected ':' but got '+'"
 bad_program "non-comp int dict key"      'emit {1: "a"}\n'                "Invalid dict key"
 bad_program "list spread missing expr"   'emit [*]\n'                     "Unexpected token"
 bad_program "list spread missing comma"  'emit [*a b]\n'                  "Expected ']'"
@@ -171,6 +178,17 @@ bad_program "a deferred return"           'proc f() { defer return 1\nemit 2 }\n
 bad_program "a deferred defer"            'defer defer emit 1\nemit 2\n'     "'defer' cannot be deferred"
 bad_program "a deferred import"           'defer import "x.omg" as x\nemit 2\n' "'import' cannot be deferred"
 bad_program "a block that does not end"   'proc f() { defer emit 1\n'         "Unexpected token '<eof>'"
+bad_program "return behind a text in a defer" 'proc f(x) { defer { emit f"{x}"\nreturn }\nemit 2 }\n' "'return' cannot lead out of a 'defer'"
+
+# yield
+bad_program "yield at the top level"      'yield 1\n'                      "'yield' outside of a proc on line 2"
+bad_program "yield in a loop at the top"  'for i in 0..2 {\nyield i }\n'   "'yield' outside of a proc on line 3"
+bad_program "yield behind a proc"         'proc f() { yield 1 }\nyield 2\n' "'yield' outside of a proc on line 3"
+bad_program "a result in a generator"     'proc f() { yield 1\nreturn 2 }\n' "so 'return' cannot have one on line 3"
+bad_program "a result before the yield"   'proc f(x) { if x { return [] }\nyield 1 }\n' "so 'return' cannot have one on line 2"
+bad_program "a result behind a text"      'proc f(x) { yield f"{x}"\nreturn x }\n' "so 'return' cannot have one on line 3"
+bad_program "yield in init"               'class C { proc init() {\nyield 1 } }\n' "'init' makes an object, so there can be no 'yield' in it on line 3"
+bad_program "two values"                  'proc f() { yield 1, 2 }\n'      "Unexpected token ','"
 bad_program "dup alloc in finally"       'try { emit 1 } finally { alloc x := 1\nalloc x := 2 }\n' "already declared"
 bad_program "dup alloc after finally"    'try { emit 1 } finally { alloc x := 1 }\nalloc x := 2\n' "already declared"
 bad_program "destr for non-ident"        'for [1, b] in [[1, 2]] {}\n'    "Expected identifier or '[' in destructuring pattern"
@@ -233,6 +251,22 @@ bad_program "types where nothing is declared" 'alloc a := 1\n[a: Int] := [2]\n' 
 bad_program "two types in one pattern"   'alloc [a: Int, a: Int] := [1, 2]\n'    "'a' has a type already"
 bad_program "two loops, two types"       'proc f() {\n  for x: Int in [] {}\n  for x: String in [] {}\n}\n' "'x' cannot be String, it is Int on line 3"
 bad_program "a class behind a variable"  'class D {}\ntype P := D | Int\nproc f(D, x: P) { return x }\n' "'D' is a variable here"
+bad_program "an interface in a proc"     'proc f() {\n  interface A { alloc x: Int }\n}\n' "An interface is declared at the top level of a file on line 3"
+bad_program "an interface without a name" 'interface { alloc x: Int }\n'         "Unexpected token"
+bad_program "an interface with a kind's name" 'interface Int { alloc x: Int }\n' "'Int' is a kind of value already"
+bad_program "a field without a type in an interface" 'interface A { alloc x := 5 }\n' "A field of an interface needs a type"
+bad_program "a value in an interface"    'interface A { alloc x: Int := 5 }\n'  "A field of an interface has no value"
+bad_program "a body in an interface"     'interface A { proc f() { } }\n'       "A proc of an interface has no body"
+bad_program "a name alone in an interface" 'interface A { x: Int }\n'           "An interface has only fields"
+bad_program "a name twice in an interface" 'interface A { alloc x: Int  proc x() }\n' "Duplicate name 'x' in interface 'A'"
+bad_program "an interface left open"     'interface A { alloc x: Int\n'         "Expected '}'"
+bad_program "an interface above that is a class" 'class C {}\ninterface A extends C { }\nemit 5 is A\n' "'C' is not an interface"
+bad_program "an interface above itself"  'interface A extends B { }\ninterface B extends A { }\nemit 5 is A\n' "extends itself"
+bad_program "a class below an interface" 'interface A { }\nclass C extends A { }\n' "'A' is an interface. A class does not name those that it fits"
+bad_program "an interface that is called" 'interface A { }\nemit A()\n'         "'A' is a type, not a value on line 3"
+bad_program "a wrong name behind is"     'emit 1 is int\n'                      "There is no type 'int'. It is called 'Int'"
+bad_program "two types behind is"        'emit 1 is Int | String\n'             "Behind 'is' stands one name"
+bad_program "a list type behind is"      'emit [1] is [Int]\n'                  "Behind 'is' stands one name"
 bad_program "is missing rhs"             'emit 1 is\n'                          "Unexpected token"
 bad_program "is not missing rhs"         'emit 1 is not\n'                      "Unexpected token"
 # Expressions over several lines: what is missing is missing in its line.
@@ -245,6 +279,8 @@ bad_program "two values in parentheses"  'emit (1\n 2)\n'                      "
 bad_program "no default value after one"  'proc f(a := 1, b) {}\n'                  "'b' needs a default value too"
 bad_program "a default from a later one"  'proc f(a := b, b := 1) {}\nemit f()\n'    "a default value cannot use 'b'"
 bad_program "from a later one, in a proc" 'proc f(a := proc() { return b }, b := 1) {}\nemit 1\n' "a default value cannot use 'b'"
+bad_program "from itself, not one outside" 'proc g(b) {\n    return proc(a, b := b + 1) { return b }\n}\nemit g(1)(1)\n' "a default value cannot use 'b'"
+bad_program "from a later one, one outside" 'proc g(b) {\n    proc f(a := b, b := 1) { return a }\n    return f()\n}\nemit g(1)\n' "a default value cannot use 'b'"
 bad_program "a call with too few, defaults" 'proc f(a, b := 1) {}\nf()\n'            "expects 1 to 2 arguments, got 0 on line 3"
 bad_program "a call with too many, defaults" 'proc f(a, b := 1) {}\nf(1, 2, 3)\n'    "expects 1 to 2 arguments, got 3 on line 3"
 bad_program "a list over lines, no comma" 'emit [1\n 2]\n'                     "Expected ']'"
@@ -450,6 +486,40 @@ printf 'emit "\357\273\277" == "\\u{FEFF}"\nemit 1 \357\273\277\n' > "$marked"
 assert_eq "anywhere else it is a character like others" "SyntaxError: Unexpected character" \
     "$("$OMG_NATIVE" "$marked" 2>&1 | head -1 | cut -c1-33)"
 
+# Before a module, in the line of an error that has names in it, and what PowerShell writes.
+printf '\xef\xbb\xbf;;;omg\nproc f() { return 7 }\n' > "$TMPDIR_TEST/begin_module.omg"
+printf '\xef\xbb\xbfimport "begin_module.omg" as m\nemit m.f()\n' > "$TMPDIR_TEST/begin.omg"
+printf '\xef\xbb\xbfemit nam\n' > "$TMPDIR_TEST/begin_name.omg"
+printf '\xff\xfe;\0;\0;\0' > "$TMPDIR_TEST/begin_utf16.omg"
+assert_eq "before a module and an unknown name, and a file in UTF-16" "7
+7
+  1:6 | emit nam
+      |      ^^^
+  hint: this file is in UTF-16; save it as UTF-8" \
+    "$({ "$OMG_NATIVE" "$TMPDIR_TEST/begin.omg"; "$OMG_NATIVE" --vm "$TMPDIR_TEST/begin.omg"
+        "$OMG_NATIVE" "$TMPDIR_TEST/begin_name.omg" 2>&1 | sed -n 2,3p
+        "$OMG_NATIVE" "$TMPDIR_TEST/begin_utf16.omg" 2>&1 | sed -n '/hint/p'; } | LC_ALL=C tr -d '\r\357\273\277')"
+
+# Only UTF-8 is a program, also in texts and comments, and in modules.
+printf '# all of it: \xc3\xbc \xe2\x82\xac \xf0\x9f\x98\x80 \xef\xbf\xbf \xf4\x8f\xbf\xbf \xe0\xa0\x80\nemit "\xc3\xbc" == "\\u{FC}"\n' > "$TMPDIR_TEST/enc_good.omg"
+printf 'proc f() {\n    return "f\xfcnf"\n}\n' > "$TMPDIR_TEST/enc_module.omg"
+printf 'import "enc_module.omg" as m\nemit m.f()\n' > "$TMPDIR_TEST/enc_import.omg"
+printf 'emit 1\n# gr\xfcn\n' > "$TMPDIR_TEST/enc_comment.omg"
+# Half a letter, one that is longer than it has to be, half of a pair of UTF-16, too large.
+n=0
+for bytes in '\xe2\x82' '\xc0\xaf' '\xe0\x80\xaf' '\xed\xa0\x80' '\xf4\x90\x80\x80' '\xf8\x88\x80\x80\x80' '\x80'; do
+    n=$((n + 1)); printf "emit \"$bytes\"\n" > "$TMPDIR_TEST/enc_bad$n.omg"
+done
+assert_stdout "all that is UTF-8 is a program" "true" "$OMG_NATIVE" "$TMPDIR_TEST/enc_good.omg"
+assert_eq "a file in another encoding is no program" "SyntaxError: The text is not in UTF-8 on line 2
+  hint: in Windows-1252 this is 'ü'; save the file as UTF-8
+SyntaxError: The text is not in UTF-8 on line 2
+  hint: in Windows-1252 this is 'ü'; save the file as UTF-8
+1 1 1 1 1 1 1" "$(for one in import comment; do
+        "$OMG_NATIVE" "$TMPDIR_TEST/enc_$one.omg" 2>&1 | tr -d '\r' | LC_ALL=C sed -n 's/ in [^ ]*enc_.*//; /Error\|hint/p'
+    done
+    echo $(for k in 1 2 3 4 5 6 7; do "$OMG_NATIVE" "$TMPDIR_TEST/enc_bad$k.omg" 2>&1 | LC_ALL=C grep -c 'is not in UTF-8 on line 1'; done))"
+
 section "Syntax: hints for people who know another language"
 
 # In tests/fixtures/hints.txt what they write, and below it what they are told: behind
@@ -457,7 +527,8 @@ section "Syntax: hints for people who know another language"
 while IFS= read -r written && IFS= read -r told; do
     printf ';;;omg\n%b\n' "$written" > "$TMPDIR_TEST/hint.omg"
     said=$("$OMG_NATIVE" "$TMPDIR_TEST/hint.omg" 2>&1 | tr -d '\r' |
-        sed -n -e 's/^  hint: \(.*\)$/    \1/p' -e 's/^UndefinedIdentError: [a-zA-Z]* (\(.*\)) on line .*$/    \1/p' | head -n 1)
+        sed -n -e 's/^  hint: \(.*\)$/    \1/p' -e 's/^UndefinedIdentError: [a-zA-Z0-9._]* (\(.*\)) on line .*$/    \1/p' \
+            -e 's/^ModuleImportError: .* (\(.*\)) on line .*$/    \1/p' | head -n 1)
     printf '%s\n%s\n' "$written" "$said"
 done < tests/fixtures/hints.txt > "$TMPDIR_TEST/hints.txt"
 assert_eq "each says how it is written here" "" "$(diff tests/fixtures/hints.txt "$TMPDIR_TEST/hints.txt")"
@@ -477,10 +548,18 @@ assert_contains "and they are said" "a List has no field or method 'forEach' (it
 
 # What all of these say of the library is there.
 hints_std=$({ sed -n '/^alloc CC_IN_STD := /,/^})/p' src/compiler.omg | grep -o '"[a-z]*\.[a-z_]*"' | tr -d '"'
+    sed -n '/^alloc CC_OTHER_MEMBERS := /,/^})/p' src/compiler.omg | grep -oE '\b(json|csv|random|time|math|str|list|dict|regex|files|path|process|crypto|bytes)\.[a-z0-9_]+' 
     printf '%s\n' "$hints_ways" | sed -n 's/^.*=\([a-z]*\.[a-z_]*\)(.*, from std\/[a-z]*$/\1/p'; } | sort -u)
 assert_eq "the library has what the hints say" "" "$(for one in ${hints_std:-none.at_all}; do
-    grep -q "^proc ${one#*.}(" "std/${one%%.*}.omg" || echo "$one"
+    grep -qE "^(proc|class) ${one#*.}\\b" "std/${one%%.*}.omg" || echo "$one"
 done)"
+# And no name is said to be missing that is there.
+assert_eq "the library does not have what they say is called otherwise" "" "$("$OMG_NATIVE" -e 'import "src/compiler.omg" as cc
+for file, names in cc.CC_OTHER_MEMBERS {
+    alloc text := "\n" + read_file("std/" + file + ".omg")
+    for name in names { for before in ["\nproc ", "\nalloc ", "\nclass "] { for after in ["(", " "] { if str_find(text, before + name + after) >= 0 { emit file + "." + name } } } }
+}
+for name, one in cc.CC_OTHER_MODULES { if name in cc.CC_STD or one not in cc.CC_STD { emit name } }' 2>&1)"
 
 section "Names that nothing declares"
 
@@ -490,7 +569,7 @@ names() {
     printf "$body" > "$TMPDIR_TEST/names.omg"
     for way in "" --vm "--build names" "--compile names"; do
         out=$(cd "$TMPDIR_TEST" && "$OMG_NATIVE" ${way%% *} names.omg ${way#"${way%% *}"} 2>&1); rc=$?
-        out=$(tr -d '\r' <<< "$out" | sed 's/ in [^ ]*names\.omg$/ in FILE/')
+        out=$(tr -d '\r' <<< "$out" | sed -e 's/ in [^ ]*names\.omg$/ in FILE/' -e 's/ in [^ ]*names_module\.omg$/ in MODULE/')
         [ "$rc" = 1 ] || out="$out
 exit $rc"
         [ "$out" = "$want" ] || break
@@ -553,13 +632,13 @@ UndefinedIdentError: math.gone_b on line 3 in FILE
   3:35 | proc f() { if false { return math.gone_b(1) } }
        |                                   ^^^^^^"
 names "in types, also those that nothing tests" 'proc f(x: Strng, y: [Lst]): {Dct} { return {} }\ntype Many := [Itm]\nproc g() { for n: Nmb in [] { } }\n' \
-"UndefinedIdentError: Strng on line 1 in FILE
+"UndefinedIdentError: Strng (did you mean 'String'?) on line 1 in FILE
   1:11 | proc f(x: Strng, y: [Lst]): {Dct} { return {} }
        |           ^^^^^
-UndefinedIdentError: Lst on line 1 in FILE
+UndefinedIdentError: Lst (did you mean 'List'?) on line 1 in FILE
   1:22 | proc f(x: Strng, y: [Lst]): {Dct} { return {} }
        |                      ^^^
-UndefinedIdentError: Dct on line 1 in FILE
+UndefinedIdentError: Dct (did you mean 'Dict'?) on line 1 in FILE
   1:30 | proc f(x: Strng, y: [Lst]): {Dct} { return {} }
        |                              ^^^
 UndefinedIdentError: Itm on line 2 in FILE
@@ -568,6 +647,22 @@ UndefinedIdentError: Itm on line 2 in FILE
 UndefinedIdentError: Nmb on line 3 in FILE
   3:19 | proc g() { for n: Nmb in [] { } }
        |                   ^^^"
+names "in an interface" 'interface A extends Nmd { alloc a: Agd\n proc f(b: [Bd]): Res }\nemit 5 is Shp\n' \
+"UndefinedIdentError: Nmd on line 1 in FILE
+  1:21 | interface A extends Nmd { alloc a: Agd
+       |                     ^^^
+UndefinedIdentError: Agd on line 1 in FILE
+  1:36 | interface A extends Nmd { alloc a: Agd
+       |                                    ^^^
+UndefinedIdentError: Bd on line 2 in FILE
+  2:13 |  proc f(b: [Bd]): Res }
+       |             ^^
+UndefinedIdentError: Res on line 2 in FILE
+  2:19 |  proc f(b: [Bd]): Res }
+       |                   ^^^
+UndefinedIdentError: Shp on line 3 in FILE
+  3:11 | emit 5 is Shp
+       |           ^^^"
 names "in the types of fields" 'class A { alloc b: B?  alloc c: Ct := 1 }\nclass B { alloc many: [Dg]\n static alloc made: proc(A): Fx }\nproc p() { class D { alloc e: [E]  alloc g: [G] }\n class E { } }\n' \
 "UndefinedIdentError: Ct on line 1 in FILE
   1:33 | class A { alloc b: B?  alloc c: Ct := 1 }
@@ -583,7 +678,7 @@ UndefinedIdentError: G on line 4 in FILE
        |                                              ^"
 printf ';;;omg\nalloc limit := 4\nproc over(x) { return x > limt }\n' > "$TMPDIR_TEST/names_module.omg"
 names "of a module, and in one" 'import "std/str.omg" as str\nimport "names_module.omg" as m\nemit str.uper("a")\nemit m.ovr + m.other\nemit str.newer ?? 5\n' \
-"UndefinedIdentError: limt (did you mean 'limit'?) on line 3 in $TMPDIR_TEST/names_module.omg
+"UndefinedIdentError: limt (did you mean 'limit'?) on line 3 in MODULE
   3:27 | proc over(x) { return x > limt }
        |                           ^^^^
 UndefinedIdentError: str.uper (did you mean 'str.upper'?) on line 3 in FILE
@@ -627,6 +722,24 @@ SyntaxError: function 'some' expects 1 to 2 arguments, got 0 on line 8 in FILE
 SyntaxError: function 'raise' expects 0 to 2 arguments, got 3 on line 9 in FILE
   9:1 | raise(\"a\", \"b\", \"c\")
       | ^^^^^"
+# An object that is made, also of a class that stands further down, and `super.init`. Not where the class above
+# is what an expression gives, where the name gets another value, and where a parameter has it.
+names "objects that are made with a wrong number of arguments" 'proc make() { return [Dog("a"), Cub()] }\nclass Animal { proc init(name, legs := 4) { self.name := name } }\nclass Dog extends Animal { proc init() { super.init() } }\nclass Cub extends Animal { static proc of(n) { return Cub(n, 4, 5) } }\nclass Odd extends (make == none ? Dog : Animal) { }\nclass Plain { }\nclass Given { }\nGiven := Animal\nif false { Plain(1) }\nproc f(Plain) { class Dog { proc init(a, b, c) { } } return [Plain(1), Dog(1, 2, 3)] }\nemit [Odd("a").name, Given("b").name, [Plain][0](1), f(length)]\n' \
+"SyntaxError: function 'Dog' expects 0 arguments, got 1 on line 1 in FILE
+  1:23 | proc make() { return [Dog(\"a\"), Cub()] }
+       |                       ^^^
+SyntaxError: function 'Cub' expects 1 to 2 arguments, got 0 on line 1 in FILE
+  1:33 | proc make() { return [Dog(\"a\"), Cub()] }
+       |                                 ^^^
+SyntaxError: function 'super.init' expects 1 to 2 arguments, got 0 on line 3 in FILE
+  3:48 | class Dog extends Animal { proc init() { super.init() } }
+       |                                                ^^^^
+SyntaxError: function 'Cub' expects 1 to 2 arguments, got 3 on line 4 in FILE
+  4:55 | class Cub extends Animal { static proc of(n) { return Cub(n, 4, 5) } }
+       |                                                       ^^^
+SyntaxError: function 'Plain' expects 0 arguments, got 1 on line 9 in FILE
+  9:12 | if false { Plain(1) }
+       |            ^^^^^"
 names "a builtin that is not called" 'try { emit 1 / 0 } except e {\n    raise\n}\nproc f(raise) { raise }\nexit\n' \
 "UndefinedIdentError: raise (it is called like a proc: 'raise(\"ValueError\", \"what went wrong\")', or 'raise()' for the same error once more) on line 2 in FILE
   2:5 |     raise
@@ -676,7 +789,7 @@ assert_eq "the hint about a missing import knows each module" "$(cd std && for f
     "$(sed -n '/^alloc CC_STD := /,/]/p' src/compiler.omg | grep -o '"[a-z]*"' | tr -d '"' | sort | tr '\n' ' ')"
 assert_eq "and of the last two" "let (a variable is made with 'alloc name := value')
 Shpe (did you mean 'Shape'?)" \
-    "$({ sed -n 1,7p "$TMPDIR_TEST/meant_names.omg"; tail -n 3 "$TMPDIR_TEST/meant_names.omg"; } | sed '/widht\|wide\|twice\|aera/d' > "$TMPDIR_TEST/meant_last.omg"
+    "$({ sed -n 1,7p "$TMPDIR_TEST/meant_names.omg"; tail -n 3 "$TMPDIR_TEST/meant_names.omg"; } | sed -E '/widht|wide|twice|aera/d' > "$TMPDIR_TEST/meant_last.omg"
        "$OMG_NATIVE" "$TMPDIR_TEST/meant_last.omg" 2>&1 | tr -d '\r' | sed -n 's/^UndefinedIdentError: \(.*\) on line [0-9]* in .*/\1/p')"
 
 # In the REPL a proc can use what a later line declares. A module cannot.
@@ -690,4 +803,4 @@ section "Syntax: the bytecode knows the place of each instruction"
 # tests/places/cases.omg says what can fail where; the other files are looked at for names
 # and operators that do not stand where the bytecode has them.
 assert_eq "cases, the standard library and the toolchain" "all in place" \
-    "$("$OMG_NATIVE" tests/places/places.omg tests/places/cases.omg std/*.omg examples/*.omg src/omg.omg tests/conformance/types.omg 2>&1 | tr -d '\r' | tail -n +2)"
+    "$("$OMG_NATIVE" tests/places/places.omg tests/places/cases.omg std/*.omg examples/*.omg src/omg.omg tests/conformance/types.omg tests/conformance/generators.omg 2>&1 | tr -d '\r' | tail -n +2)"

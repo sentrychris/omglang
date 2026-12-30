@@ -109,6 +109,15 @@ looks further. In machine code a place that stores notes the shape of the object
 compares those the next time. A class that is made later in the same block puts itself into the lists that wait for it (`cc_ahead`).
 In `src/flow.omg` what is read out of a field with a type is cut down to that type (`fit_field`), also of an object that anybody may have changed.
 
+The third is interfaces, and types behind `is`. For the runtimes an interface is a list of names: where the list of classes of
+`_omg_fits(value, kinds, classes)` has a class, it can have a list of texts, and a dict fits when it has them all, itself or as methods.
+The compiler makes those lists once, when the program begins (`cc_make_interfaces`), and loads them like variables. `x is TYPE` is the same call; `1024` in
+the kinds stands for `x is y`, where `y` has to be a class. In machine code `rt_fits_one` notes the answer for the shape of the object and what
+was asked in 256 rows. Whatever can change such an answer without another shape (a method that is stored in a class, `__parent__`) has to call `rt_fits_changed`.
+`src/types.omg` compares what is said about members (`misfit`), and `src/flow.omg` what is there for certain (`surely_fits`) and
+what may be (`may_have`): `--check` speaks up only where a name is missing for certain or a promise is broken for certain. An interface that speaks of itself makes
+such questions go round in circles, so they stop at what they are asking already.
+
 `tools/lib` has them too, for what 35 suites give its procs. Where a list of bytes is asked for, the
 type is `[Int]`, because plain lists of numbers work as well. Loops that are worth it take `Bytes`
 and are handed one: `_bytes` in `deflate.omg`. That and the types made gzip 19 % faster, md5sum 12 %
@@ -149,6 +158,8 @@ Smaller things that are known and not repaired:
   device sets its mode, and through a link it cannot replace a program that is running.
 - 1,000 comprehensions in one proc take machine code 20 s, 4,000 `defer` in blocks of one proc the compiler 5 s.
 - `co_fail(c, "")` goes on in the interpreter as `co_run` does, and is an error elsewhere.
+- `install.ps1`: an update that is refused when `bin` has moved already leaves no omg; running it again puts it there.
+  `fish_add_path` stays when omg is uninstalled.
 - `pty_write` to a closed terminal raises in machine code and returns -1 through C.
 - `--check` says of `alloc f := b[name]` and `f()` that an Int cannot be called, where `b: {Int}` is an object
   that has such a method.

@@ -23,6 +23,8 @@ def quoted(text):
 
 def text_of(pointer, limit=200):
     size = int(pointer["bytes"])
+    if size == 0:       # newer versions of gdb read no 0 bytes
+        return ""
     start = int(pointer) + pointer.type.target().fields()[2].bitpos // 8
     data = gdb.selected_inferior().read_memory(start, min(size, limit)).tobytes()
     return data.decode("utf-8", "replace") + ("..." if size > limit else "")
@@ -54,7 +56,7 @@ def shown(value, depth=0):
     if kind == TEXT:
         return quoted(text_of(value["text"]))
     if kind == PROC:
-        return "<proc %s>" % text_of(value["proc"]["name"])
+        return ("<proc %s" % text_of(value["proc"]["name"])).rstrip() + ">"
     if kind == CELL:
         return shown(value["cell"]["value"], depth)
     if kind == BYTES:

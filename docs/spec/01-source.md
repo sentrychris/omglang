@@ -6,8 +6,7 @@
 
 ## Files
 
-**[source.encoding]** A program is a text in UTF-8. A byte order mark at its beginning is ignored. Bytes that are no UTF-8 may only stand in
-comments; what a text holds that is written with some [differs](13-differences.md).
+**[source.encoding]** A program is a text in UTF-8, all of it: bytes that are no UTF-8 are a SyntaxError, also in a text or a comment. A byte order mark at its beginning is ignored.
 
 ```omg
 ;;;omg
@@ -65,14 +64,14 @@ emit 1
 ```
 
 **[source.names]** A name consists of letters `a` to `z` and `A` to `Z`, digits and `_`, and does not begin with a digit. Small and
-capital letters are different. The [words of the language](grammar.md#tokens) are no names. `defer` and `type` are.
+capital letters are different. The [words of the language](grammar.md#tokens) are no names. `defer`, `type` and `yield` are.
 
 ```omg
 ;;;omg
 alloc Count_2 := 1
 alloc count_2 := 2
 alloc type := "both"
-emit [Count_2, count_2, type]   # [1, 2, both]
+emit [Count_2, count_2, type]   # [1, 2, "both"]
 ```
 
 ```omg

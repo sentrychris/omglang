@@ -137,7 +137,7 @@ case "$out" in
     *" 0 wrong") pass "each error is where it is marked ($out)" ;;
     *) fail "each error is where it is marked" "$(head -n 40 <<< "$out")" ;;
 esac
-=======
+
 # === In a coroutine ===================================================
 # Each program once more, as the body of a proc: called as it is, and in a coroutine
 # that stands still at the start of every proc and block (inside.awk). What it has on
@@ -152,6 +152,8 @@ INSIDE_WAYS="run vm aot_c js"
 command -v node >/dev/null 2>&1 || INSIDE_WAYS="${INSIDE_WAYS% js}"
 inside_a_coroutine() {
     local name way
+    # In a task co_rest() is an error.
+    if grep -q '^import "std/tasks"' "$1"; then return; fi
     CONF_DIR="$TMPDIR_TEST" name="$(basename "$1" .omg)"
     ln -s "$REPO_ROOT/tests/conformance/modules" "$CONF_DIR/modules" 2>/dev/null
     [ -e "$CONF_DIR/modules/util.omg" ] || cp -r tests/conformance/modules "$CONF_DIR/"
@@ -163,7 +165,8 @@ inside_a_coroutine() {
     for way in $INSIDE_WAYS; do
         if [ "$way" = aot_c ] && [ -z "${OMG_TEST_EVERY:-}" ] && [ $((${#name} % 4)) != 0 ]; then continue; fi
         rm -f "$CONF_DIR/out"
-        CFLAGS=-O0 conf_run "$way" "$CONF_DIR/standing.omg"
+        # The compiler of macOS makes such large frames without -O that std/regex runs out of stack.
+        CFLAGS="-O0 -DOMG_CO_STACK=4194304" conf_run "$way" "$CONF_DIR/standing.omg"
         echo "exit code $CONF_RC" >> "$CONF_DIR/out"
         assert_eq "$name ($way)" "" "$(tr -d '\r' < "$CONF_DIR/out" | diff "$CONF_DIR/expected" - | head -n 5)$(
             [ "$CONF_RC" -lt 2 ] || tail -n 3 "$CONF_DIR/err")"
@@ -373,15 +376,15 @@ proc count_below(xs, limit) {
 }
 emit count_below([1, nil, 9, true, 2], 5)
 OMG
-strict_expected="[6, 5, fits]
-[9223372036854775807, 3, ValueError]
-[-9223372036854775808, 1, ValueError]
-[3298534883328, 4, fits]
-[3458764513820540928, 6, ValueError]
-[-3458764513820540928, 6, ValueError]
-[-6, -9223372036854775808, 9223372036854775806, ValueError]
+strict_expected="[6, 5, \"fits\"]
+[9223372036854775807, 3, \"ValueError\"]
+[-9223372036854775808, 1, \"ValueError\"]
+[3298534883328, 4, \"fits\"]
+[3458764513820540928, 6, \"ValueError\"]
+[-3458764513820540928, 6, \"ValueError\"]
+[-6, -9223372036854775808, 9223372036854775806, \"ValueError\"]
 [18, 2]
-[11, TypeError, TypeError, 3.5]
+[11, \"TypeError\", \"TypeError\", 3.5]
 202"
 assert_stdout "strict arithmetic (interpreter)" "$strict_expected" \
     "$OMG_NATIVE" --vm "$CONF_DIR/strict.omg"

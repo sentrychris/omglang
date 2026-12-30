@@ -38,25 +38,6 @@ sudo apt install ./omglang_VERSION_amd64.deb        # Debian, Ubuntu
 sudo dnf install ./omglang-VERSION.x86_64.rpm       # Fedora, openSUSE (zypper)
 ```
 
-In a job of GitHub Actions, on Linux, Windows and macOS, this puts `omg` on the PATH:
-
-```yaml
-name: Tests
-on: [push, pull_request]
-jobs:
-  test:
-    strategy:
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v5
-      - uses: sentrychris/omglang@main
-        with:
-          version: 0.3.0        # or without these two lines the newest
-      - run: omg --test .
-```
-
 ## From the repository
 
 On Linux and Windows (x86-64) nothing has to be there. A native `omg` is checked into
@@ -117,7 +98,7 @@ omg --build foo.omg foo   # Build a standalone executable
 | --------- | ----------------------------------------- | -------------- | ---------------------- |
 | `omg -e 'emit 2 ** 10'` | Evaluate an inline snippet          | runs           | quick one-liners       |
 | `omg --check foo.omg` | Static-check names, module calls and kinds of values (no run) | diagnostics | catch typos and wrong types before running |
-| `omg --fmt [--check] foo.omg` | Format source files (`--check` exits 1 on diff) | formatted `.omg` | keep code tidy / CI |
+| `omg --fmt [--check] foo.omg` | Format source files, or all in a folder; `-` formats stdin (`--check` exits 1 on diff) | formatted `.omg` | keep code tidy / CI |
 | `omg --test [path...]` | Run the procs `test_*` of `*_test.omg` files | pass/fail summary | run tests |
 | `omg --cover foo.omg` | The same, and say which statements never ran | report on stderr | find what no test looks at |
 | `omg foo.omg`  | Compile + run in-process (no temp files)      | runs   | dev loop               |
@@ -213,6 +194,7 @@ omg --fmt --check foo.omg
 omg --test [path...]
 omg --test --only share [path...]    # those with "share" in their names
 omg --test --cover [path...]         # and say which statements no test ran
+omg --test --timeout 5 [path...]     # stop a test that takes longer than 5 seconds (600)
 
 # Run without building
 omg foo.omg [args...]
