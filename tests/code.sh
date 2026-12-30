@@ -30,8 +30,10 @@ co_part() {
     co_build "$part-test" "tests/code/${part}_test.omg"
     [ -e "$CO_W/$part-test.failed" ] && return
     mkdir -p "$home"
+    # where Windows keeps settings and what programs remember
+    [ -z "$OMG_WINDOWS" ] || export APPDATA="$home/roaming" LOCALAPPDATA="$home/local" USERPROFILE="$home"
     env -u OMG_SCALE -u OMG_THEME -u OMG_LANGUAGE -u LC_ALL -u XDG_CONFIG_HOME -u XDG_STATE_HOME -u XDG_DATA_HOME \
-        LANG=C PATH="$CO_W/bin:$PATH" HOME="$home" OMG_FONTS="$REPO_ROOT/tools/draw/fonts" OMG_CODE_STRICT=1 OMG_CODE_PROGRAM="$CO_W/bin/omg-code" CODE_TEST_DIR="$CO_W/$part-files" OMG="$OMG_NATIVE" \
+        LANG=C PATH="$CO_W/bin:$PATH" HOME="$home" OMG_FONTS="$REPO_ROOT/tools/draw/fonts" OMG_CODE_STRICT=1 OMG_CODE_PROGRAM="$CO_W/bin/omg-code${OMG_WINDOWS:+.exe}" CODE_TEST_DIR="$CO_W/$part-files" OMG="$OMG_NATIVE" \
         "$CO_W/bin/$part-test" > "$CO_W/$part.txt" 2>&1
 }
 
@@ -46,6 +48,10 @@ co_builds() {
 }
 co_test() {
     local part="$1" summary
+    if [ -n "$OMG_WINDOWS" ] && [ "$part" = terminal ]; then
+        echo "  (skipped: terminal: OMG has no way to a console on Windows)"
+        return
+    fi
     co_part "$part"
     if [ -e "$CO_W/$part-test.failed" ]; then
         fail "$part builds" "$(cat "$CO_W/$part-test.log")"
