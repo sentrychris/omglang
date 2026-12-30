@@ -1,0 +1,166 @@
+;;;omg
+# A shim for BoringSSL's test runner (ssl/test/PORTING.md there) around std/tls. For tests only: it
+# believes every certificate.
+import "std/net" as net
+import "std/bytes" as bytes
+import "std/files" as files
+import "std/str" as str
+import "std/tls" as tls
+import "std/tls/client" as clients
+import "std/tls/server" as servers
+import "std/tls/identity" as identity
+import "std/tls/tickets" as tickets
+import "std/tls/trust" as trust
+import "std/tls/x509" as x509
+
+proc say(text) { file_write(file_open("/dev/stderr", "w"), f"{text}\n") return none }
+proc cannot(what) {
+    alloc log := env_get("SHIM_LOG")
+    if log != none { alloc f := file_open(log, "a") file_write(f, f"{what}\n") file_close(f) }
+    say(f"unimplemented: {what}")
+    exit(89)
+}
+
+class Any {
+    proc init(fail) { self.fail := fail self.why := none }
+    proc check(ders, host, staple := none) {
+        if self.fail { raise("NetError.Tls", "CERTIFICATE_VERIFY_FAILED") }
+        alloc c := x509.parse(ders[0])
+        if c == none { raise("NetError.Tls", "the certificate cannot be read") }
+        return trust.Leaf(c, [c])
+    }
+    proc check_client(ders) { return self.check(ders, "") }
+}
+
+# Flags that say something about the API of BoringSSL, or that another part of the test looks at.
+alloc PLAIN := ["async", "expect-msg-callback", "false-start", "jdk11-workaround", "expect-no-session-id", "renegotiate-freely", "use-ticket-callback", "use-ticket-aead-callback", "expect-no-peer-cert", "no-ticket", "expect-session-id", "expect-ticket-renewal", "enable-grease", "reverify-on-resume", "permute-extensions", "use-custom-verify-callback", "use-old-client-cert-callback", "enable-ocsp-stapling",
+    "expect-no-hrr", "expect-hrr", "expect-extended-master-secret", "expect-secure-renegotiation", "implicit-handshake", "enable-signed-cert-timestamps",
+    "no-ssl3", "no-tls1", "no-tls11", "renegotiate-ignore", "partial-write", "expect-no-secure-renegotiation", "no-op-extra-handshake",
+    "peek-then-read", "read-with-unfinished-write", "forbid-renegotiation-after-handshake", "use-early-callback", "write-different-record-sizes", "use-ticket-callback-x",
+    "set-expect-hrr"]
+alloc PLAIN_ONE := ["expect-verify-result", "session-id-context", "expect-total-renegotiations", "expect-advertised-alpn", "resumption-delay", "signing-prefs", "select-next-proto", "advertise-npn", "ticket-key","expect-curve-id", "expect-peer-signature-algorithm", "expect-cipher-aes", "expect-cipher-no-aes", "expect-cipher", "trust-cert", "expect-peer-cert-file", "resumption-delay-x", "read-size", "wait-for-debugger", "expect-client-ca-list-x"]
+alloc o := {server: false, resume: 0, most: 772, least: 0, host: "", alpn: [], select: "", verify_fail: false, need: false, first: false, down: false, check: false}
+alloc i := 1
+proc value() { i += 1 return args[i] }
+loop i < length(args) {
+    alloc f := args[i]
+    f := str.trim_prefix(str.trim_prefix(f, "-"), "-")
+    if f == "on-initial-expect-session-miss" { f := "" }
+    match f {
+        case "" { }
+        case "is-handshaker-supported" { emit "No" exit(0) }
+        case "port" { o.port := int(value()) }
+        case "shim-id" { o.id := value() }
+        case "ipv6" { o.v6 := true }
+        case "server" { o.server := true }
+        case "cert-file" { if has_key(o, "cert") { cannot("two certificates") } o.cert := value() }
+        case "key-file" { o.key := value() }
+        case "new-x509-credential" { }
+        case "resume-count" { o.resume := int(value()) }
+        case "min-version" { o.least := int(value()) }
+        case "max-version" { o.most := int(value()) }
+        case "no-tls13" { if o.most > 771 { o.most := 771 } }
+        case "no-tls12" { if o.least < 772 { o.least := 772 } }
+        case "expect-version" { o.version := int(value()) }
+        case "on-resume-expect-version" { o.version2 := int(value()) }
+        case "host-name" { o.host := value() }
+        case "advertise-alpn" {
+            alloc b := string_bytes(value())
+            alloc at := 0
+            loop at < length(b) { append(o.alpn, bytes_to_string(b[at + 1:at + 1 + b[at]])) at += 1 + b[at] }
+        }
+        case "select-alpn" { o.select := value() if o.select == "" { cannot("no name") } }
+        case "expect-alpn" { o.want_alpn := value() }
+        case "expect-no-alpn" { o.want_alpn := "" }
+        case "expect-server-name" { o.want_host := value() }
+        case "verify-fail" { o.verify_fail := true }
+        case "require-any-client-certificate" { o.need := true }
+        case "verify-peer" { o.need := true }
+        case "shim-writes-first" { o.first := true }
+        case "shim-shuts-down" { o.down := true }
+        case "check-close-notify" { o.check := true }
+        case "expect-session-miss" { o.miss := true }
+        case "expect-no-session" { o.no_session := true }
+        case "curves" { if not (value() in ["29", "23", "24", "25", "4588"]) { cannot("curve") } }
+        else {
+            if f in PLAIN { } elif f in PLAIN_ONE { value() } else { cannot(f) }
+        }
+    }
+    i += 1
+}
+alloc versions := []
+if o.most >= 772 and o.least <= 772 { append(versions, 13) }
+if o.most >= 771 and o.least <= 771 { append(versions, 12) }
+if length(versions) == 0 { cannot("versions") }
+
+alloc me := none
+if has_key(o, "cert") and has_key(o, "key") {
+    try { me := identity.Identity(o.cert, o.key) } except e: ValueError { cannot(e) }
+}
+if o.server and me == none { cannot("a server without a certificate") }
+alloc seals := tickets.Tickets()
+alloc sessions := tickets.Sessions()
+
+proc shut(c, both) {
+    c.finish()
+    if both { loop true {
+        alloc b := c.read(65536)
+        if length(b) == 0 { return none }
+    } }
+    return none
+}
+
+proc one(n) {
+    alloc bottom := net.connect(has_key(o, "v6") ? "::1" : "127.0.0.1", o.port)
+    alloc id := o.id
+    # a number of 64 bits, the smallest byte first
+    alloc eight := to_bytes([])
+    alloc digits := [ascii(c) - 48 for c in id]
+    for _ in 0..8 {
+        alloc rest := 0
+        for k, d in digits { alloc v := rest * 10 + d  digits[k] := v // 256  rest := v % 256 }
+        append(eight, rest)
+    }
+    bottom.write(eight)
+    alloc e := none
+    if o.server {
+        alloc s := {identities: [me], versions: versions, protocols: o.select == "" ? [] : [o.select], tickets: seals}
+        if o.need or o.verify_fail { s.rules := Any(o.verify_fail) }
+        e := servers.Server(s)
+    } else {
+        alloc s := {versions: versions, protocols: o.alpn, sessions: sessions, place: "x"}
+        if me != none { s.identity := me }
+        e := clients.Client(o.host, Any(o.verify_fail), s)
+    }
+    alloc c := tls.Connection(bottom, e, o.host)
+    try {
+        c._shake()
+    } except err: NetError {
+        bottom.close()
+        raise()
+    }
+    alloc info := e.info
+    alloc want := n > 0 and has_key(o, "version2") ? o.version2 : (has_key(o, "version") ? o.version : 0)
+    if want > 0 and info.version != (want == 772 ? "TLS 1.3" : "TLS 1.2") { raise("ValueError", f"the version is {info.version}, not {want}") }
+    if has_key(o, "want_alpn") and (info.protocol ?? "") != o.want_alpn { raise("ValueError", f"ALPN is {info.protocol}") }
+    if has_key(o, "want_host") and info.host != o.want_host { raise("ValueError", f"the name is {info.host}") }
+    if n > 0 and has_key(o, "miss") and info.resumed { raise("ValueError", "resumed, and should not") }
+    if o.first { c.write("hello") }
+    if o.down { shut(c, o.check) c.close() return none }
+    loop true {
+        alloc b := c.read(16384)
+        if length(b) == 0 { break }
+        c.write(to_bytes([x ^ 255 for x in b]))
+    }
+    c.close()
+    return none
+}
+try {
+    for n in 0..o.resume + 1 { one(n) }
+} except e {
+    say(e)
+    alloc elog := env_get("SHIM_LOG")
+    if elog != none { alloc ef := file_open(elog, "a") file_write(ef, f"ERR {e}\n") file_close(ef) }
+    if str_find(e, "NetError") != 0 { say(traceback()) }
+    exit(1)
+}
