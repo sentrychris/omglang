@@ -43,7 +43,7 @@ ConfigError: 3 settings are wrong
 | | |
 | --- | --- |
 | [`Value`](#value) | What is known about one setting. |
-| [`value`](#value) | One setting of a shape, when its usual value does not say enough. |
+| [`value`](#value-1) | One setting of a shape, when its usual value does not say enough. |
 | [`load`](#load) | The settings of a program, as a dict that looks like the shape. |
 | [`show`](#show) | The settings with `***` in place of each secret that is not empty, to write them into a log. |
 | [`describe`](#describe) | A text for people with all settings, one in a line, for `--help`: the name, the variable of the environment when `env` is given, what is needed, what is usual, and `about`. |
