@@ -312,6 +312,9 @@ Text that is not UTF-8: files of older programs, mails, web pages. [More](charse
 - [`charset.Decoder(name: String := "UTF-8", options: Dict := {})`](charset.md#decoder): Reads a text that comes in pieces, for files that do not fit into memory.
 - [`add(b: List | String): String`](charset.md#decoderadd): The text of the next bytes, as far as it can be told.
 - [`end(): String`](charset.md#decoderend): The rest of the text.
+- [`charset.Reader(source: String | List | Int | Dict, name: String := "UTF-8", options: Dict := {})`](charset.md#reader): A file or connection in another character set, read as if it were UTF-8.
+- [`read(most: Int := 65536): Bytes`](charset.md#readerread): Text in UTF-8, at least one byte and at most `most`; none at the end.
+- [`close()`](charset.md#readerclose): Closes the source.
 - [`charset.encode(text: String, name: String := "UTF-8", options: Dict := {}): Bytes`](charset.md#encode): The bytes that stand for a text in a character set.
 - [`charset.guess(b: List | String, options: Dict := {}): String`](charset.md#guess): In which character set these bytes most likely are.
 - [`charset.name_of(label: String): String?`](charset.md#name_of): The name that this module has for a set, or `none` for one that is not known.
