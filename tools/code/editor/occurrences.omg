@@ -1,0 +1,248 @@
+;;;omg
+
+# tools/code/editor/occurrences.omg
+#
+# What is marked around the caret: the other places of the name that it is on (editor.occurrencesHighlight), those of what is selected
+# (editor.selectionHighlight), and the pair of brackets it is at or in (editor.matchBrackets). When and with which times: as in VS Code.
+#
+# A name is asked for with the provider "highlight" (languages); where that has no answer, all whole words that are the same are taken.
+
+import "std/str" as str
+import "../lang/near.omg" as near
+import "../text/find.omg" as find
+import "../text/model.omg" as models
+import "../text/words.omg" as words
+import "../base/util.omg" as util
+
+alloc MOST := 20000                    # places that are marked
+alloc LARGE := 20 * 1024 * 1024        # texts in which nobody looks
+
+alloc all := {}                        # the number of an editor -> its Occurrences
+
+proc is_empty(s: [Int]): Bool { return s[0] == s[2] and s[1] == s[3] }
+proc is_in(r: [Int], p: [Int]): Bool { return not models.before(p, r[:2]) and not models.before(r[2:], p) }
+proc too_large(m): Bool { return m.buffer.size > LARGE or m.line_count() > 300000 }
+
+class Occurrences {
+    alloc list := []                   # the places of the name: ranges
+    alloc marked := {}                 # where they are marked: the number of a model -> [model, marks]
+    alloc serial := 0                  # answers to older questions do not count
+    alloc timers := {}
+    alloc stops := []
+    alloc hunting := none
+    alloc version := -1
+    alloc quiet := false               # it is F7 that moves the caret
+    proc init(wb, e) {
+        self.wb := wb
+        self.e := e
+        e.on_cursor.on(proc(c) { return self.moved(c.reason) })
+        e.on_change.on(proc(_) {
+            self.stop()
+            if self.list_of_same != [] or self.has_selection() { self.later("same", 300, self.same) }
+        })
+        e.on_model.on(proc(_) {
+            self.stop()
+            self.show_same([])
+            self.version := e.model == none ? -1 : e.model.version
+            if e.focused() { self.later("name", 50, self.name) }
+        })
+        e.on_focus.on(proc(_) { if length(self.list) == 0 { self.later("name", 50, self.name) } })
+        e.on_blur.on(proc(_) { return self.stop() })
+        e.on_options.on(proc(_) {
+            if e.options.occurrencesHighlight == "off" { self.stop() }
+            self.later("same", 0, self.same)
+        })
+    }
+    # Call fn in so many ms, and only the last time that it is asked for.
+    proc later(name: String, ms: Int, fn: Proc) {
+        if (self.timers[name] ?? 0) != 0 { self.wb.win.cancel(self.timers[name]) }
+        self.timers[name] := self.wb.win.after(ms, proc() {
+            self.timers[name] := 0
+            if self.e.win != none and self.e.model != none { fn() }
+            return none
+        })
+        return none
+    }
+    proc has_selection(): Bool { return not is_empty(self.e.selections[0]) }
+
+    proc moved(reason: String) {
+        alloc e := self.e
+        if e.model == none { return none }
+        alloc typed := self.version != e.model.version or reason == "model"
+        self.version := e.model.version
+        # like the selection: at once, so that one sees it while one selects
+        if self.has_selection() { self.same() } elif self.list_of_same != [] { self.show_same([]) }
+        if self.quiet or e.options.occurrencesHighlight == "off" { return none }
+        if typed { return self.stop() }
+        return self.later("name", 50, self.name)
+    }
+
+    # --- a name ---
+
+    proc stop() {
+        self.serial += 1
+        for s in self.stops { s() }
+        self.stops := []
+        if (self.timers["name"] ?? 0) != 0 { self.wb.win.cancel(self.timers["name"]) }
+        self.timers["name"] := 0
+        return self.show([], {})
+    }
+    # marks: the number of a model -> [model, marks]
+    proc show(list: List, marks: Dict) {
+        for id, was in self.marked { if not has_key(marks, id) { was[0].decorate("occurrences", []) } }
+        for id2, now in marks { now[0].decorate("occurrences", now[1]) }
+        self.marked := marks
+        self.list := list
+        self.e.context["hasWordHighlights"] := length(list) > 0
+        return none
+    }
+    proc name() {
+        alloc e := self.e
+        alloc m := e.model
+        alloc how := e.options.occurrencesHighlight
+        if how == "off" or not e.focused() or too_large(m) { return none }
+        alloc s := e.ordered(e.selections[0])
+        alloc w := s[0] == s[2] ? near.word_at(self.wb, m, s[:2]) : none
+        # what is selected is in one word, or that word
+        if w == none or s[1] < w[0] or s[3] > w[1] { return self.stop() }
+        for r in self.list { if is_in(r, e.caret()) { return none } }
+        self.stop()
+        alloc mine := self.serial
+        alloc began := e.clock()
+        alloc word := bytes_to_string(m.line(s[0])[w[0]:w[1]])
+        proc done(found: List) {
+            alloc wait := e.options.occurrencesHighlightDelay - (e.clock() - began)
+            proc now() {
+                if self.serial != mine or e.model == none or e.model.id != m.id { return none }
+                alloc marks := {}
+                marks[m.id] := [m, [{range: f.range, style: STYLES[f.kind] ?? "occurrence"} for f in found]]
+                if how == "multiFile" {
+                    for number, other in all {
+                        alloc o := other.e.model
+                        if other.e.win == none or o == none or has_key(marks, o.id) or too_large(o) { continue }
+                        marks[o.id] := [o, [{range: r2, style: "occurrence text"} for r2 in alike(o, word)]]
+                    }
+                }
+                return self.show([x.range for x in models.sorted([{range: f2.range} for f2 in found])], marks)
+            }
+            if wait > 0 {
+                self.wb.win.after(wait, now)
+                return none
+            }
+            return now()
+        }
+        proc by_words() { return done([{range: r3, kind: "text"} for r3 in alike(m, word)]) }
+        alloc given := self.wb.languages.of("highlight", m)
+        if length(given) == 0 { return by_words() }
+        if e.options.occurrencesHighlightFromAllProviders {
+            alloc stop := self.wb.languages.ask_all("highlight", m, {at: e.caret()}, proc(answers) {
+                alloc out := []
+                alloc seen := {}
+                for a in answers {
+                    for f3 in a {
+                        if has_key(seen, "" + f3.range) { continue }
+                        seen["" + f3.range] := true
+                        append(out, f3)
+                    }
+                }
+                return length(answers) == 0 ? by_words() : done(out)
+            })
+            self.stops := [stop]
+            return none
+        }
+        # the first that says something counts, also when it says that there is nothing
+        proc ask(i) {
+            if self.serial != mine { return none }
+            if i >= length(given) { return by_words() }
+            alloc told := false
+            alloc stop2 := given[i].ask(m, {at: e.caret()}, proc(v) {
+                if told or self.serial != mine { return none }
+                told := true
+                return v == none ? ask(i + 1) : done(v)
+            })
+            if stop2 != none and not told { self.stops := [stop2] }
+            return none
+        }
+        return ask(0)
+    }
+    # F7: to the next place of the name, or back.
+    proc go(by: Int) {
+        alloc e := self.e
+        alloc n := length(self.list)
+        if n == 0 { return none }
+        alloc at := -1
+        for i, r in self.list { if at < 0 and is_in(r, e.caret()) { at := i } }
+        alloc to := self.list[(at + by + n) % n]
+        self.quiet := true
+        e.set_selections([[to[0], to[1], to[0], to[1]]], "command")
+        self.quiet := false
+        return e.show_range(to, "center-if-far")
+    }
+
+    # --- what is selected ---
+
+    alloc list_of_same := []
+    proc show_same(list: List) {
+        if self.hunting != none { self.hunting() }
+        self.hunting := none
+        if length(list) == 0 and self.list_of_same == [] { return none }
+        self.list_of_same := list
+        return self.e.model == none ? none : self.e.decorate("selection matches", list)
+    }
+    proc same() {
+        alloc e := self.e
+        alloc o := e.options
+        alloc m := e.model
+        alloc s := e.ordered(e.selections[0])
+        if not o.selectionHighlight or is_empty(s) or not o.selectionHighlightMultiline and s[0] != s[2] or too_large(m) or s[2] - s[0] > 1000 { return self.show_same([]) }
+        alloc f := e.find ?? {text: "", word: false, same_case: false, regex: false, shown: false}
+        alloc mode := o.selectedTextMatchMode
+        alloc same_case := mode == "findOptions" ? f.same_case : mode == "caseSensitive"
+        alloc word := mode == "findOptions" and f.word
+        alloc text := m.text_in(s)
+        if str.trim(str.replace_all(text, "\t", " ")) == "" and str_find(text, "\n") < 0 or o.selectionHighlightMaxLength > 0 and length(text) > o.selectionHighlightMaxLength { return self.show_same([]) }
+        for other in e.selections[1:] {
+            alloc t := m.text_in(e.ordered(other))
+            if t != text and (same_case or str.lower(t) != str.lower(text)) { return self.show_same([]) }
+        }
+        # the find widget shows the same places already
+        if f.shown and not f.regex and f.word == word and (same_case ? f.text == text : str.lower(f.text) == str.lower(text)) and f.same_case == same_case { return self.show_same([]) }
+        alloc finder := find.Finder({text: text, same_case: same_case, word: word, separators: o.wordSeparators})
+        alloc quiet := o.occurrencesHighlight != "off" and self.wb.languages.has("highlight", m)
+        alloc version := m.version
+        if self.hunting != none { self.hunting() }
+        self.hunting := find.start(self.wb.win, finder.hunt(m, none, MOST), proc(ranges, done) {
+            if not done or e.model == none or e.model.id != m.id or m.version != version { return none }
+            alloc taken := [e.ordered(s2) for s2 in e.selections]
+            alloc out := []
+            for r in ranges {
+                alloc free := true
+                for t2 in taken { if not is_empty(t2) and models.before(r[:2], t2[2:]) and models.before(t2[:2], r[2:]) { free := false } }
+                if free { append(out, {range: r, style: quiet ? "selection match quiet" : "selection match"}) }
+            }
+            return self.show_same(out)
+        })
+        return none
+    }
+}
+alloc STYLES := {text: "occurrence text", read: "occurrence", write: "occurrence write"}
+# All whole words that are the same.
+proc alike(m, word: String): [[Int]] { return find.Finder({text: word, same_case: true, word: true, separators: words.USUAL}).all(m, none, MOST) }
+
+proc start(wb) {
+    wb.on_editor.on(proc(e) {
+        # those whose window is gone are of no use any more
+        for id in dict_keys(all) { if all[id].e.win == none and all[id].e.model == none { dict_delete(all, id) } }
+        all[e.id] := Occurrences(wb, e)
+    })
+    proc cmd(id, title, when, fn) {
+        return wb.commands.add(id, {title: title, when: when, run: proc(args) {
+            alloc e := wb.editor()
+            return e == none or not has_key(all, e.id) ? none : fn(all[e.id])
+        }})
+    }
+    cmd("editor.action.wordHighlight.next", "Go to Next Symbol Highlight", "hasWordHighlights", proc(o) { return o.go(1) })
+    cmd("editor.action.wordHighlight.prev", "Go to Previous Symbol Highlight", "hasWordHighlights", proc(o) { return o.go(-1) })
+    cmd("editor.action.wordHighlight.trigger", "Trigger Symbol Highlight", "", proc(o) { return o.later("name", 50, o.name) })
+    return none
+}
