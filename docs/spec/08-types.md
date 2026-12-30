@@ -173,6 +173,56 @@ f(5)                            # TypeError
 emit 5 is Int | String          # SyntaxError
 ```
 
+**[types.params]** Behind the name of a proc, a method, a class, an interface or a `type` can stand type parameters, `<T, U: Bound>`. They are types in everything that is declared there, and stand for a type that a caller has in mind: what `T` is in one place it is in all of them. They are a promise as for items. While the program runs a value of the type `T` only has to fit its bound, and any value fits one without a bound. A bound cannot speak of its own name or a later one, and nothing `static` in a class of the class's parameters. A proc without a name has none.
+
+```omg
+;;;omg
+proc first<T>(xs: [T], otherwise: T): T { return length(xs) > 0 ? xs[0] : otherwise }
+emit first([], "none")          # none
+proc double<N: Int | Float>(x: N): N { return x + x }
+emit double(1.5)                # 3.0
+double("a")                     # TypeError
+```
+
+```omg
+;;;omg
+proc f<A: [B], B>(x: A) { }     # SyntaxError
+```
+
+**[types.args]** `Name<A, B>` is the class, interface or `type` with these types for its parameters, as many as it has. `Name` alone has `Any` for each. Of a class and an interface only the class and the names are tested, as ever. What `type` names is tested with the types put in. A type parameter and a kind of value take none (a list of Int is `[Int]`), and the name behind `is` and in a call stands alone. Behind `extends` it can have them.
+
+```omg
+;;;omg
+class Box<T> { alloc of: T  proc init(of: T) { self.of := of } }
+type Maybe<T> := T | None
+alloc box: Box<Int> := Box("not tested")
+emit box.of                     # not tested
+class Purse extends Box<Int> { proc init() { self.of := 100 } }
+emit Purse().of                 # 100
+alloc name: Maybe<String> := none
+name := 5                       # TypeError
+```
+
+```omg
+;;;omg
+class Box<T> { }
+alloc b: Box<Int, Int> := Box()         # SyntaxError
+```
+
+**[types.hiding]** A type parameter hides a class or type of the file with the same name, and is itself no value. It cannot have the name of a kind of value, of another parameter beside it, or of one around it.
+
+```omg
+;;;omg
+class T { }
+proc same<T>(x: T): T { return x }
+emit same(5)                    # 5
+```
+
+```omg
+;;;omg
+proc make<T>(): Any { return T() }      # UndefinedIdentError, before it runs
+```
+
 **[types.check]** `omg --check` finds more without running the program. What it finds changes with versions, and it is no part of these rules.
 
 Not tested: it says nothing of what a program does.

@@ -95,8 +95,9 @@ begins    = ID | "{" | "self" | "super" | "alloc" | "break" | "class" | "continu
 
 statement = "alloc" ID [ ":" type ] ":=" expression
           | "alloc" typed_pattern ":=" expression
-          | "type" ID ":=" type
-          | "interface" ID [ "extends" nl type_name { "," nl type_name } ] nl "{" nl { asked nl } "}"
+          | "type" ID [ type_params ] ":=" type
+          | "interface" ID [ type_params ] [ "extends" nl type_name [ type_args ] { "," nl type_name [ type_args ] } ] nl
+            "{" nl { asked nl } "}"
           | pattern ":=" expression
           | target assign expression
           | call
@@ -112,8 +113,8 @@ statement = "alloc" ID [ ":" type ] ":=" expression
           | "continue"
           | "return" ( expression | & ( NL | "}" | EOF ) )
           | "yield" & value expression
-          | "proc" ID parameters block
-          | "class" ID [ "extends" postfix ] nl "{" nl { member nl } "}" ;
+          | "proc" ID [ type_params ] parameters block
+          | "class" ID [ type_params ] [ "extends" postfix [ type_args ] ] nl "{" nl { member nl } "}" ;
 
 value     = ID | NUM | FNUM | STR | FSTR | "true" | "false" | "none" | "proc" | "self" | "super"
           | "not" ! "in" | "~" | "-" | "+" | "(" | "[" | "{" ;
@@ -128,9 +129,9 @@ except    = "except" [ ID [ ":" nl kind { "|" nl kind } ] ] block ;
 kind      = ID { "." ID } ;
 
 member    = [ "static" ] "alloc" ID ( ":" type [ ":=" expression ] | ":=" expression )
-          | [ "static" ] "proc" ID parameters block ;
+          | [ "static" ] "proc" ID [ type_params ] parameters block ;
 asked     = "alloc" ID ":" type
-          | "proc" ID parameters ;
+          | "proc" ID [ type_params ] parameters ;
 
 parameters = "(" nl [ parameter { "," nl parameter } [ "," nl ] ] ")" [ ":" type ] ;
 parameter  = ID nl [ ":" nl type nl ] [ ":=" nl expression nl ] ;
@@ -199,7 +200,7 @@ comprehension = "for" nl loop_name nl [ "," nl loop_name nl ] "in" nl expression
 
 ```grammar
 type     = one_type { "|" nl one_type } ;
-one_type = ( type_name
+one_type = ( type_name [ type_args ]
            | "[" nl type nl "]"
            | "{" nl type nl "}"
            | "(" type ")"
@@ -207,7 +208,12 @@ one_type = ( type_name
            ( "?" | ! "?" ) ;
 takes    = [ ID nl ":" nl ] type nl ;
 type_name = ID [ "." ID ] ;
+type_args   = "<" nl type nl { "," nl type nl } ">" ;
+type_params = "<" nl type_param { "," nl type_param } ">" ;
+type_param  = ID nl [ ":" nl type nl ] ;
 ```
+
+The `>>` behind `Stack<Stack<Int>>` is two `>` there, one for each `<`.
 
 ## What the grammar does not say
 
@@ -231,6 +237,8 @@ A text can fit the grammar and be no program all the same. Each of these is a Sy
 | a type used as a value, and a type that is made of itself | [types.names](08-types.md) |
 | an interface in a block, or one that extends itself or something that is no interface | [types.interfaces](08-types.md) |
 | a type behind `is` that is more than one name | [types.is](08-types.md) |
+| two type parameters with one name, one with the name of a kind of value, one that speaks of a later one, and one of a class at what is static | [types.params](08-types.md), [types.hiding](08-types.md) |
+| more or fewer types in the `<>` than there are parameters | [types.args](08-types.md) |
 | an import that is not found, or that leads back to its own file | [modules.path](10-modules.md) |
 | a number that needs more than 64 bits | [source.numbers](01-source.md) |
 

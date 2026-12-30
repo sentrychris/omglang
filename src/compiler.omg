@@ -1276,6 +1276,17 @@ proc set_parse_state(file: String, tokens: [List]?) {
     parse_yields := -1
 }
 
+# The same at the top level of a file, whatever was open when an error ended it.
+proc parse_from_the_top(file: String, tokens: [List]?) {
+    set_parse_state(file, tokens)
+    parse_handlers := []
+    parse_loops := 0
+    parse_type_scopes := []
+    parse_in_static := false
+    parse_half := -1
+    cc_block_depth := 0
+}
+
 # Behind one of these a '(' calls something. Anywhere else it holds an
 # expression, which may go over several lines.
 alloc CC_CALLED := freeze({
@@ -1602,6 +1613,9 @@ proc parse_cmp(i: Int): List {
                 alloc rhs := parse_range(skip_to_operand(r[1] + 1))
                 r := [["is", r[0], rhs[0], line], rhs[1]]
             }
+            if tok_kind(r[1]) == "LT" and args_end_at(r[1]) {
+                syntax_error("What stands in the '<>' of a type is gone while the program runs, so 'is' takes the name alone", r[1])
+            }
         } else {
             alloc op := ""
             if k == "EQ" { op := "eq" }
@@ -1755,8 +1769,8 @@ proc parse_power(i: Int): List {
 # its own, but for `_`, which can be there several times. Gives the
 # names, the index of the token after it, and what else is written: false
 # when there is nothing, else [{parameter: type}, type of the result or
-# false, the default values of the last parameters].
-proc parse_params(i: Int): List {
+# false, the default values of the last parameters], and the type parameters when there are some.
+proc parse_params(i: Int, type_params: Bool | List := false): List {
     alloc j := expect("LPAREN", i)
     j := skip_newlines(j)
     alloc params := []
@@ -1807,6 +1821,7 @@ proc parse_params(i: Int): List {
         typed := true
         j := r[1]
     }
+    if type_params != false { return [params, j, [types, result, defaults, type_params]] }
     return [params, j, typed or length(defaults) > 0 ? [types, result, defaults] : false]
 }
 
@@ -1829,7 +1844,11 @@ proc parse_params(i: Int): List {
 #   [7]  the file that it is written in: names in it mean what they mean there
 #
 # The names in [1] can be of classes, or of types that a file declares. cc_opened()
-# puts what stands behind the latter in their place.
+# puts what stands behind the latter in their place. Besides ["id", name, place] and
+# ["dot", module, name, place] there stand:
+#
+#   ["param", name, number, place]      a type parameter, see parse_type_params
+#   ["of", one of the two names, types, place]      `Stack<Int>`
 
 # Is there a type anywhere? Most programs have none, and need no search.
 alloc cc_types_written := false
@@ -1857,6 +1876,130 @@ alloc TYPE_OTHER_NAMES := {
     bytes: "Bytes", bytearray: "Bytes", ByteArray: "Bytes",
     dict: "Dict", map: "Dict", Map: "Dict",
     func: "Proc", Function: "Proc", any: "Any",
+}
+
+# --- Type parameters: `proc first<T>(items: [T]): T`, `class Stack<T: Shape> { }` ---
+#
+# They say which types are the same one. For whoever runs the program a parameter is its bound, the
+# type behind its colon, or Any: cc_opened() puts that in its place. Everything
+# else is for `omg --check`.
+
+# Those in reach of what is being parsed, a dict {name: number} for each declaration around it.
+alloc parse_type_scopes := []
+# By their numbers: {name, bound: its type or false, of: who has it, class: is that a class}
+alloc cc_type_params := []
+proc cc_has_type_params(): Bool { return length(cc_type_params) > 0 }
+# Its bound, the type behind the colon, or false.
+proc cc_bound_of(number: Int): Bool | List { return cc_type_params[number].bound }
+# In a static member of a class there is no object that could have a type for them.
+alloc parse_in_static := false
+# The `>>` whose first half has closed something, or -1.
+alloc parse_half := -1
+
+# `<T, U: Bound>` at i, when there is one: [[[name, bound, number, place], ...] or false, index]. Then
+# they are in reach until close_type_params() is called with it.
+proc parse_type_params(i: Int, of: String, in_class: Bool): List {
+    if tok_kind(i) != "LT" { return [false, i] }
+    cc_types_written := true
+    cc_typed_files[parse_file()] := true
+    alloc scope := {}
+    alloc made := []
+    append(parse_type_scopes, scope)
+    alloc j := skip_newlines(i + 1)
+    loop made == [] or tok_kind(j) == "COMMA" {
+        if made != [] { j := skip_newlines(j + 1) }
+        if tok_kind(j) != "ID" { syntax_error("Expected the name of a type parameter", j) }
+        alloc name := tok_val(j)
+        if has_key(TYPE_KINDS, name) { syntax_error("'" + name + "' is a kind of value already", j) }
+        if parse_param_of(name) >= 0 { syntax_error("There is a type parameter '" + name + "' already", j) }
+        alloc one := [name, false, length(cc_type_params), tok_place(j)]
+        scope[name] := one[2]
+        append(cc_type_params, {name: name, bound: false, of: of, in_class: in_class})
+        j := skip_newlines(j + 1)
+        if tok_kind(j) == "COLON" {
+            alloc bound := parse_type(skip_newlines(j + 1))
+            one[1] := bound[0]
+            cc_type_params[one[2]].bound := bound[0]
+            j := skip_newlines(bound[1])
+        }
+        append(made, one)
+    }
+    for i, one in made {
+        for later in made[i + 1:] {
+            if one[1] != false and speaks_of(one[1], later[0]) {
+                syntax_error("'" + later[0] + "' stands behind '" + one[0] + "', whose type can only speak of what is before it", j)
+            }
+        }
+    }
+    return [made, close_types(j)]
+}
+
+# Behind the `>` that closes `<...>`. Of the two in `Stack<Stack<Int>>` the inner one takes the
+# first, which leaves the parser where it is, and the outer one the second.
+proc close_types(j: Int): Int {
+    if tok_kind(j) != "SHR" { return expect("GT", j) }
+    if parse_half == j {
+        parse_half := -1
+        return j + 1
+    }
+    parse_half := j
+    return j
+}
+
+# Does this name stand in the type?
+proc speaks_of(type: Bool | List, name: String): Bool {
+    if type == false { return false }
+    for c in type[1] {
+        if c[0] == "id" and c[1] == name { return true }
+        if c[0] == "of" { for arg in c[2] { if speaks_of(arg, name) { return true } } }
+    }
+    if type[6] != false {
+        for taken in type[6][0] { if speaks_of(taken, name) { return true } }
+        if speaks_of(type[6][1], name) { return true }
+    }
+    return speaks_of(type[2], name) or speaks_of(type[3], name)
+}
+
+proc close_type_params(made: Bool | List) {
+    if made != false { list_pop(parse_type_scopes) }
+}
+
+# The number of the type parameter that a name stands for here, or -1.
+proc parse_param_of(name: String): Int {
+    alloc i := length(parse_type_scopes) - 1
+    loop i >= 0 {
+        if has_key(parse_type_scopes[i], name) { return parse_type_scopes[i][name] }
+        i := i - 1
+    }
+    return -1
+}
+
+# Is `<...>` at i what stands behind the name of a type, and not a comparison?
+proc args_end_at(i: Int): Bool {
+    alloc open := 1
+    loop open > 0 {
+        i := i + 1
+        alloc k := tok_kind(i)
+        if k == "LT" { open := open + 1 }
+        elif k == "GT" { open := open - 1 }
+        elif k == "SHR" { open := open - 2 }
+        elif (k in ["ID", "DOT", "COMMA", "LBRACK", "RBRACK", "LBRACE", "RBRACE", "QUESTION", "PIPE"]) == false { return false }
+    }
+    return open == 0 and tok_kind(i + 1) in ["LBRACE", "RBRACE", "NL", "RPAREN", "RBRACK", "AND", "OR", "QUESTION", "COLON", "COMMA", "EOF"]
+}
+
+# `<Int, [String]>` at i: [the types, their text, index]
+proc parse_type_args(i: Int): List {
+    alloc types := []
+    alloc text := ""
+    alloc j := i
+    loop types == [] or tok_kind(j) == "COMMA" {
+        alloc r := parse_type(skip_newlines(j + 1))
+        text := text + (types == [] ? "<" : ", ") + r[0][4]
+        append(types, r[0])
+        j := skip_newlines(r[1])
+    }
+    return [types, text + ">", close_types(j)]
 }
 
 proc parse_type(i: Int): List {
@@ -1932,6 +2075,12 @@ proc parse_one_type(i: Int): List {
             j := j + 2
         } elif has_key(TYPE_KINDS, name) {
             t := [TYPE_KINDS[name], [], false, false, name, line, false, parse_file()]
+        } elif parse_param_of(name) >= 0 {
+            alloc number := parse_param_of(name)
+            if parse_in_static and cc_type_params[number].in_class {
+                syntax_error("'" + name + "' belongs to the objects of '" + cc_type_params[number].of + "', and what is static has none", i)
+            }
+            t := [0, [["param", name, number, line]], false, false, name, line, false, parse_file()]
         } else {
             t := [0, [["id", name, line]], false, false, name, line, false, parse_file()]
         }
@@ -1939,6 +2088,14 @@ proc parse_one_type(i: Int): List {
         syntax_error("There is no type '" + (k == "NONE" ? "none" : "proc") + "'. It is called '" + (k == "NONE" ? "None'" : "Proc', or proc(Int): Int with what it takes and gives"), i)
     } else {
         syntax_error("Expected a type", i)
+    }
+    if tok_kind(j) == "LT" and k == "ID" {
+        if length(t[1]) == 0 or t[1][0][0] == "param" {
+            syntax_error("'" + t[4] + "' takes no types" + (t[4] == "List" ? ". A list of Int is [Int]" : t[4] == "Dict" ? ". A dict whose values are Int is {Int}" : ""), j)
+        }
+        alloc args := parse_type_args(j)
+        t := [0, [["of", t[1][0], args[0], line]], false, false, t[4] + args[1], line, false, parse_file()]
+        j := args[2]
     }
     if tok_kind(j) == "QUESTION" {
         t := [t[0] | 1, t[1], t[2], t[3], t[4] + "?", line, t[6], t[7]]
@@ -2000,24 +2157,28 @@ proc parse_type_name(i: Int, what: String): String {
     return name
 }
 
-# `type Pet := Dog | Cat`
+# `type Pet := Dog | Cat`: ["type", name, type, place], with its parameters before the place when it has some
 proc parse_type_declaration(i: Int): List {
     alloc line := tok_place(i)
     alloc name := parse_type_name(i, "A type")
-    alloc r := parse_type(expect("ASSIGN", i + 2))
-    return [["type", name, r[0], line], r[1]]
+    alloc [params, j] := parse_type_params(i + 2, name, false)
+    alloc r := parse_type(expect("ASSIGN", j))
+    close_type_params(params)
+    return [params == false ? ["type", name, r[0], line] : ["type", name, r[0], params, line], r[1]]
 }
 
 # `interface Shape extends Named { alloc size: Int  proc area(): Float }`: what an object has to
 # have. ["interface", name, [the names behind `extends`, as in types], [[field, type, place]],
-# [[method, its parameters, [types, result, defaults], place]], place]
+# [[method, its parameters, [types, result, defaults], place]], place], and its type parameters before
+# the place when it has some
 proc parse_interface(i: Int): List {
     alloc line := tok_place(i)
     alloc name := parse_type_name(i, "An interface")
-    alloc j := i + 2
+    alloc [type_params, j] := parse_type_params(i + 2, name, false)
+    alloc before := j
     alloc above := []
     if tok_kind(j) == "EXTENDS" {
-        loop j == i + 2 or tok_kind(j) == "COMMA" {
+        loop j == before or tok_kind(j) == "COMMA" {
             alloc at := skip_newlines(j + 1)
             alloc r := tok_kind(at) == "ID" ? parse_one_type(at) : [[0, []], at]
             if length(r[0][1]) != 1 or r[0][0] != 0 { syntax_error("Expected the name of an interface after 'extends'", at) }
@@ -2045,14 +2206,17 @@ proc parse_interface(i: Int): List {
             append(fields, [called, t[0], place])
             j := t[1]
         } else {
-            alloc r := parse_params(j + 2)
+            alloc own := parse_type_params(j + 2, called, false)
+            alloc r := parse_params(own[1], own[0])
+            close_type_params(own[0])
             if tok_kind(r[1]) == "LBRACE" { syntax_error("A proc of an interface has no body, only the objects that fit it do", r[1]) }
             append(methods, [called, r[0], r[2] == false ? [{}, false, []] : r[2], place])
             j := r[1]
         }
         j := skip_newlines(j)
     }
-    return [["interface", name, above, fields, methods, line], j + 1]
+    close_type_params(type_params)
+    return [type_params == false ? ["interface", name, above, fields, methods, line] : ["interface", name, above, fields, methods, type_params, line], j + 1]
 }
 
 # Types behind the names of a pattern or of a loop go into `types`, {name: type}.
@@ -3020,12 +3184,23 @@ proc parse_class(i: Int): List {
         syntax_error("Expected class name after 'class'", j)
     }
     alloc cls_name := tok_val(j)
-    j := j + 1
+    alloc [type_params, after] := parse_type_params(j + 1, cls_name, true)
+    alloc was_static := parse_in_static
+    parse_in_static := false
+    j := after
     alloc parent_expr := false
+    alloc parent_args := false
     if tok_kind(j) == "EXTENDS" {
         alloc pr := parse_postfix(j + 1)
         parent_expr := pr[0]
         j := pr[1]
+        if tok_kind(j) == "LT" {
+            cc_types_written := true
+            cc_typed_files[parse_file()] := true
+            alloc args := parse_type_args(j)
+            parent_args := args[0]
+            j := args[2]
+        }
     }
     j := expect("LBRACE", skip_newlines(j))
     j := skip_newlines(j)
@@ -3043,6 +3218,7 @@ proc parse_class(i: Int): List {
         }
         alloc mk := tok_kind(j)
         alloc mline := tok_place(j)
+        parse_in_static := mk == "STATIC"
         if mk == "STATIC" {
             j := j + 1
             alloc nk := tok_kind(j)
@@ -3077,8 +3253,10 @@ proc parse_class(i: Int): List {
                     syntax_error("Duplicate static member '" + sm_name + "' in class '" + cls_name + "'", mj)
                 }
                 static_method_set[sm_name] := true
-                alloc mpr := parse_params(mj + 1)
+                alloc own := parse_type_params(mj + 1, sm_name + "()", false)
+                alloc mpr := parse_params(own[1], own[0])
                 alloc mbody := parse_body(mpr[1], cls_name + "." + sm_name, mpr)
+                close_type_params(own[0])
                 append(static_methods, mpr[2] == false ? [sm_name, mpr[0], mbody[0], mline] : [sm_name, mpr[0], mbody[0], mline, mpr[2], mline])
                 j := skip_newlines(mbody[1])
             } else {
@@ -3115,8 +3293,10 @@ proc parse_class(i: Int): List {
                 syntax_error("Duplicate member '" + m_name + "' in class '" + cls_name + "'", mj)
             }
             inst_method_set[m_name] := true
-            alloc mpr := parse_params(mj + 1)
+            alloc own := parse_type_params(mj + 1, m_name + "()", false)
+            alloc mpr := parse_params(own[1], own[0])
             alloc mbody := parse_body(mpr[1], cls_name + "." + m_name, mpr)
+            close_type_params(own[0])
             if m_name == "init" and parse_yielded > 0 { syntax_error("'init' makes an object, so there can be no 'yield' in it", parse_yielded) }
             append(inst_methods, mpr[2] == false ? [m_name, mpr[0], mbody[0], mline] : [m_name, mpr[0], mbody[0], mline, mpr[2], mline])
             j := skip_newlines(mbody[1])
@@ -3124,7 +3304,13 @@ proc parse_class(i: Int): List {
             syntax_error("Only 'alloc', 'proc', and 'static' declarations are allowed in a class body", j)
         }
     }
-    return [["class", cls_name, parent_expr, inst_fields, static_fields, inst_methods, static_methods, line], j + 1]
+    parse_in_static := was_static
+    close_type_params(type_params)
+    alloc made := ["class", cls_name, parent_expr, inst_fields, static_fields, inst_methods, static_methods]
+    # [its type parameters or false, the types behind `extends Base` or false], when there are some
+    if type_params != false or parent_args != false { append(made, [type_params, parent_args]) }
+    append(made, line)
+    return [made, j + 1]
 }
 
 # For cc_cover(): the statements that somebody wrote. The parser and the compiler make others.
@@ -3258,8 +3444,10 @@ proc parse_stmt(i: Int): List {
         }
         alloc name := tok_val(j)
         line := tok_place(j)
-        alloc pr := parse_params(j + 1)
+        alloc own := parse_type_params(j + 1, name + "()", false)
+        alloc pr := parse_params(own[1], own[0])
         alloc body := parse_body(pr[1], name, pr)
+        close_type_params(own[0])
         if pr[2] != false {
             return [["func", name, pr[0], body[0], line, pr[2], line], body[1]]
         }
@@ -4325,7 +4513,11 @@ proc cc_ask_member(node: List, args: Bool | List, place: Int) {
 proc cc_check_type(type: Bool | List) {
     if type == false { return none }
     for c in type[1] {
-        if cc_declared_type(c, type[7]) == false { cc_check_class_name(c) }
+        if cc_declared_type(c, type[7]) == false { cc_check_class_name(cc_bare(c)) }
+        if c[0] == "of" {
+            cc_check_args(c[1], c[2], type[7])
+            for arg in c[2] { cc_check_type(arg) }
+        }
     }
     cc_check_type(type[2])
     cc_check_type(type[3])
@@ -4814,8 +5006,15 @@ alloc cc_prefixes_waiting := {}
 # The names that are being opened, from the outside in.
 alloc cc_opening := []
 
+# The type parameters of classes, types and interfaces at the top level: {file: {name: params}}.
+alloc cc_file_params := {}
+# "FILE:NAME" of the classes there.
+alloc cc_file_classes := {}
+
 proc cc_forget_types() {
     cc_own_generator := {}
+    cc_file_params := {}
+    cc_file_classes := {}
     cc_file_types := {}
     cc_file_imports := {}
     cc_prefixes := {}
@@ -4830,8 +5029,15 @@ proc cc_note_types(file: String, ast: [List]) {
         cc_file_imports[file] := {}
     }
     for stmt in ast {
+        if (stmt[0] == "type" and length(stmt) > 4) or (stmt[0] == "interface" and length(stmt) > 6) or (stmt[0] == "class" and length(stmt) > 8 and stmt[7][0] != false) {
+            if has_key(cc_file_params, file) == false { cc_file_params[file] := {} }
+            cc_file_params[file][stmt[1]] := stmt[0] == "class" ? stmt[7][0] : stmt[length(stmt) - 2]
+        } elif stmt[0] in ["type", "interface", "class"] and has_key(cc_file_params, file) and has_key(cc_file_params[file], stmt[1]) {
+            dict_delete(cc_file_params[file], stmt[1])
+        }
+        if stmt[0] == "class" and cc_types_written { cc_file_classes[file + ":" + stmt[1]] := true }
         if stmt[0] == "type" { cc_file_types[file][stmt[1]] := stmt[2] }
-        elif stmt[0] == "interface" { cc_file_types[file][stmt[1]] := [0, [["interface", stmt[1], file, stmt[5], stmt]], false, false, stmt[1], stmt[5], false, file] }
+        elif stmt[0] == "interface" { cc_file_types[file][stmt[1]] := [0, [["interface", stmt[1], file, stmt[-1], stmt]], false, false, stmt[1], stmt[-1], false, file] }
         elif stmt[0] == "import" { cc_file_imports[file][stmt[2]] := stmt[1] }
     }
     if cc_yields and has_key(cc_collect_declared(["block", ast, 0], {}), "Generator") { cc_own_generator[file] := true }
@@ -4859,8 +5065,17 @@ proc cc_types_of(file: String): {List} {
     return cc_file_types[file]
 }
 
-# The type that a name in a type of this file stands for. False if it is a class.
+# `Stack<Int>` without what stands in the brackets.
+proc cc_bare(node: List): List { return node[0] == "of" ? node[1] : node }
+
+# The type that a name in a type of this file stands for. False if it is a class. For a type
+# parameter it is what it has to be in any case.
 proc cc_declared_type(node: List, file: String): Bool | List {
+    node := cc_bare(node)
+    if node[0] == "param" {
+        alloc bound := cc_bound_of(node[2])
+        return bound == false ? [TY_ANY, [], false, false, "Any", node[3], false, file] : bound
+    }
     alloc name := node[1]
     if node[0] == "dot" and node[1][0] == "id" {
         cc_types_of(file)
@@ -4879,40 +5094,114 @@ proc cc_declared_type(node: List, file: String): Bool | List {
 proc cc_name_from(node: List, file: String): List {
     if node[0] == "id" { return ["global", node[1], file, node[2]] }
     if node[0] == "dot" { return ["dot", cc_name_from(node[1], file), node[2], node[3]] }
+    if node[0] == "of" { return ["of", cc_name_from(node[1], file), node[2], node[3]] }
+    if node[0] == "within" { return node[1] }
     return node
+}
+
+# The type parameters of what stands in front of the brackets in `Stack<Int>`: false when nothing is
+# known of it, and [] when it has none.
+proc cc_params_of(node: List, file: String): Bool | List {
+    alloc name := node[1]
+    if node[0] == "dot" and node[1][0] == "id" {
+        cc_types_of(file)
+        if has_key(cc_file_imports[file], node[1][1]) == false { return false }
+        file := cc_resolve_import_path(cc_file_imports[file][node[1][1]], file)
+        name := node[2]
+    } elif node[0] != "id" {
+        return false
+    }
+    alloc types := cc_types_of(file)
+    if has_key(cc_file_params, file) and has_key(cc_file_params[file], name) { return cc_file_params[file][name] }
+    return has_key(types, name) or has_key(cc_file_classes, file + ":" + name) ? [] : false
 }
 
 # The type with what stands behind the names of types in their place, so that all names
 # left are of classes: as they are written, or ["global", name, file, line] when they come
 # from the declaration of a type. What is inside of a list, a dict or a proc stays as
 # it is, since a type may well be there again: `type Tree := Int | [Tree]`.
-proc cc_opened(type: Bool | List): Bool | List {
+#
+# `given` is what the type parameters in it stand for, by their numbers: [the type, what those in this one
+# stand for, the names that were being opened where it is written]. Their names mean what they
+# mean there, so they come out as ["within", name], one for each declaration that they leave.
+proc cc_opened(type: Bool | List, given: Dict := {}): Bool | List {
     if type == false or length(type[1]) == 0 { return type }
     alloc found := false
     for c in type[1] {
-        if cc_declared_type(c, type[7]) != false { found := true }
+        if c[0] == "of" or cc_declared_type(c, type[7]) != false { found := true }
     }
     if found == false { return type }
     alloc out := [type[0], [], type[2], type[3], "", 0, type[6], type[7]]
-    for c in type[1] {
+    for part in type[1] {
+        alloc c := cc_bare(part)
+        if c[0] == "param" and has_key(given, "" + c[2]) {
+            alloc [arg, there, path] := given["" + c[2]]
+            alloc here := cc_opening
+            cc_opening := path
+            alloc its := cc_opened(arg, there)
+            cc_opening := here
+            out := type_or(out, [its[0], [["within", name] for name in its[1]], its[2], its[3], "", 0, its[6], its[7]])
+            continue
+        }
         alloc declared := cc_declared_type(c, type[7])
         if declared == false {
             out[1] := out[1] + [c]
             continue
         }
-        alloc key := declared[7] + ":" + declared[5] + ":" + (c[0] == "id" ? c[1] : c[2])
+        alloc called := c[0] == "dot" ? c[2] : c[1]
+        alloc key := declared[7] + ":" + declared[5] + ":" + called
         if key in cc_opening {
-            panic("SyntaxError: the type '" + (c[0] == "id" ? c[1] : c[2]) + "' is made of itself: it can only be in a list, a dict or a proc of its own on line " + line_in(declared[5]) + " in " + declared[7])
+            panic("SyntaxError: the type '" + called + "' is made of itself: it can only be in a list, a dict or a proc of its own on line " + line_in(declared[5]) + " in " + declared[7])
+        }
+        alloc gives := {}
+        if part[0] == "of" {
+            alloc params := cc_params_of(c, type[7])
+            for i, one in params == false ? [] : params {
+                if i < length(part[2]) { gives["" + one[2]] := [part[2][i], given, cc_opening + []] }
+            }
         }
         append(cc_opening, key)
-        alloc inner := cc_opened(declared)
+        alloc inner := cc_opened(declared, gives)
         list_pop(cc_opening)
+        if c[0] == "param" {
+            # Its bound stands in the same reach as it does.
+            out := type_or(out, inner)
+            continue
+        }
         alloc names := [cc_name_from(name, declared[7]) for name in inner[1]]
         out := type_or(out, [inner[0], names, inner[2], inner[3], "", 0, inner[6], inner[7]])
     }
     out[4] := type[4]
+    if length(type[1]) == 1 and type[1][0][0] == "param" and out[0] != TY_ANY and has_key(given, "" + type[1][0][2]) == false {
+        # What an error says: the parameter is gone when the program runs.
+        alloc bound := cc_bound_of(type[1][0][2])[4]
+        out[4] := type[4] == type[1][0][1] ? bound : (" " in bound ? "(" + bound + ")" : bound) + "?"
+    }
     out[5] := type[5]
     return out
+}
+
+# What stands behind the colons of type parameters.
+proc cc_check_bounds(params: Bool | List) {
+    if params == false { return none }
+    for one in params {
+        cc_check_type_names(one[1])
+        cc_check_type(one[1])
+        # One that is made of itself says so here.
+        cc_opened([0, [["param", one[0], one[2], one[3]]], false, false, one[0], one[3], false, cc_current_file])
+    }
+}
+
+# The types in the brackets have to be as many as there are parameters.
+proc cc_check_args(node: List, args: [List], file: String) {
+    # A class inside a proc can have the name of one outside.
+    alloc first := node[0] == "dot" ? node[1] : node
+    if first[0] != "id" or cc_in_function_scope(first[1]) or cc_later_name(first[1]) != false { return none }
+    alloc params := cc_params_of(node, file)
+    if params == false or length(params) == length(args) { return none }
+    alloc name := node[0] == "dot" ? node[1][1] + "." + node[2] : node[1]
+    alloc n := length(params)
+    panic("SyntaxError: '" + name + "' takes " + (n == 0 ? "no types" : n == 1 ? "one type" : n + " types") + ", not " + length(args) + " on line " + line_in(cc_node_line(node)) + " in " + file)
 }
 
 # The interface that a name stands for behind `extends`, or an error. The node is one of
@@ -4921,6 +5210,7 @@ proc cc_opened(type: Bool | List): Bool | List {
 proc cc_interface_of(node: List, file: String): Bool | List {
     alloc type := cc_opened([0, [node], false, false, "", 0, false, file])
     if type[0] == 0 and length(type[1]) == 1 and type[1][0][0] == "interface" { return type[1][0] }
+    node := cc_bare(node)
     alloc before := length(cc_unknown)
     cc_check_class_name(node)
     if length(cc_unknown) > before { return false }
@@ -5156,7 +5446,9 @@ proc type_after(op: String, a: Int, b: Int): Int {
 # meant, if there is one.
 proc cc_check_type_names(type: Bool | List) {
     if type == false { return none }
-    for c in type[1] {
+    for part in type[1] {
+        alloc c := cc_bare(part)
+        if part[0] == "of" { for arg in part[2] { cc_check_type_names(arg) } }
         if c[0] == "id" and has_key(TYPE_OTHER_NAMES, c[1]) and cc_is_value_binding(c[1]) == false and cc_later_name(c[1]) == false and cc_declared_type(c, type[7]) == false {
             panic("SyntaxError: There is no type '" + c[1] + "'. It is called '" + TYPE_OTHER_NAMES[c[1]] + "' on line " + line_in(c[2]) + " in " + cc_current_file)
         }
@@ -10771,8 +11063,18 @@ proc cc_compile_class(stmt: List): Bool {
     alloc static_fields := stmt[4]
     alloc inst_methods := stmt[5]
     alloc static_methods := stmt[6]
-    alloc line := stmt[7]
+    alloc line := stmt[-1]
     cc_check_no_type(cls_name, "a class")
+    if length(stmt) > 8 {
+        cc_check_bounds(stmt[7][0])
+        if stmt[7][1] != false {
+            cc_check_args(parent_expr, stmt[7][1], cc_current_file)
+            for arg in stmt[7][1] {
+                cc_check_type_names(arg)
+                cc_check_type(arg)
+            }
+        }
+    }
 
     cc_declare_once(cls_name, line, false)
 
@@ -11217,23 +11519,27 @@ proc compile_stmt(stmt: List): Bool {
         return false
     }
     if kind == "type" {
-        cc_declare_once(stmt[1], stmt[3], false)
+        cc_declare_once(stmt[1], stmt[-1], false)
+        cc_check_bounds(length(stmt) > 4 ? stmt[3] : false)
         cc_check_type_names(stmt[2])
         cc_check_type(stmt[2])
-        cc_opened([0, [["id", stmt[1], stmt[3]]], false, false, stmt[1], stmt[3], false, cc_current_file])
+        cc_opened([0, [["id", stmt[1], stmt[-1]]], false, false, stmt[1], stmt[-1], false, cc_current_file])
         return false
     }
     if kind == "interface" {
-        cc_declare_once(stmt[1], stmt[5], false)
-        alloc node := cc_declared_type(["id", stmt[1], stmt[5]], cc_current_file)[1][0]
+        cc_declare_once(stmt[1], stmt[-1], false)
+        cc_check_bounds(length(stmt) > 6 ? stmt[5] : false)
+        alloc node := cc_declared_type(["id", stmt[1], stmt[-1]], cc_current_file)[1][0]
         cc_asked_by(node, {}, [])
         # What was typed before means the newest one, as with a class.
         if cc_in_repl { cc_interface_value(node) }
+        for up in stmt[2] { cc_check_type([0, [up], false, false, "", stmt[-1], false, cc_current_file]) }
         for f in stmt[3] {
             cc_check_type_names(f[1])
             cc_check_type(f[1])
         }
         for m in stmt[4] {
+            cc_check_bounds(m[2] == false or length(m[2]) < 4 ? false : m[2][3])
             for name, type in m[2][0] { cc_check_type_names(type) }
             cc_check_types(m[2][0])
             cc_check_type_names(m[2][1])
@@ -12268,6 +12574,7 @@ proc compile_function_body(params: [String], body: List, sig: Bool | List, name:
         i := i + 1
     }
     if sig != false {
+        cc_check_bounds(length(sig) < 4 ? false : sig[3])
         cc_check_types(sig[0])
         cc_check_type(sig[1])
     }
@@ -13837,8 +14144,13 @@ proc cc_hint_for(name: String, how: String, there: [Dict], inside: Bool | List, 
     if how != "TYPE" and name in cc_builtins { return " (that is a builtin; a variable of this name is made with alloc " + name + " := ...)" }
     alloc members := inside == false ? {} : cc_members_of(inside)
     if has_key(members, name) { return " (did you mean 'self." + name + "'?)" }
+    alloc params := [one for one in cc_type_params if one.name == name]
+    if length(params) > 0 {
+        return " (it is a type parameter" + (length(params) == 1 ? " of '" + params[0].of + "'" : "") + ", and those are gone while the program runs)"
+    }
     alloc hint := cc_meant(name, [cc_names_in(names) for names in there], how == "CALL")
     if hint != "" { return hint }
+    if has_key(TYPE_KINDS, name) and how != "TYPE" { return " (it is a type and no value: 'x is " + name + "' can ask for it, and a call is written without types)" }
     alloc member := cc_nearest(name, [dict_keys(members)])
     if member != "" { return " (did you mean 'self." + member + "'?)" }
     for p in cc_made_at_top(tree, "func") {
@@ -13882,6 +14194,11 @@ proc compile_reset() {
     parse_handlers := []
     parse_loops := 0
     parse_deferred := ""
+    parse_type_scopes := []
+    parse_in_static := false
+    parse_half := -1
+    # The types of earlier lines are still there.
+    if cc_in_repl == false { cc_type_params := [] }
     cc_block_depth := 0
     cc_block_imports := false
     cc_typed_fields := false
@@ -14105,6 +14422,7 @@ proc chk_no_export(alias: String, member: String, exports: Dict, line: Int) {
 proc chk_defaults(node: List, at: Int) {
     if length(node) > at {
         for value in node[at][2] { chk_expr(value) }
+        if length(node[at]) > 3 { chk_bounds(node[at][3]) }
         for name, type in node[at][0] { chk_type(type) }
         chk_type(node[at][1])
     }
@@ -14120,7 +14438,8 @@ proc chk_class_name(node: List) {
 proc chk_type(type: Bool | List) {
     if type == false { return none }
     for c in type[1] {
-        if cc_declared_type(c, type[7]) == false { chk_class_name(c) }
+        if cc_declared_type(c, type[7]) == false { chk_class_name(cc_bare(c)) }
+        if c[0] == "of" { for arg in c[2] { chk_type(arg) } }
     }
     chk_type(type[2])
     chk_type(type[3])
@@ -14138,6 +14457,12 @@ proc chk_names_type(node: List): Bool {
     }
     if node[0] != "dot" or node[1][0] != "id" or chk_in_function_scope(node[1][1]) or cc_types_written == false { return false }
     return cc_declared_type(node, chk_file) != false
+}
+
+# What stands behind the colons of type parameters.
+proc chk_bounds(params: Bool | List) {
+    if params == false { return none }
+    for one in params { chk_type(one[1]) }
 }
 
 # The types of names in a pattern, a loop or a comprehension.
@@ -14407,15 +14732,18 @@ proc chk_stmt(stmt: List): Bool {
     if kind == "type" {
         # Its classes may be further down, as in a proc.
         append(chk_scopes, {})
+        if length(stmt) > 4 { chk_bounds(stmt[3]) }
         chk_type(stmt[2])
         list_pop(chk_scopes)
         return false
     }
     if kind == "interface" {
         append(chk_scopes, {})
-        for up in stmt[2] { chk_type([0, [up], false, false, "", stmt[5], false, chk_file]) }
+        for up in stmt[2] { chk_type([0, [up], false, false, "", stmt[-1], false, chk_file]) }
+        if length(stmt) > 6 { chk_bounds(stmt[5]) }
         for f in stmt[3] { chk_type(f[1]) }
         for m in stmt[4] {
+            if length(m[2]) > 3 { chk_bounds(m[2][3]) }
             chk_name_types(m[2][0])
             chk_type(m[2][1])
         }
@@ -14579,6 +14907,10 @@ proc chk_stmt(stmt: List): Bool {
             fi := fi + 1
         }
         append(chk_scopes, chk_classes)
+        if length(stmt) > 8 {
+            chk_bounds(stmt[7][0])
+            if stmt[7][1] != false { for arg in stmt[7][1] { chk_type(arg) } }
+        }
         for f in stmt[3] + stmt[4] { if length(f) > 3 { chk_type(f[2]) } }
         list_pop(chk_scopes)
         for im in stmt[5] { chk_body(im[1], {"self": true}, im, 4, im[2]) }
