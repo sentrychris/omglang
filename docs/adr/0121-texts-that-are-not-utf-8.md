@@ -16,7 +16,8 @@ without a word, and the mistake is seen much later, as a broken letter on a bill
 - **`text(bytes, label)` never fails.** It is for what strangers send: mails, pages, archives. A mark counts first, then the label, read as browsers read it (`iso-8859-1`
   means `windows-1252`), and only then a guess.
 - **`guess(bytes)` guesses, and nothing else does** but `text` without a label that holds. The guess looks at letters and how well they fit languages, not only at which bytes are allowed.
-- **`Decoder`** takes pieces, for files larger than the memory.
+- **`Decoder`** takes pieces, and **`Reader`** stands between a file and what reads UTF-8 from it: `csv.Reader(charset.Reader("prices.csv", "windows-1252"))`. So the modules for files and
+  tables need no option for this, and programs that have only UTF-8 do not carry the tables.
 - The tables are those of the WHATWG's Encoding Standard, which browsers follow, for the sets that it has, and those of glibc's `iconv` for the others, such as DOS's. A name that
   means two things (`gb2312`, `ks_c_5601-1987`) is the larger set, which contains the smaller.
 
