@@ -14,6 +14,10 @@
 #     dict      fields, frozen, open    type      type ("int", "string", ...)
 #     generator sym (the proc with the `yield`)
 #
+# An instance, a proc and what a name stands for can have `given`: what the type parameters of
+# the class or the proc stand for there, {name: [chunk, type, given]}, as in `alloc s: Stack<Dog>`.
+# One that was worked out from a value that has no written type is {name: [none, value, none]}.
+#
 # and what a name stands for is one with
 #
 #     sym       sym                     field     field, frozen
@@ -58,6 +62,19 @@ alloc YES_NO := ["and", "or", "eq", "ne", "lt", "le", "gt", "ge", "in", "not_in"
 alloc BITS := ["band", "bor", "bxor", "shl", "shr"]
 
 proc typed(type: String): Dict { return {k: "type", type: type} }
+proc given_of(v: Dict): Dict { return has_key(v, "given") ? v.given : {} }
+# What `params` stand for when `args` are written in the file of `chunk`, where `given` holds.
+proc handed(params: [List], args: [List]?, chunk, given: Dict): Dict {
+    alloc out := {}
+    for i, p in args == none ? [] : params { if i < length(args) { out[p[3]] := [chunk, args[i], given] } }
+    return out
+}
+# The name in a type that is nothing but a name, `T` or `T?`, if it is one of `params`.
+proc lone_param(t: List?, params: [String]): String? {
+    alloc parts := t == none ? [] : [p for p in t[3] if p[3] != "None"]
+    if length(parts) != 1 or parts[0][4] == none or parts[0][4][0] != "id" { return none }
+    return parts[0][4][3] in params ? parts[0][4][3] : none
+}
 proc is_type(v: Dict?, type: String): Bool { return v != none and v.k == "type" and v.type == type }
 
 proc same_shape(a: Dict, b: Dict): Bool {
@@ -180,6 +197,23 @@ class Inference {
         alloc all := [self.value_of_type(members.chunk, t, depth + 1) for t in members.node[4]]
         return [v.members for v in all if v != none and v.k == "instance" and analysis.asks_only(v.members)]
     }
+    # What the type parameters of `one` stand for in an object of `members`, which extends it or
+    # is it, or none if it does not.
+    proc given_to(members, given: Dict, one, depth: Int): Dict? {
+        if members.sym.id == one.sym.id { return given }
+        if depth > DEEPEST { return none }
+        if members.node[0] != "interface" {
+            alloc up := self.parent(members, depth)
+            return up == none ? none : self.given_to(up, handed(tree.type_params_of(up.node), members.node[8], members.chunk, given), one, depth + 1)
+        }
+        for t in members.node[4] {
+            alloc up := self.value_of_type(members.chunk, t, depth + 1, given)
+            if up == none or up.k != "instance" { continue }
+            alloc found := self.given_to(up.members, given_of(up), one, depth + 1)
+            if found != none { return found }
+        }
+        return none
+    }
     # A class or an interface and those that it extends, each once.
     proc line_of(members, depth: Int): List {
         alloc out := []
@@ -266,8 +300,8 @@ class Inference {
         }
         if container.k == "instance" {
             for one in self.line_of(container.members, 0) {
-                if name != "init" and has_key(one.methods, name) { return {k: "sym", sym: one.methods[name]} }
-                if has_key(one.declared, name) { return {k: "sym", sym: one.declared[name]} }
+                if name != "init" and has_key(one.methods, name) { return {k: "sym", sym: one.methods[name], given: self.given_to(container.members, given_of(container), one, 0) ?? {}} }
+                if has_key(one.declared, name) { return {k: "sym", sym: one.declared[name], given: self.given_to(container.members, given_of(container), one, 0) ?? {}} }
                 if has_key(one.fields, name) { return {k: "field", field: one.fields[name], frozen: false} }
             }
         }
@@ -278,7 +312,7 @@ class Inference {
 
     proc value_of(meaning: Dict?): Dict? {
         if meaning == none { return none }
-        if meaning.k == "sym" { return self.value_of_sym(meaning.sym, 0) }
+        if meaning.k == "sym" { return self.value_of_sym(meaning.sym, 0, given_of(meaning)) }
         if meaning.k == "field" { return self.value_of_field(meaning.field, 0) }
         if meaning.k == "reserved" { return typed(meaning.doc.type) }
         return none
@@ -289,14 +323,14 @@ class Inference {
     }
     # What a field with a type holds is what the type says. Of a proc more can be told
     # when it begins with one.
-    proc value_of_typed(field, depth: Int): Dict? {
-        alloc v := self.value_of_type(field.chunk, field.typ, depth + 1)
+    proc value_of_typed(field, depth: Int, given := {}): Dict? {
+        alloc v := self.value_of_type(field.chunk, field.typ, depth + 1, given)
         if v != none or field.value == none { return v }
         alloc first := self.value(field.chunk, field.value, depth + 1)
         return first != none and first.k == "proc" ? first : none
     }
 
-    proc value_of_sym(sym, depth: Int): Dict? {
+    proc value_of_sym(sym, depth: Int, given := {}): Dict? {
         if depth > DEEPEST { return none }
         if sym.busy > 0 { return self.met(sym) }
         alloc kind := sym.kind
@@ -305,7 +339,7 @@ class Inference {
             alloc globals := sym.chunk.file.globals
             if has_key(globals, sym.name) and globals[sym.name].given { return none }
         } elif kind == "proc" and sym.writes > 0 { return none }
-        if kind == "proc" or kind == "method" { return {k: "proc", sym: sym} }
+        if kind == "proc" or kind == "method" { return {k: "proc", sym: sym, given: given} }
         if kind == "class" {
             if sym.global {
                 alloc globals := sym.chunk.file.globals
@@ -320,15 +354,15 @@ class Inference {
             return file == none ? none : {k: "module", file: file}
         }
         if kind == "except" { return typed("string") }
-        if kind == "param" { return self.value_of_type(sym.chunk, sym.typ, depth + 1) }
-        if kind == "type" { return none }
+        if kind == "param" { return sym.typ == none ? self.value_of_param(sym, depth) : self.value_of_type(sym.chunk, sym.typ, depth + 1) }
+        if kind == "type" or kind == "typeparam" { return none }
         if kind == "loopvar" and sym.typ != none { return self.value_of_type(sym.chunk, sym.typ, depth + 1) }
         self.level += 1
         sym.busy := self.level
         alloc out := none
         try {
             if kind == "field" and sym.typ != none {
-                out := self.value_of_typed(sym, depth)
+                out := self.value_of_typed(sym, depth, given)
             } elif kind == "field" {
                 out := sym.value == none ? none : self.value(sym.chunk, sym.value, depth + 1)
             } elif kind == "loopvar" {
@@ -367,7 +401,106 @@ class Inference {
         }
         # One that is assigned again may hold anything.
         if v != none and (v.k == "type" or v.k == "proc") and writes > 0 { v := none }
-        return v ?? self.value_of_type(sym.chunk, sym.typ, depth + 1)
+        if v != none and not (v.k == "instance" and length(given_of(v)) == 0) { return v }
+        alloc said := self.value_of_type(sym.chunk, sym.typ, depth + 1)
+        # `alloc s: Stack<Dog> := Stack()` says more than the call does.
+        return v == none or said != none and said.k == "instance" and length(given_of(said)) > 0 and said.members.sym.id == v.members.sym.id ? said : v
+    }
+
+    # A parameter without a type, of a proc without a name that is handed to a call: what is
+    # called there says what it hands over, as `keep: proc(T): Bool`.
+    proc value_of_param(sym, depth: Int): Dict? {
+        alloc typ := self.param_written(sym, depth)
+        return typ == none ? none : self.value_of_type(typ[0], typ[1], depth + 1, typ[2])
+    }
+    proc param_written(sym, depth: Int): List? {
+        if depth > DEEPEST or sym.owner == none or sym.owner.handed == none { return none }
+        alloc [e, which] := sym.owner.handed
+        alloc callee := self.value(sym.chunk, e[3], depth + 1)
+        if callee == none or not (callee.k in ["proc", "class"]) { return none }
+        # What stands behind it may ask for what it gives.
+        alloc before := e[4][:which]
+        alloc its := callee.k == "proc" ? callee.sym : self.constructor(callee.members, depth)[0]
+        if its == none or which >= length(tree.params_of(its.node)) { return none }
+        alloc given := callee.k == "proc" ? self.learnt(its, given_of(callee), sym.chunk, before, depth) : self.made(callee.members, sym.chunk, before, depth)
+        alloc t := tree.params_of(its.node)[which][4]
+        if t == none { return none }
+        alloc [there, wanted, stands] := self.opened(its.chunk, t, 0, given)
+        if length(wanted[3]) != 1 or wanted[3][0][7] == none { return none }
+        for i, p in tree.params_of(sym.owner.node) {
+            if p[3] == sym.name and i < length(wanted[3][0][7][0]) { return [there, wanted[3][0][7][0][i][1], stands] }
+        }
+        return none
+    }
+
+    # The type that is written for the items of a list, or for the values of a dict.
+    proc items_written(chunk, e: List, kind: String, depth: Int): List? {
+        if depth > DEEPEST { return none }
+        alloc typ := self.type_written(chunk, e, depth + 1)
+        if typ == none { return none }
+        alloc [there, t, given] := self.opened(typ[0], typ[1], 0, typ[2])
+        return length(t[3]) == 1 and t[3][0][5] != none and t[3][0][3] == kind ? [there, t[3][0][5], given] : none
+    }
+    # What the items of a list that is written out have in common.
+    proc first_of(chunk, items: [List], depth: Int): Dict? {
+        for item in items { if item[0] == "spread" { return none } }
+        alloc first := length(items) == 0 ? none : self.value(chunk, items[0], depth + 1)
+        if first == none or first.k != "type" and first.k != "instance" { return none }
+        for item in items[1:] {
+            alloc v := self.value(chunk, item, depth + 1)
+            if v == none or not same_shape(first, v) { return none }
+        }
+        return first
+    }
+    # What a type parameter stands for, as a value.
+    proc value_given(one: List, depth: Int): Dict? {
+        return one[0] == none ? one[1] : self.value_of_type(one[0], one[1], depth + 1, one[2])
+    }
+    # What the type parameters `params` stand for when these values are handed over for
+    # parameters with their types: `out` gets those that can be told.
+    proc learn(types: [List?], params: [String], chunk, values: [List], depth: Int, out: Dict) {
+        for i, e in values {
+            if i >= length(types) or e[0] == "spread" { return none }
+            alloc t := types[i]
+            alloc one := lone_param(t, params)
+            if one != none {
+                if has_key(out, one) { continue }
+                alloc typ := self.type_written(chunk, e, depth + 1)
+                alloc v := typ == none ? self.value(chunk, e, depth + 1) : none
+                if typ != none { out[one] := typ } elif v != none { out[one] := [none, v, none] }
+                continue
+            }
+            if t == none or length(t[3]) != 1 { continue }
+            alloc part := t[3][0]
+            one := lone_param(part[5], params)
+            if one != none and part[3] in ["List", "Dict"] and not has_key(out, one) {
+                alloc typ := self.items_written(chunk, e, part[3], depth + 1)
+                alloc v := typ == none and part[3] == "List" and e[0] == "list" ? self.first_of(chunk, e[3], depth + 1) : none
+                if typ != none { out[one] := typ } elif v != none { out[one] := [none, v, none] }
+            }
+            one := part[7] == none ? none : lone_param(part[7][1], params)
+            if one != none and not has_key(out, one) {
+                alloc v := self.value(chunk, e, depth + 1)
+                alloc gives := v != none and v.k == "proc" ? self.result(v.sym, depth + 1, given_of(v)) : none
+                if gives != none { out[one] := [none, gives, none] }
+            }
+        }
+    }
+    # The same for a call of a proc or a method.
+    proc learnt(sym, given: Dict, chunk, values: [List], depth: Int): Dict {
+        alloc own := [p[3] for p in tree.type_params_of(sym.node)]
+        if length(own) == 0 or depth > DEEPEST { return given }
+        alloc out := {**given}
+        self.learn([p[4] for p in tree.params_of(sym.node)], own, chunk, values, depth, out)
+        return out
+    }
+    # And for one that makes an object.
+    proc made(members, chunk, values: [List], depth: Int): Dict {
+        alloc own := [p[3] for p in tree.type_params_of(members.node)]
+        alloc out := {}
+        alloc init := length(own) == 0 or depth > DEEPEST ? none : self.constructor(members, depth)[0]
+        if init != none { self.learn([p[4] for p in tree.params_of(init.node)], own, chunk, values, depth, out) }
+        return out
     }
 
     proc value_of_item(sym, depth: Int): Dict? {
@@ -375,12 +508,8 @@ class Inference {
         if iter == none { return none }
         alloc chunk := sym.chunk
         if sym.which != 0 {
-            alloc typ := self.type_written(chunk, iter)
-            if typ != none { typ := self.opened(typ[0], typ[1], 0) }
-            if typ != none and length(typ[1][3]) == 1 {
-                alloc part := typ[1][3][0]
-                if part[5] != none and part[3] == (sym.which == 1 ? "Dict" : "List") { return self.value_of_type(typ[0], part[5], depth + 1) }
-            }
+            alloc typ := self.items_written(chunk, iter, sym.which == 1 ? "Dict" : "List", 0)
+            if typ != none { return self.value_of_type(typ[0], typ[1], depth + 1, typ[2]) }
         }
         alloc over := self.value(chunk, iter, depth + 1)
         if sym.which == 0 {
@@ -392,44 +521,48 @@ class Inference {
         if is_type(over, "string") { return typed("string") }
         if over != none and over.k == "generator" { return self.yielded(over.sym, depth + 1) }
         if iter[0] == "range" { return typed("int") }
-        if iter[0] == "list" and length(iter[3]) > 0 {
-            for item in iter[3] { if item[0] == "spread" { return none } }
-            alloc first := self.value(chunk, iter[3][0], depth + 1)
-            if first == none or first.k != "type" and first.k != "instance" { return none }
-            for item in iter[3][1:] {
-                alloc v := self.value(chunk, item, depth + 1)
-                if v == none or not same_shape(first, v) { return none }
-            }
-            return first
-        }
-        return none
+        return iter[0] == "list" ? self.first_of(chunk, iter[3], depth) : none
     }
 
     # What a written type says: the kind, or the class whose members it has.
-    proc value_of_type(chunk, t: List?, depth: Int): Dict? {
+    # `given` is what the type parameters in it stand for.
+    proc value_of_type(chunk, t: List?, depth: Int, given := {}): Dict? {
         if t == none { return none }
         if depth > DEEPEST { return none }
         alloc several := length(t[3]) > 1
         alloc parts := several ? [p for p in t[3] if p[3] != "None"] : t[3]
         if length(parts) != 1 { return none }
-        alloc [_, _, _, kind, cls, inner, optional, _] := parts[0]
-        if kind == "( )" { return optional or several ? none : self.value_of_type(chunk, inner, depth + 1) }
+        alloc [_, _, _, kind, cls, inner, optional, _, args] := parts[0]
+        if kind == "( )" { return optional or several ? none : self.value_of_type(chunk, inner, depth + 1, given) }
+        alloc own := cls == none ? none : self.type_param(chunk, cls)
+        if own != none {
+            alloc v := has_key(given, cls[3]) ? self.value_given(given[cls[3]], depth + 1) : self.value_of_type(chunk, own.typ, depth + 1, given)
+            return v != none and v.k == "type" and (optional or several) ? none : v
+        }
         alloc named := cls == none ? none : self.declared_type(chunk, cls)
         if named != none {
-            if named[2] != none { return {k: "instance", members: named[2]} }
-            alloc v := self.value_of_type(named[0], named[1], depth + 1)
+            alloc its := handed(tree.type_params_of(named[3]), args, chunk, given)
+            if named[2] != none { return {k: "instance", members: named[2], given: its} }
+            alloc v := self.value_of_type(named[0], named[1], depth + 1, its)
             return v != none and v.k == "type" and (optional or several) ? none : v
         }
         if cls != none {
             alloc v := self.value(chunk, cls, depth + 1)
-            return v != none and v.k == "class" ? {k: "instance", members: v.members} : none
+            return v != none and v.k == "class" ? {k: "instance", members: v.members, given: handed(tree.type_params_of(v.members.node), args, chunk, given)} : none
         }
         if optional or several or kind == none or not has_key(KINDS, kind) { return none }
         return typed(KINDS[kind])
     }
 
-    # What the name of a type stands for, as [chunk, type, what an interface asks for or none], or
-    # none if it is a class.
+    # The type parameter that a name in a type is.
+    proc type_param(chunk, name: List) {
+        if name[0] != "id" { return none }
+        alloc t := self.target(chunk, name)
+        return t != none and t[0] == "sym" and t[1].kind == "typeparam" ? t[1] : none
+    }
+
+    # What the name of a type stands for, as [chunk, type, what an interface asks for or none, node],
+    # or none if it is a class.
     proc declared_type(chunk, name: List): List? {
         alloc sym := none
         if name[0] == "id" {
@@ -440,34 +573,48 @@ class Inference {
             if m != none and m.k == "sym" { sym := m.sym }
         }
         if sym == none or sym.kind != "type" { return none }
-        return [sym.chunk, sym.typ, sym.node[0] == "interface" ? self.members_of(sym) : none]
+        return [sym.chunk, sym.typ, sym.node[0] == "interface" ? self.members_of(sym) : none, sym.node]
     }
 
     # A type without the name that it has, if that is all of it.
-    proc opened(chunk, t: List, depth: Int): List {
-        if length(t[3]) != 1 or depth > DEEPEST { return [chunk, t] }
+    proc opened(chunk, t: List, depth: Int, given := {}): List {
+        if length(t[3]) != 1 or depth > DEEPEST { return [chunk, t, given] }
         alloc part := t[3][0]
-        if part[3] == "( )" and not part[6] { return self.opened(chunk, part[5], depth + 1) }
+        if part[3] == "( )" and not part[6] { return self.opened(chunk, part[5], depth + 1, given) }
+        alloc own := part[4] == none ? none : self.type_param(chunk, part[4])
+        if own != none {
+            alloc one := has_key(given, own.name) ? given[own.name] : [chunk, own.typ, given]
+            return one[0] == none or one[1] == none ? [chunk, t, given] : self.opened(one[0], one[1], depth + 1, one[2])
+        }
         alloc named := part[4] == none ? none : self.declared_type(chunk, part[4])
-        return named == none ? [chunk, t] : self.opened(named[0], named[1], depth + 1)
+        if named == none { return [chunk, t, given] }
+        return self.opened(named[0], named[1], depth + 1, handed(tree.type_params_of(named[3]), part[8], chunk, given))
     }
 
-    # The type that is written for what a name holds or a call gives: [chunk, type].
-    proc type_written(chunk, e: List): List? {
+    # The type that is written for what a name holds or a call gives, as [chunk, type, given].
+    proc type_written(chunk, e: List, depth: Int): List? {
+        if depth > DEEPEST { return none }
         if e[0] == "id" {
             alloc sym := self.symbol(chunk, e)
-            return sym != none and sym.typ != none ? [sym.chunk, sym.typ] : none
+            if sym == none { return none }
+            if sym.typ != none { return [sym.chunk, sym.typ, {}] }
+            if sym.kind == "param" { return self.param_written(sym, depth) }
+            if sym.kind == "loopvar" and sym.which != 0 and sym.iter != none { return self.items_written(sym.chunk, sym.iter, sym.which == 1 ? "Dict" : "List", depth + 1) }
+            alloc writes := sym.global ? sym.chunk.file.stored(sym.name).writes : sym.writes
+            return sym.kind == "var" and sym.value != none and writes == 0 ? self.type_written(sym.chunk, sym.value, depth + 1) : none
         }
         if e[0] == "dot" {
-            alloc m := self.member(self.value(chunk, e[3], 1), e[4][3])
+            alloc m := self.member(self.value(chunk, e[3], depth + 1), e[4][3])
             alloc of := m == none or not (m.k in ["sym", "field"]) ? none : (m.k == "sym" ? m.sym : m.field)
-            return of != none and of.typ != none ? [of.chunk, of.typ] : none
+            return of != none and of.typ != none ? [of.chunk, of.typ, given_of(m)] : none
         }
+        if e[0] == "index" { return self.items_written(chunk, e[3], e[4][0] == "str" ? "Dict" : "List", depth + 1) }
         if e[0] != "call" { return none }
-        alloc callee := self.value(chunk, e[3], 1)
+        alloc callee := self.value(chunk, e[3], depth + 1)
         if callee == none or callee.k != "proc" { return none }
         alloc result := tree.result_of(callee.sym.node)
-        return result == none ? none : [callee.sym.chunk, result]
+        if result == none { return none }
+        return [callee.sym.chunk, result, self.learnt(callee.sym, given_of(callee), chunk, e[4], depth)]
     }
 
     # The target of an id. It is there once its chunk has been walked.
@@ -515,14 +662,17 @@ class Inference {
         }
         if tag == "dot" or tag == "index" and e[4][0] == "str" {
             alloc what := self.member(self.value(chunk, e[3], depth + 1), e[4][3])
-            if what == none { return none }
-            if what.k == "sym" { return self.value_of_sym(what.sym, depth + 1) }
+            if what == none {
+                alloc typ := self.items_written(chunk, e[3], "Dict", depth)
+                return typ == none ? none : self.value_of_type(typ[0], typ[1], depth + 1, typ[2])
+            }
+            if what.k == "sym" { return self.value_of_sym(what.sym, depth + 1, given_of(what)) }
             return what.k == "field" ? self.value_of_field(what.field, depth + 1) : none
         }
         if tag == "index" {
             if is_type(self.value(chunk, e[3], depth + 1), "string") { return typed("string") }
-            alloc typ := self.type_written(chunk, e[3])
-            return typ != none and length(typ[1][3]) == 1 ? self.value_of_type(typ[0], typ[1][3][0][5], depth + 1) : none
+            alloc typ := self.items_written(chunk, e[3], "List", depth) ?? self.items_written(chunk, e[3], "Dict", depth)
+            return typ == none ? none : self.value_of_type(typ[0], typ[1], depth + 1, typ[2])
         }
         if tag == "slice" {
             alloc v := self.value(chunk, e[3], depth + 1)
@@ -570,11 +720,11 @@ class Inference {
         }
         alloc v := self.value(chunk, callee, depth + 1)
         if v == none { return none }
-        if v.k == "proc" { return self.result(v.sym, depth + 1) }
-        if v.k == "class" { return {k: "instance", members: v.members} }
+        if v.k == "proc" { return self.result(v.sym, depth + 1, self.learnt(v.sym, given_of(v), chunk, e[4], depth)) }
+        if v.k == "class" { return {k: "instance", members: v.members, given: self.made(v.members, chunk, e[4], depth)} }
         if v.k == "instance" {
             alloc method := self.method(v.members, "__call__", depth + 1)
-            if method != none { return self.result(method, depth + 1) }
+            if method != none { return self.result(method, depth + 1, given_of(self.member(v, "__call__") ?? {})) }
         }
         return none
     }
@@ -630,8 +780,13 @@ class Inference {
         return out
     }
 
-    # What a proc or method gives back, if every `return` that says anything agrees.
-    proc result(sym, depth: Int): Dict? {
+    # What a proc or method gives back, if every `return` that says anything agrees. `given`
+    # is what its type parameters stand for in this call, and those of its class.
+    proc result(sym, depth: Int, given := {}): Dict? {
+        if length(given) > 0 and depth <= DEEPEST {
+            alloc t := tree.result_of(sym.node)
+            if true in [tree.names_it(t, name) for name in given] { return self.value_of_type(sym.chunk, t, depth + 1, given) }
+        }
         if sym.gives != none { return sym.gives[0] }
         if depth > DEEPEST or not (sym.node[0] in ["func", "anon_func", "method"]) { return none }
         if sym.busy > 0 { return self.met(sym) }
