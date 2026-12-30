@@ -1,0 +1,358 @@
+;;;omg
+
+# tools/code/pages/hex_doc.omg
+#
+# The bytes of a file while somebody changes them. What was not changed stays on the disk: a file may be larger than the memory.
+#
+#     alloc d := hex_doc.Doc(file)        # raises when it cannot be read
+#     d.size    d.read(from, n)           # bytes as they are now; fewer at the end
+#     d.put(at, removed, bytes)           # change, delete, insert: `bytes` come in the place of `removed` ones
+#     d.undo()    d.redo()                # -> [from, n] of what has changed, or none
+#     d.is_dirty()    d.save(to)          # raises when that does not work
+#
+# It is a list of pieces, [where, from, n]: where 0 is the file, 1 what was written.
+
+import "std/path" as path
+import "../text/scan.omg" as scan
+
+alloc WHOLE := 32 << 20                # files up to so many bytes are held in memory: then nobody can change them behind our back
+alloc BLOCK := 1 << 16
+alloc BLOCKS := 64
+alloc MUCH := 64 << 20                 # as much as is held in memory to save a file in one go, and to take back what was deleted
+
+class Doc {
+    alloc size := 0
+    alloc handle := none
+    alloc whole := none
+    alloc time := 0
+    alloc on_size := 0                 # of the file on the disk
+    proc init(file: String, whole: Int := WHOLE) {
+        self.file := file
+        self.most := whole
+        self.added := to_bytes([])
+        self.past := []                # [{at, was: [piece], now: [piece], key}]
+        self.future := []
+        self.saved := 0                # length(past) when it was saved, -1: that cannot be reached any more
+        self.open()
+        self.pieces := self.on_size > 0 ? [[0, 0, self.on_size]] : []
+        self.count()
+    }
+    proc open() {
+        self.close()
+        self.time := file_mtime(self.file)
+        self.on_size := file_size(self.file)
+        self.blocks := {}
+        self.whole := none
+        self.handle := file_open(self.file, "rb")
+        if self.on_size <= self.most {
+            self.whole := file_read(self.handle)
+            self.on_size := length(self.whole)
+            self.close()
+        }
+        return none
+    }
+    proc close() {
+        if self.handle != none { file_close(self.handle) }
+        self.handle := none
+        return none
+    }
+    # Where the pieces begin
+    proc count() {
+        self.starts := []
+        alloc at := 0
+        for p in self.pieces {
+            append(self.starts, at)
+            at += p[2]
+        }
+        self.size := at
+        return none
+    }
+    # The piece with the byte `at` in it
+    proc piece_at(at) {
+        alloc [a, b] := [0, length(self.pieces)]
+        loop b - a > 1 {
+            alloc m := (a + b) // 2
+            if self.starts[m] <= at { a := m } else { b := m }
+        }
+        return a
+    }
+    proc from_file(at, n, out, to) {
+        if self.whole != none { return bytes_copy(self.whole, at, out, to, n) }
+        loop n > 0 {
+            alloc k := at // BLOCK
+            if not has_key(self.blocks, k) {
+                if length(self.blocks) >= BLOCKS { dict_delete(self.blocks, dict_keys(self.blocks)[0]) }
+                file_seek(self.handle, k * BLOCK)
+                self.blocks[k] := file_read(self.handle, BLOCK)
+            }
+            alloc b := self.blocks[k]
+            alloc off := at - k * BLOCK
+            alloc some := BLOCK - off < n ? BLOCK - off : n
+            # it may have become shorter
+            alloc there := length(b) - off < some ? length(b) - off : some
+            if there > 0 { bytes_copy(b, off, out, to, there) }
+            at += some
+            to += some
+            n -= some
+        }
+        return none
+    }
+    proc read(from: Int, n: Int): Bytes {
+        if from < 0 { from := 0 }
+        if from + n > self.size { n := self.size - from }
+        if n <= 0 { return to_bytes([]) }
+        alloc out := bytes_repeat(0, n)
+        alloc i := self.piece_at(from)
+        alloc to := 0
+        loop to < n {
+            alloc p := self.pieces[i]
+            alloc off := from + to - self.starts[i]
+            alloc some := p[2] - off < n - to ? p[2] - off : n - to
+            if p[0] == 1 { bytes_copy(self.added, p[1] + off, out, to, some) } else { self.from_file(p[1] + off, some, out, to) }
+            to += some
+            i += 1
+        }
+        return out
+    }
+    proc add(b) {
+        if length(b) > 4000 { self.added := self.added + b } else { for v in b { append(self.added, v) } }
+        return none
+    }
+    # Which of these bytes are not those of the file: [[from, to], ...]
+    proc changed_in(from: Int, n: Int): List {
+        alloc out := []
+        if self.size == 0 { return out }
+        alloc i := self.piece_at(from)
+        loop i < length(self.pieces) and self.starts[i] < from + n {
+            if self.pieces[i][0] == 1 { append(out, [self.starts[i], self.starts[i] + self.pieces[i][2]]) }
+            i += 1
+        }
+        return out
+    }
+    # The pieces of a stretch
+    proc cut(from, n) {
+        alloc out := []
+        if n <= 0 { return out }
+        alloc i := self.piece_at(from)
+        alloc end := from + n
+        loop from < end {
+            alloc p := self.pieces[i]
+            alloc off := from - self.starts[i]
+            alloc some := p[2] - off < end - from ? p[2] - off : end - from
+            append(out, [p[0], p[1] + off, some])
+            from += some
+            i += 1
+        }
+        return out
+    }
+    proc swap(at, n, pieces) {
+        alloc out := []
+        for p in [*self.cut(0, at), *pieces, *self.cut(at + n, self.size - at - n)] {
+            if length(out) > 0 and out[-1][0] == p[0] and out[-1][1] + out[-1][2] == p[1] { out[-1] := [p[0], out[-1][1], out[-1][2] + p[2]] } else { append(out, p) }
+        }
+        self.pieces := out
+        return self.count()
+    }
+    # key: a change with the same one as the last, at the same place, is one with it: the two halves of a byte.
+    proc put(at: Int, removed: Int, b: Bytes, key: String := "") {
+        if at > self.size { at := self.size }
+        if at + removed > self.size { removed := self.size - at }
+        if removed == 0 and length(b) == 0 { return none }
+        if key != "" and length(self.past) > 0 and self.past[-1].key == key and self.past[-1].at == at and length(self.past) != self.saved and total(self.past[-1].now) == removed {
+            alloc was := self.past[-1]
+            self.swap(at, removed, was.was)
+            removed := total(was.was)
+            list_pop(self.past)
+        }
+        if self.saved > length(self.past) { self.saved := -1 }
+        alloc now := []
+        if length(b) > 0 {
+            now := [[1, length(self.added), length(b)]]
+            self.add(b)
+        }
+        append(self.past, {at: at, was: self.cut(at, removed), now: now, key: key})
+        self.future := []
+        self.swap(at, removed, now)
+        return none
+    }
+    # Bytes in the place of n ones at all these places, as one change.
+    proc put_all(places: [Int], n: Int, b: Bytes) {
+        if length(places) == 0 { return none }
+        if self.saved > length(self.past) { self.saved := -1 }
+        alloc new := length(b) > 0 ? [[1, length(self.added), length(b)]] : []
+        if length(b) > 0 { self.add(b) }
+        alloc [from, end] := [places[0], places[-1] + n]
+        alloc now := []
+        alloc at := from
+        for p in places {
+            for c in self.cut(at, p - at) { append(now, c) }
+            for c2 in new { append(now, c2) }
+            at := p + n
+        }
+        append(self.past, {at: from, was: self.cut(from, end - from), now: now, key: ""})
+        self.future := []
+        return self.swap(from, end - from, now)
+    }
+    proc undo() {
+        if length(self.past) == 0 { return none }
+        alloc e := list_pop(self.past)
+        append(self.future, e)
+        self.swap(e.at, total(e.now), e.was)
+        return [e.at, total(e.was)]
+    }
+    proc redo() {
+        if length(self.future) == 0 { return none }
+        alloc e := list_pop(self.future)
+        append(self.past, e)
+        self.swap(e.at, total(e.was), e.now)
+        return [e.at, total(e.now)]
+    }
+    proc is_dirty(): Bool { return self.saved != length(self.past) }
+
+    # --- the disk ---
+
+    # Has somebody else written to it?
+    proc is_newer(): Bool {
+        alloc i := file_info(self.file, true)
+        return i != none and (i.mtime != self.time or i.size != self.on_size)
+    }
+    # Do all bytes that come from the file still have their places in it?
+    proc in_place(): Bool {
+        if self.size != self.on_size { return false }
+        for i, p in self.pieces { if p[0] == 0 and p[1] != self.starts[i] { return false } }
+        return true
+    }
+    proc save(to: String) {
+        self.hold_past()
+        if to == self.file and self.in_place() {
+            # only what is new is written
+            alloc h := file_open(to, "rb+")
+            try {
+                for i, p in self.pieces { if p[0] == 1 {
+                    file_seek(h, self.starts[i])
+                    file_write(h, self.added[p[1]:p[1] + p[2]])
+                } }
+                file_sync(h)
+            } finally { file_close(h) }
+        } elif self.size <= MUCH {
+            alloc all := self.read(0, self.size)
+            alloc h2 := file_open(to, file_exists(to) ? "rb+" : "wb")
+            try {
+                file_write(h2, all)
+                file_truncate(h2, length(all))
+                file_sync(h2)
+            } finally { file_close(h2) }
+        } else {
+            # beside it, and then in its place
+            alloc info := file_info(to, true)
+            alloc fresh := path.join(path.dirname(to), "." + path.basename(to) + ".omg-new")
+            alloc h3 := file_open(fresh, "wb", info == none ? 0o644 : info.mode & 0o777)
+            try {
+                alloc at := 0
+                loop at < self.size {
+                    file_write(h3, self.read(at, 4 << 20))
+                    at += 4 << 20
+                }
+                file_sync(h3)
+            } except e {
+                file_close(h3)
+                file_remove(fresh)
+                raise()
+            }
+            file_close(h3)
+            file_rename(fresh, to)
+        }
+        self.file := to
+        self.open()
+        self.pieces := self.on_size > 0 ? [[0, 0, self.on_size]] : []
+        self.count()
+        self.saved := length(self.past)
+        return none
+    }
+    # What can be taken back after the file is another one: its bytes are kept now.
+    proc hold_past() {
+        alloc need := 0
+        for e in [*self.past, *self.future] { for list in [e.was, e.now] { for p in list { if p[0] == 0 { need += p[2] } } } }
+        if need > MUCH {
+            self.past := []
+            self.future := []
+            return none
+        }
+        proc kept(list) {
+            alloc out := []
+            for p in list {
+                if p[0] == 0 {
+                    alloc b := bytes_repeat(0, p[2])
+                    self.from_file(p[1], p[2], b, 0)
+                    append(out, [1, length(self.added), p[2]])
+                    self.add(b)
+                } else { append(out, p) }
+            }
+            return out
+        }
+        for e2 in [*self.past, *self.future] {
+            e2.was := kept(e2.was)
+            e2.now := kept(e2.now)
+        }
+        return none
+    }
+}
+proc total(pieces): Int {
+    alloc n := 0
+    for p in pieces { n += p[2] }
+    return n
+}
+
+# --- finding ----------------------------------------------------------------------------------
+
+# "48 65 ?? 6c" -> [72, 101, -1, 108], or none when it is no hex. "?" stands for any half of a byte: then the entry is -2 - (mask << 8 | value).
+proc read_hex(text: String): [Int]? {
+    alloc digits := []
+    for c in text {
+        if c in [" ", ",", "\t", "\n", "\r"] { continue }
+        alloc at := str_find("0123456789abcdef?", lower(c))
+        if at < 0 { return none }
+        append(digits, at)
+    }
+    if length(digits) == 0 or length(digits) % 2 == 1 { return none }
+    alloc out := []
+    for i in 0..length(digits) // 2 {
+        alloc [a, b] := [digits[i * 2], digits[i * 2 + 1]]
+        append(out, a == 16 and b == 16 ? -1 : (a == 16 ? -2 - (0x0F << 8 | b) : (b == 16 ? -2 - (0xF0 << 8 | a << 4) : a << 4 | b)))
+    }
+    return out
+}
+proc lower(c: String): String {
+    alloc n := ascii(c)
+    return n >= 65 and n <= 90 ? chr(n + 32) : c
+}
+proc is_at(b, i, what, same_case) {
+    for k in 0..length(what) {
+        alloc w := what[k]
+        alloc c := b[i + k]
+        if w == c or w == -1 { continue }
+        if w < -1 {
+            alloc m := -2 - w
+            if (c & m >> 8) != (m & 255) { return false }
+        } elif same_case or (c ^ w) != 32 or (c | 32) < 97 or (c | 32) > 122 { return false }
+    }
+    return true
+}
+# Where it is in these bytes, from place `from` on; adds base + place to `out`. Those that overlap count once. Returns where the next may begin.
+proc look(b: Bytes, what: List, same_case: Bool, from: Int, base: Int, out: List, most: Int): Int {
+    alloc n := length(b) - length(what) + 1
+    alloc c := what[0]
+    alloc letter := c >= 0 and not same_case and (c | 32) >= 97 and (c | 32) <= 122
+    alloc i := from
+    loop i < n and length(out) < most {
+        if c >= 0 {
+            i := letter ? scan.either(b, c, c ^ 32, i, length(b)) : scan.next(b, c, i, length(b))
+            if i < 0 or i >= n { return n }
+        }
+        if is_at(b, i, what, same_case) {
+            append(out, base + i)
+            i += length(what)
+        } else { i += 1 }
+    }
+    return i
+}

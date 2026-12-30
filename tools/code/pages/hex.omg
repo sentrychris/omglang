@@ -1,0 +1,438 @@
+;;;omg
+
+# tools/code/pages/hex.omg
+#
+# Any file as its bytes, to look at, search and change: what the extension "Hex Editor" is for VS Code, with the same names for its commands and settings.
+# hex_doc.omg has the bytes, hex_view.omg the rows, hex_inspect.omg what they mean, hex_find.omg the search.
+
+import "std/bytes" as bytes
+import "std/path" as path
+import "std/str" as str
+import "../../lang/say.omg" as say
+import "../../ui/core.omg" as core
+import "../../ui/theme.omg" as theme
+import "../base/event.omg" as event
+import "../base/uri.omg" as uris
+import "../base/util.omg" as util
+import "../work/files.omg" as files
+import "../work/groups.omg" as groups
+import "../work/nopage.omg" as nopage
+import "hex_doc.omg" as hex_doc
+import "hex_find.omg" as hex_find
+import "hex_inspect.omg" as hex_inspect
+import "hex_view.omg" as hex_view
+
+alloc KIND := "hexEditor.hexedit"
+alloc OURS := "activeCustomEditorId == 'hexEditor.hexedit'"
+alloc ASIDE := 250                     # how wide the list beside the bytes is
+alloc AS := ["Hex Octets", "Hex", "Literal", "UTF-8", "C", "Go", "Java", "JSON", "Base64"]
+
+# Bytes as a program or a text would have them
+proc written(b: Bytes, how: String, name: String, from: Int): String {
+    proc each(sign) { return list_join([sign + (v < 16 ? "0" : "") + hex(v) for v in b], ", ") }
+    match how {
+        case "Hex Octets" { return hex_view.as_hex(b) }
+        case "Hex" { return str.to_upper(bytes.to_hex(b)) }
+        case "Literal" { return list_join(["\\x" + hex_view.PAIRS[v] for v in b], "") }
+        case "UTF-8" { return hex_view.as_letters(b) }
+        case "C" { return f"unsigned char rawData[{length(b)}] =\n{{ {each("0x")} }};" }
+        case "Go" { return f"// {name} ({from}-{from + length(b) - 1})\n[]byte{{{each("0x")}}}" }
+        case "Java" { return f"byte rawData[] =\n{{ {list_join([v < 128 ? "0x" + hex(v) : f"(byte) 0x{hex(v)}" for v in b], ", ")} }};" }
+        case "JSON" { return "[" + list_join([f"{v}" for v in b], ", ") + "]" }
+        else { return bytes.base64_encode(b) }
+    }
+}
+# "0x1F", "1Fh", "31", "+16", "-0x10": where that is, or none
+proc read_place(text: String, here: Int, size: Int): Int? {
+    alloc s := str.to_lower(str.trim(text))
+    alloc sign := s != "" and (s[0] == "+" or s[0] == "-") ? s[0] : ""
+    if sign != "" { s := str.trim(s[1:]) }
+    alloc base := 10
+    if s[:2] == "0x" {
+        base := 16
+        s := s[2:]
+    } elif length(s) > 1 and s[-1] == "h" {
+        base := 16
+        s := s[:length(s) - 1]
+    }
+    if s == "" or length(s) > 15 { return none }
+    alloc n := 0
+    for c in s {
+        alloc d := str_find("0123456789abcdef", c)
+        if d < 0 { return none }
+        if d >= base { base := 16 }
+    }
+    for c2 in s { n := n * base + str_find("0123456789abcdef", c2) }
+    if sign == "+" { n := here + n } elif sign == "-" { n := here - n }
+    return n < 0 or n > size ? none : n
+}
+
+# The bytes of a file, for all pages that show it
+class Shared {
+    alloc users := 0
+    proc init(file) {
+        self.doc := hex_doc.Doc(file)
+        self.on_change := event.Event()        # the bytes are other ones, or it was saved: who did it
+    }
+}
+alloc open_ones := {}
+
+class HexPage extends groups.Page {
+    alloc search := none
+    alloc what := none
+    alloc jumps := false               # go to the first one as soon as there is one
+    alloc stale := 0
+    proc init(wb, uri: String, how: Dict) {
+        super.init(wb)
+        self.uri := uri
+        self.file := uris.to_path(uri)
+        if not has_key(open_ones, self.file) { open_ones[self.file] := Shared(self.file) }
+        self.shared := open_ones[self.file]
+        self.shared.users += 1
+        self.grid := hex_view.Grid(self.shared.doc)
+        self.grid.name := f"{path.basename(self.file)}, {say.of("Bytes")}"
+        self.list := hex_inspect.Inspector()
+        self.bar := hex_find.Bar(self)
+        self.bar.shown := false
+        self.widget := Frame(self)
+        self.on_info := event.Event()
+        self.bag := event.Bag()
+        self.grid.menu_of := proc() { return wb.menus.items("webview/context", {webviewId: KIND, hexEditorSelection: self.grid.chosen() > 0}, none) }
+        self.bag.add(self.grid.on_move.on(proc(g) { return self.moved() }))
+        self.bag.add(self.grid.on_edit.on(proc(g) { return self.shared.on_change.fire(self) }))
+        self.bag.add(self.shared.on_change.on(proc(who) {
+            if who != self { self.grid.renew() }
+            self.moved()
+            self.look_again()
+            return self.on_change.fire(self)
+        }))
+        self.bag.add(wb.settings.on_change.on(proc(e) { if e.affects("hexeditor") or e.affects("editor.fontFamily") or e.affects("editor.fontSize") or e.affects("files.readonly") { self.settle() } }))
+        self.bag.add(wb.files.on_disk.on(proc(e) { if self.file in [*(e.changed ?? []), *(e.created ?? [])] { self.follow() } }))
+        self.settle()
+        self.list.set_little(wb.settings.get("hexeditor.defaultEndianness") != "big")
+        self.moved()
+    }
+    proc settle() {
+        alloc s := self.wb.settings
+        alloc g := self.grid
+        alloc n := s.get("hexeditor.columnWidth") ?? 16
+        g.wide_row := type_of(n) == 2 ? util.between(n, 1, 512) : 16
+        g.letters_shown := s.get("hexeditor.showDecodedText") != false
+        if not g.letters_shown { g.letters_side := false }
+        g.family := s.get("editor.fontFamily") ?? "monospace"
+        g.size := util.between(s.get("editor.fontSize") ?? 14, 6, 100)
+        alloc info := file_info(self.file, true)
+        alloc fn := self.wb.files.rights
+        g.readonly := info != none and (not files.may_write(info) or fn != none and fn(self.uri, info) != "")
+        self.widget.arrange()
+        return g.damage()
+    }
+    proc moved() {
+        alloc g := self.grid
+        self.list.set(g.doc.read(g.range()[0], hex_inspect.MOST))
+        g.tip := ""
+        if not self.list.shown and g.doc.size > 0 {
+            alloc rows := {r[0]: r[1] for r in self.list.rows}
+            g.tip := list_join([f"{name} {rows[name]}" for name in ["uint8", "int8", "uint16", "int16", "uint32", "int32", "float32", "UTF-8"] if rows[name] != ""], "   ")
+        }
+        self.bar.damage()
+        return self.on_info.fire(self)
+    }
+    # Somebody else has written to the file.
+    proc follow() {
+        alloc d := self.shared.doc
+        if d.is_dirty() or not d.is_newer() { return none }
+        try {
+            alloc fresh := hex_doc.Doc(self.file)
+            d.close()
+            self.shared.doc := fresh
+            for p in self.wb.editors.pages() { if p.kind == KIND and p.file == self.file { p.grid.doc := fresh } }
+            self.shared.on_change.fire(none)
+        } except e { }                 # it has gone, or is just being written
+        return none
+    }
+
+    # --- finding ---
+
+    proc open_find(replaces) {
+        self.bar.show(true)
+        if replaces { self.bar.set_replaces(true) }
+        self.widget.arrange()
+        alloc g := self.grid
+        if g.focused() and g.chosen() > 1 and g.chosen() <= 64 {
+            self.bar.as_hex.on := not g.letters_side
+            self.bar.field.set_text(g.picked_text())
+        }
+        self.wb.win.set_focus(self.bar.field)
+        self.bar.field.select_all()
+        return self.bar.look(false)
+    }
+    proc close_find() {
+        self.bar.show(false)
+        self.look(none, true, false)
+        return self.wb.win.set_focus(self.grid)
+    }
+    proc look(what, same_case, jump) {
+        if self.search != none { self.search.stop() }
+        self.search := none
+        self.what := what
+        self.same_case := same_case
+        self.grid.found := []
+        self.grid.damage()
+        if what == none { return none }
+        self.jumps := jump
+        self.grid.found_n := length(what)
+        self.search := hex_find.Search(self.wb.win, self.grid.doc, what, same_case, self.heard)
+        return none
+    }
+    alloc same_case := true
+    proc heard() {
+        # the first news come while the search is being made
+        if self.search == none { return self.wb.win.after(0, self.heard) }
+        self.grid.found := self.search.found
+        self.grid.damage()
+        if self.jumps {
+            alloc i := hex_view.place_in(self.search.found, self.grid.range()[0])
+            if i < length(self.search.found) or self.search.done and length(self.search.found) > 0 {
+                self.jumps := false
+                self.show_found(i % length(self.search.found))
+            }
+        }
+        return self.bar.damage()
+    }
+    # The bytes are other ones: what is known about them is old.
+    proc look_again() {
+        if self.what == none or self.stale != 0 { return none }
+        self.stale := self.wb.win.after(150, proc() {
+            self.stale := 0
+            if self.what != none { self.look(self.what, self.same_case, false) }
+            return none
+        })
+        return none
+    }
+    proc found_at(): Int {
+        alloc r := self.grid.range()
+        if self.search == none { return -1 }
+        alloc i := hex_view.place_in(self.search.found, r[0])
+        return i < length(self.search.found) and self.search.found[i] == r[0] and r[1] - r[0] == self.grid.found_n ? i : -1
+    }
+    proc show_found(i) {
+        alloc at := self.search.found[i]
+        return self.grid.choose(at, at + self.grid.found_n)
+    }
+    proc step(back) {
+        if not self.bar.shown or self.what == none { return self.open_find(false) }
+        if self.search == none { return none }
+        alloc n := length(self.search.found)
+        if n == 0 { return none }
+        alloc r := self.grid.range()
+        alloc i := hex_view.place_in(self.search.found, back ? r[0] : r[0] + (self.found_at() >= 0 ? 1 : 0))
+        if back { i -= 1 }
+        return self.show_found((i + n) % n)
+    }
+    proc replace(b) {
+        if b == none or self.grid.readonly { return none }
+        if self.found_at() < 0 { return self.step(false) }
+        alloc at := self.grid.range()[0]
+        self.grid.change(at, self.grid.found_n, b, "")
+        self.grid.go(at + length(b), false)
+        self.look(self.what, self.same_case, true)
+        return none
+    }
+    proc replace_all(b) {
+        if b == none or self.grid.readonly or self.search == none { return none }
+        if not self.search.done { return self.wb.win.after(50, proc() { return self.replace_all(b) }) }
+        alloc places := self.search.found
+        if length(places) == 0 { return none }
+        self.grid.doc.put_all(places, self.grid.found_n, b)
+        self.grid.renew()
+        return self.shared.on_change.fire(self)
+    }
+
+    # --- as a page ---
+
+    proc is_dirty() { return self.shared.doc.is_dirty() }
+    proc can_save() { return not self.grid.readonly }
+    proc save(how, done) { return self.write(self.file, how, done) }
+    proc save_as(to, done) { return self.write(to, {over: true}, done) }
+    proc write(to, how, done) {
+        alloc d := self.shared.doc
+        alloc name := path.basename(to)
+        if to == self.file and not d.is_dirty() { return done(true) }
+        if to == self.file and not (how.over ?? false) and d.is_newer() {
+            return self.wb.ask(f"The file {name} has been changed on the disk since it was opened here.", "Your changes will take the place of what is there now.", ["Overwrite"], proc(title) {
+                return title == none ? done(false) : self.write(to, {**how, over: true}, done)
+            }, {kind: "warning"})
+        }
+        alloc made := not file_exists(to)
+        try { d.save(to) } except e {
+            self.wb.notify.error(f"Failed to save '{name}': {files.reason_of(f"{e}")}", [{title: "Retry", "run": proc() { return self.write(to, how, proc(ok) { }) }}])
+            return done(false)
+        }
+        if to != self.file {
+            # this page shows the new one from now on
+            alloc old := self.file
+            alloc shared := self.shared
+            dict_delete(open_ones, old)
+            open_ones[to] := shared
+            for p in self.wb.editors.pages() { if p.kind == KIND and p.shared == shared {
+                p.file := to
+                p.uri := uris.of_path(to)
+            } }
+        }
+        self.shared.on_change.fire(self)
+        self.wb.files.on_disk.fire({created: made ? [to] : [], changed: made ? [] : [to], deleted: []})
+        return done(true)
+    }
+    proc revert() {
+        alloc d := self.shared.doc
+        loop d.is_dirty() and length(d.past) > 0 and (d.saved < 0 or d.saved < length(d.past)) { d.undo() }
+        loop d.is_dirty() and d.saved > length(d.past) { d.redo() }
+        return self.shared.on_change.fire(none)
+    }
+    proc focus() { return self.wb.focus_on(self.grid) }
+    proc close() {
+        self.bag.empty()
+        if self.search != none { self.search.stop() }
+        self.shared.users -= 1
+        if self.shared.users == 0 {
+            self.shared.doc.close()
+            if has_key(open_ones, self.file) and open_ones[self.file].users == 0 { dict_delete(open_ones, self.file) }
+        }
+        return none
+    }
+    proc state() {
+        alloc g := self.grid
+        return {at: g.at, anchor: g.anchor, row: g.top // util.most(1, g.line), letters: g.letters_side, insert: g.insert}
+    }
+    proc restore(s) {
+        alloc g := self.grid
+        g.letters_side := (s.letters ?? false) and g.letters_shown
+        g.insert := s.insert ?? false
+        g.at := util.between(s.at ?? 0, 0, g.doc.size)
+        g.anchor := util.between(s.anchor ?? g.at, 0, g.doc.size)
+        self.widget.arrange()
+        g.roll_to((s.row ?? 0) * g.line)
+        return self.moved()
+    }
+    proc twin() {
+        alloc t := HexPage(self.wb, self.uri, {})
+        t.kind := self.kind
+        t.restore(self.state())
+        return t
+    }
+}
+# The rows, the list beside them when there is room, and the field for finding over them.
+class Frame extends core.Widget {
+    alloc clips := true
+    proc init(page) {
+        super.init()
+        self.page := page
+        self.kids := [page.grid, page.list, page.bar]
+        page.grid.font()
+    }
+    proc arrange() {
+        alloc p := self.page
+        alloc need := p.grid.columns().right
+        alloc aside := theme.px(ASIDE)
+        alloc yes := (p.wb.settings.get("hexeditor.inspectorType") ?? "aside") != "hover" and self.w >= need + aside
+        if yes != p.list.shown and self.w > 0 {
+            p.list.shown := yes
+            p.moved()
+        }
+        p.grid.put(self.x, self.y, self.w - (yes ? aside : 0), self.h)
+        if yes { p.list.put(self.x + self.w - aside, self.y, aside, self.h) }
+        if p.bar.shown {
+            alloc w := core.least_of(theme.px(520), self.w - theme.px(24))
+            p.bar.put(self.x + core.most_of(0, p.grid.w - w - theme.px(18)), self.y + theme.px(4), w, p.bar.high())
+        }
+        return none
+    }
+}
+
+proc start(wb) {
+    alloc area := wb.editors
+    alloc c := wb.commands
+    alloc s := wb.settings
+    area.register(KIND, {title: "Hex Editor", id: "WebviewEditor", custom: KIND, glob: "*", rank: "option", from: "Built-in", test: proc(uri) { return uris.scheme(uri) == "file" ? 0.5 : 0 }, make: HexPage})
+    s.define("hexeditor.columnWidth", {type: "integer", "default": 16, minimum: 1, maximum: 512, description: "The number of bytes to show per row."})
+    s.define("hexeditor.showDecodedText", {type: "boolean", "default": true, description: "Whether decoded text should be shown in the hex editor."})
+    s.define("hexeditor.defaultEndianness", {type: "string", "default": "little", enum: ["little", "big"], description: "The endianness selected when a hex editor is opened."})
+    s.define("hexeditor.inspectorType", {type: "string", "default": "aside", enum: ["aside", "hover"], enumDescriptions: ["Beside the bytes, when there is room", "When the pointer rests on the bytes"], description: "Where the data inspector should be shown in the hex editor."})
+    s.define("hexeditor.copyType", {type: "string", "default": "Hex Octets", enum: AS, description: "The format in which bytes are copied when the caret is in the column of values."})
+
+    proc current() { return area.active != none and area.active.kind == KIND ? area.active : none }
+    proc cmd(id, title, how, fn) {
+        return c.add("hexEditor." + id, {title: title, category: "Hex Editor", when: OURS, **how, run: proc(args) {
+            alloc p := current()
+            return p == none ? none : fn(p, args)
+        }})
+    }
+    c.add("hexEditor.openFile", {title: "Open Active File in Hex Editor", category: "Hex Editor", run: proc(args) {
+        alloc p := area.active
+        alloc uri := p == none ? "" : p.subject()
+        if uris.to_path(uri) == "" { return wb.notify.info("There is no file to show as bytes.", []) }
+        return p.kind == KIND ? none : area.open(uri, {kind: KIND})
+    }})
+    cmd("goToOffset", "Go To Offset", {}, proc(p, args) {
+        alloc g := p.grid
+        if type_of(args) == 2 { return g.go(args, false) }
+        return wb.quick.input({title: "Go To Offset", hint: "A place such as 0x1F, 31, +16 or -16", says: f"0 to 0x{hex(g.doc.size)}", check: proc(text) { return text == "" or read_place(text, g.at, g.doc.size) != none ? "" : "There is no such place." }}, proc(text) {
+            if text == none or text == "" { return none }
+            alloc at := read_place(text, g.at, g.doc.size)
+            return at == none ? none : g.go(at, false)
+        })
+    })
+    cmd("selectBetweenOffsets", "Select Between Offsets", {}, proc(p, args) {
+        alloc g := p.grid
+        proc ask(title, value, fn) {
+            return wb.quick.input({title: title, hint: "A place such as 0x1F or 31", value: value, check: proc(text) { return text == "" or read_place(text, g.at, g.doc.size) != none ? "" : "There is no such place." }}, proc(text) {
+                alloc at := text == none ? none : read_place(text, g.at, g.doc.size)
+                return at == none ? none : fn(at)
+            })
+        }
+        return ask("The First Byte to Select", f"0x{hex(g.range()[0])}", proc(a) { return ask("The Last Byte to Select", "", proc(b) { return a <= b ? g.choose(a, b + 1) : g.choose(b, a + 1) }) })
+    })
+    cmd("copyAs", "Copy As...", {}, proc(p, args) {
+        alloc r := p.grid.range()
+        proc take(how) { return wb.win.copy(written(p.grid.doc.read(r[0], r[1] - r[0]), how, path.basename(p.file), r[0])) }
+        if type_of(args) == 4 and args in AS { return take(args) }
+        return wb.quick.pick([{text: a} for a in AS], {hint: "Select the format to copy"}, proc(row) { return row == none ? none : take(row.text) })
+    })
+    cmd("copyOffsetAsHex", "Copy Offset as Hex", {}, proc(p, args) { return wb.win.copy(hex_view.hex_of(p.grid.range()[0], 1)) })
+    cmd("copyOffsetAsDec", "Copy Offset as Decimal", {}, proc(p, args) { return wb.win.copy(f"{p.grid.range()[0]}") })
+    cmd("switchEditMode", "Switch Edit Mode", {}, proc(p, args) { return p.grid.set_insert(not p.grid.insert) })
+    cmd("find", "Find", {}, proc(p, args) { return p.open_find(false) })
+    cmd("replace", "Replace", {}, proc(p, args) { return p.open_find(not p.grid.readonly) })
+    cmd("findNext", "Find Next", {}, proc(p, args) { return p.step(false) })
+    cmd("findPrevious", "Find Previous", {}, proc(p, args) { return p.step(true) })
+    for k in [["goToOffset", "ctrl+g"], ["find", "ctrl+f"], ["replace", "ctrl+h"], ["findNext", "f3"], ["findPrevious", "shift+f3"], ["copyAs", "alt+ctrl+c"]] { wb.keys.add(k[1], "hexEditor." + k[0], OURS) }
+
+    alloc ours := f"webviewId == '{KIND}'"
+    for m in [["editor.action.clipboardCutAction", "Cut", "9_cutcopypaste@10"], ["editor.action.clipboardCopyAction", "Copy", "9_cutcopypaste@20"], ["hexEditor.copyAs", "Copy As...", "9_cutcopypaste@30"], ["editor.action.clipboardPasteAction", "Paste", "9_cutcopypaste@40"],
+        ["hexEditor.copyOffsetAsHex", "Copy Offset as Hex", "9_offset@10"], ["hexEditor.copyOffsetAsDec", "Copy Offset as Decimal", "9_offset@20"], ["hexEditor.goToOffset", "Go To Offset", "navigation@10"], ["hexEditor.selectBetweenOffsets", "Select Between Offsets", "navigation@20"]] {
+        wb.menus.add("webview/context", {command: m[0], title: m[1], group: m[2], when: ours})
+    }
+
+    # The place and how one types, in the bar at the bottom
+    alloc spots := [wb.status.add({id: "hexeditor.offset", name: "Offset", side: "right", priority: 100, tip: "Go To Offset", command: "hexEditor.goToOffset"}), wb.status.add({id: "hexeditor.mode", name: "Edit Mode", side: "right", priority: 99, tip: "Switch Edit Mode: \"Replace\" writes over what is there, \"Insert\" goes in front of it", command: "hexEditor.switchEditMode"}),
+        wb.status.add({id: "hexeditor.size", name: "File Size", side: "right", priority: 98})]
+    alloc ears := event.Bag()
+    proc tell(p) {
+        if p == none or p.kind != KIND {
+            for x in spots { x.update({text: ""}) }
+            return none
+        }
+        alloc g := p.grid
+        alloc r := g.range()
+        spots[0].update({text: f"0x{hex_view.hex_of(r[0], 1)} ({r[0]})" + (g.chosen() > 1 ? f", {g.chosen()} {say.of("selected")}" : "")})
+        spots[1].update({text: g.readonly ? say.of("Read-only") : say.of(g.insert ? "Insert" : "Replace")})
+        return spots[2].update({text: nopage.size_of(g.doc.size)})
+    }
+    area.on_active.on(proc(p) {
+        ears.empty()
+        if p != none and p.kind == KIND { ears.add(p.on_info.on(proc(now) { return tell(p) })) }
+        return tell(p)
+    })
+    return none
+}

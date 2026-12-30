@@ -1,0 +1,495 @@
+;;;omg
+
+# tools/code/pages/hex_view.omg
+#
+# Bytes in rows: where they are, their values as two digits, and as letters. One can go through them and change them in both columns.
+#
+#     alloc g := hex_view.Grid(doc)
+#     g.go(at, extend)     g.range()          # [from, to] of what is chosen: at least the byte at the caret
+#     g.on_move            g.on_edit          # Events
+#
+# In "replace" what is typed takes the place of what is there, in "insert" it goes in front of it; Insert turns to the other.
+
+import "std/bytes" as bytes
+import "../../draw/canvas.omg" as canvas
+import "../../draw/font.omg" as letters
+import "../../lib/utf8.omg" as utf8
+import "../../ui/core.omg" as core
+import "../../ui/scroll.omg" as scroll
+import "../../ui/theme.omg" as theme
+import "../base/event.omg" as event
+import "../work/look.omg" as look
+
+alloc DIGITS := "0123456789ABCDEF"
+alloc PAIRS := [DIGITS[i // 16] + DIGITS[i % 16] for i in 0..256]
+alloc AT_LEAST := 8                    # digits of a place
+
+proc hex_of(n: Int, least: Int): String {
+    alloc out := ""
+    loop n > 0 or length(out) < least {
+        out := DIGITS[n & 15] + out
+        n := n >> 4
+    }
+    return out
+}
+
+class Grid extends scroll.Rolling {
+    alloc role := "grid"
+    alloc focusable := true
+    alloc clips := true
+    alloc at := 0                      # the byte at the caret; doc.size is behind the last one
+    alloc anchor := 0                  # where the choice began
+    alloc letters_side := false        # is the caret in the column with letters?
+    alloc half := -1                   # the first digit of a byte that is typed
+    alloc insert := false
+    alloc readonly := false
+    alloc wide_row := 16
+    alloc letters_shown := true
+    alloc found := []                  # where it was found, in order, and how long that is
+    alloc found_n := 0
+    proc init(doc) {
+        super.init()
+        self.doc := doc
+        self.name := "Bytes"
+        self.on_move := event.Event()
+        self.on_edit := event.Event()
+        self.family := "monospace"
+        self.size := 14
+        self.context := {hexEditorFocus: true}
+    }
+    proc wide() { return [theme.px(120), theme.px(700)] }
+    proc tall(w) { return [theme.px(80), theme.px(400)] }
+
+    # --- where everything is ---
+
+    alloc made := ""
+    proc font() {
+        alloc key := f"{self.family}/{self.size}/{theme.now.scale}"
+        if key != self.made {
+            self.made := key
+            self.f := look.mono(self.family, self.size * theme.now.scale, false, false)
+            self.cell := floor(letters.measure(self.f, [48], 0, 1) + 0.5)
+            self.line := floor(self.size * theme.now.scale * 1.45 + 0.5)
+            self.base := floor((self.line - self.f.asc - self.f.desc) / 2 + 0.5) + self.f.asc
+        }
+        return self.f
+    }
+    proc digits(): Int {
+        alloc n := length(hex_of(self.doc.size, AT_LEAST))
+        return n
+    }
+    # The places of the columns, from the left edge of the view: {hex, step, text, letter, right}
+    proc columns(): Dict {
+        self.font()
+        alloc pad := theme.px(14)
+        alloc hex := pad + self.digits() * self.cell + self.cell * 2
+        alloc step := self.cell * 3
+        alloc text := hex + self.wide_row * step + self.cell
+        alloc letter := self.cell + theme.px(2)
+        return {pad: pad, hex: hex, step: step, text: text, letter: letter, right: (self.letters_shown ? text + self.wide_row * letter : text) + pad}
+    }
+    proc rows(): Int { return self.doc.size // self.wide_row + 1 }        # with the place behind the last byte
+    proc head_h() {
+        self.font()
+        return self.line + theme.px(6)
+    }
+    proc full_h() { return self.rows() * self.line + theme.px(8) }
+    proc full_w() { return self.columns().right }
+    proc view() {
+        alloc b := theme.px(scroll.BAR)
+        alloc head := self.head_h()
+        return [self.x, self.y + head, self.w - (self.bar.shown ? b : 0), self.h - head - (self.bar_x.shown ? b : 0)]
+    }
+
+    # --- the caret and what is chosen ---
+
+    proc range(): [Int] {
+        alloc [a, b] := self.at < self.anchor ? [self.at, self.anchor] : [self.anchor, self.at]
+        return [a, core.least_of(b + 1, self.doc.size)]
+    }
+    proc chosen(): Int {
+        alloc r := self.range()
+        return r[1] - r[0]
+    }
+    proc go(at: Int, extend: Bool) {
+        self.at := core.most_of(0, core.least_of(at, self.doc.size))
+        if not extend { self.anchor := self.at }
+        self.half := -1
+        self.show(self.at)
+        self.damage()
+        return self.on_move.fire(self)
+    }
+    proc choose(from: Int, to: Int) {
+        self.anchor := core.most_of(0, from)
+        self.at := core.most_of(0, core.least_of(to, self.doc.size) - 1)
+        self.half := -1
+        self.show(self.at)
+        self.show(self.anchor)
+        self.damage()
+        return self.on_move.fire(self)
+    }
+    # Scroll as little as it takes; what is far away comes to the middle.
+    proc show(at: Int) {
+        if self.h == 0 { return none }
+        alloc y := at // self.wide_row * self.line
+        alloc h := self.view()[3]
+        if y < self.top - h or y > self.top + h * 2 { self.roll_to(y - h // 2) } else { self.roll_into(y, y + self.line + theme.px(4)) }
+        alloc c := self.columns()
+        alloc x := self.letters_side ? c.text + at % self.wide_row * c.letter : c.hex + at % self.wide_row * c.step
+        alloc w := self.view()[2]
+        if x < self.left { self.roll_x(x - c.step) } elif x + c.step > self.left + w { self.roll_x(x + c.step - w) }
+        return none
+    }
+    # The bytes are other ones now.
+    proc renew() {
+        self.at := core.least_of(self.at, self.doc.size)
+        self.anchor := core.least_of(self.anchor, self.doc.size)
+        self.arrange()
+        return self.damage()
+    }
+
+    # --- changing ---
+
+    # Put bytes in the place of `removed` ones; the caret goes behind them.
+    proc change(at: Int, removed: Int, b: Bytes, key: String) {
+        if self.readonly { return false }
+        self.doc.put(at, removed, b, key)
+        self.arrange()
+        self.on_edit.fire(self)
+        return true
+    }
+    # What is chosen, when that is more than a byte, goes away first in "insert".
+    proc write(b: Bytes) {
+        alloc r := self.range()
+        alloc gone := self.insert ? (r[1] - r[0] > 1 ? r[1] - r[0] : 0) : core.least_of(length(b), self.doc.size - r[0])
+        if not self.change(r[0], gone, b, "") { return none }
+        return self.go(r[0] + length(b), false)
+    }
+    proc write_digit(d: Int) {
+        if self.half < 0 {
+            alloc r := self.range()
+            if self.readonly { return none }
+            alloc several := r[1] - r[0] > 1
+            alloc gone := self.insert ? (several ? r[1] - r[0] : 0) : core.least_of(1, self.doc.size - r[0])
+            alloc old := gone == 1 and not self.insert ? self.doc.read(r[0], 1)[0] : 0
+            self.change(r[0], gone, to_bytes([d << 4 | old & 15]), "half")
+            self.go(r[0], false)
+            self.half := d
+            return none
+        }
+        alloc at := self.at
+        self.change(at, 1, to_bytes([self.half << 4 | d]), "half")
+        # the next one is a change of its own
+        if length(self.doc.past) > 0 { self.doc.past[-1].key := "" }
+        return self.go(at + 1, false)
+    }
+    proc remove(back: Bool) {
+        alloc r := self.range()
+        if self.readonly { return none }
+        if self.half >= 0 {
+            # the digit that was typed is taken back
+            self.undo()
+            return none
+        }
+        if self.insert {
+            if r[1] - r[0] <= 1 and back {
+                if r[0] == 0 { return none }
+                self.change(r[0] - 1, 1, to_bytes([]), "")
+                return self.go(r[0] - 1, false)
+            }
+            self.change(r[0], r[1] - r[0], to_bytes([]), "")
+            return self.go(r[0], false)
+        }
+        # in "replace" all others keep their places: zeros
+        if r[1] - r[0] <= 1 and back {
+            if r[0] == 0 { return none }
+            self.change(r[0] - 1, 1, to_bytes([0]), "")
+            return self.go(r[0] - 1, false)
+        }
+        self.change(r[0], r[1] - r[0], bytes_repeat(0, r[1] - r[0]), "")
+        return self.go(r[0], false)
+    }
+    proc undo() { return self.back(self.doc.undo()) }
+    proc redo() { return self.back(self.doc.redo()) }
+    proc back(where) {
+        if where == none { return none }
+        self.half := -1
+        self.arrange()
+        self.on_edit.fire(self)
+        if where[1] > 1 { self.choose(where[0], where[0] + where[1]) } else { self.go(where[0], false) }
+        return none
+    }
+    proc set_insert(yes: Bool) {
+        self.insert := yes
+        self.half := -1
+        self.damage()
+        return self.on_move.fire(self)
+    }
+
+    # --- the keyboard ---
+
+    proc key(name, held) {
+        alloc extend := (held & core.SHIFT) != 0
+        alloc ctrl := (held & core.CTRL) != 0
+        alloc n := self.wide_row
+        alloc col := self.at % n
+        alloc page := core.most_of(1, self.view()[3] // self.line - 1) * n
+        if (held & core.ALT) != 0 { return false }
+        match name {
+            case "left" { self.go(self.at - 1, extend) }
+            case "right" { self.go(self.at + 1, extend) }
+            case "up" { if self.at >= n { self.go(self.at - n, extend) } }
+            case "down" { if self.at + n <= self.doc.size { self.go(self.at + n, extend) } }
+            case "pageup" { self.go(self.at - page >= 0 ? self.at - page : col, extend) }
+            case "pagedown" { self.go(self.at + page <= self.doc.size ? self.at + page : self.doc.size, extend) }
+            case "home" { self.go(ctrl ? 0 : self.at - col, extend) }
+            case "end" { self.go(ctrl ? core.most_of(0, extend ? self.doc.size - 1 : self.doc.size) : self.at - col + n - 1, extend) }
+            case "tab" {
+                if ctrl or not self.letters_shown or extend != self.letters_side { return false }
+                self.letters_side := not self.letters_side
+                self.half := -1
+                self.damage()
+            }
+            case "backspace" { self.remove(true) }
+            case "delete" { self.remove(false) }
+            case "insert" {
+                if held != 0 { return false }
+                self.set_insert(not self.insert)
+            }
+            case "escape" {
+                if self.at == self.anchor { return false }
+                self.go(self.at, false)
+            }
+            else {
+                if ctrl { return false }
+                if name == "space" { name := " " }
+                if length(name) != 1 { return false }
+                if self.letters_side { self.write(string_bytes(name)) } else {
+                    alloc d := str_find(DIGITS, core.lower(name) >= "a" and core.lower(name) <= "f" ? chr(ascii(core.lower(name)) - 32) : name)
+                    if d < 0 { return false }
+                    self.write_digit(d)
+                }
+            }
+        }
+        return true
+    }
+    # --- what the menu "Edit" and its keys do ---
+
+    proc select_all() { return self.choose(0, self.doc.size) }
+    proc picked_text(): String {
+        alloc r := self.range()
+        alloc b := self.doc.read(r[0], r[1] - r[0])
+        return self.letters_side ? as_letters(b) : as_hex(b)
+    }
+    proc copy() { return self.win.copy(self.picked_text()) }
+    proc cut() {
+        if self.readonly { return none }
+        self.copy()
+        return self.remove(false)
+    }
+    # In the column of values "48 65 6c" are three bytes; everything else is a text.
+    proc paste() {
+        alloc text := self.win.paste()
+        if text == "" { return none }
+        alloc b := none
+        if not self.letters_side { b := from_hex(text) }
+        return self.write(b ?? string_bytes(text))
+    }
+
+    # --- the mouse ---
+
+    # {at, letters} for a place on the screen, or none
+    proc hit(x: Int, y: Int, near: Bool): Dict? {
+        alloc v := self.view()
+        if not near and (y < v[1] or y >= v[1] + v[3] or x >= v[0] + v[2]) { return none }
+        alloc c := self.columns()
+        alloc row := (y - v[1] + self.top) // self.line
+        if y - v[1] + self.top < 0 { row := 0 }
+        alloc px := x - v[0] + self.left
+        alloc side := near ? self.letters_side : self.letters_shown and px >= c.text - self.cell // 2
+        alloc start := side ? c.text : c.hex - self.cell // 2
+        alloc step := side ? c.letter : c.step
+        alloc col := px < start ? (near ? 0 : -1) : (px - start) // step
+        if col >= self.wide_row { col := near ? self.wide_row - 1 : -1 }
+        if col < 0 { return none }
+        alloc at := row * self.wide_row + col
+        if at > self.doc.size {
+            if not near { return none }
+            at := self.doc.size
+        }
+        return {at: at, letters: side}
+    }
+    alloc down := false
+    proc press(x, y, button, clicks, held) {
+        if button != 1 and button != 3 { return false }
+        alloc h := self.hit(x, y, false)
+        if h == none { return true }
+        alloc r := self.range()
+        if button == 3 { return true }
+        self.letters_side := h.letters
+        self.down := true
+        self.go(h.at, (held & core.SHIFT) != 0)
+        return true
+    }
+    proc drag(x, y) {
+        if not self.down { return none }
+        alloc v := self.view()
+        if y < v[1] { self.roll_to(self.top - self.line) } elif y >= v[1] + v[3] { self.roll_to(self.top + self.line) }
+        alloc h := self.hit(x, y, true)
+        if h != none and h.at != self.at { self.go(core.least_of(h.at, core.most_of(0, self.doc.size - 1)), true) }
+        return none
+    }
+    proc release(x, y, button) {
+        self.down := false
+        return none
+    }
+    proc pointer(x, y) { return self.hit(x, y, false) == none ? "arrow" : "text" }
+    alloc menu_of := none              # proc() -> the entries for the right button
+    proc menu_at(x, y) {
+        alloc h := y < 0 ? none : self.hit(x, y, false)
+        alloc r := self.range()
+        if h != none and (h.at < r[0] or h.at >= r[1]) {
+            self.letters_side := h.letters
+            self.go(h.at, false)
+        }
+        alloc fn := self.menu_of
+        return fn == none ? none : fn()
+    }
+    proc menu_spot() {
+        alloc s := self.spot()
+        return [s[0], s[1] + s[3]]
+    }
+
+    # --- painting ---
+
+    proc cell_of(at: Int, side: Bool): [Int] {
+        alloc c := self.columns()
+        alloc v := self.view()
+        alloc col := at % self.wide_row
+        return [v[0] - self.left + (side ? c.text + col * c.letter : c.hex + col * c.step - self.cell // 2), v[1] - self.top + at // self.wide_row * self.line, side ? c.letter : c.step, self.line]
+    }
+    proc spot() { return self.cell_of(self.at, self.letters_side) }
+    # Paint behind the bytes from a to b, in both columns.
+    proc band(a, b, color, first, last) {
+        a := core.most_of(a, first)
+        b := core.least_of(b, last)
+        loop a < b {
+            alloc end := core.least_of(b, (a // self.wide_row + 1) * self.wide_row)
+            for side in self.letters_shown ? [false, true] : [false] {
+                alloc [x, y, w, h] := self.cell_of(a, side)
+                alloc z := self.cell_of(end - 1, side)
+                canvas.fill(x, y, z[0] + z[2] - x, h, color)
+            }
+            a := end
+        }
+        return none
+    }
+    proc paint() {
+        alloc c := look.c
+        alloc f := self.font()
+        alloc k := self.columns()
+        canvas.fill(self.x, self.y, self.w, self.h, c["editor.background"])
+        alloc v := self.view()
+        alloc n := self.wide_row
+        alloc x0 := v[0] - self.left
+        # the head
+        alloc clip := scroll.clip_to(self.x, self.y, v[2], self.h)
+        if clip == none { return none }
+        alloc dim := c["editorLineNumber.foreground"]
+        alloc bright := c["editorLineNumber.activeForeground"]
+        alloc here := self.at % n
+        for i in 0..n { canvas.write(f, PAIRS[i & 255], x0 + k.hex + i * k.step, self.y + theme.px(3) + self.base, i == here ? bright : dim) }
+        if self.letters_shown { canvas.write(f, "Decoded Text", x0 + k.text, self.y + theme.px(3) + self.base, dim) }
+        canvas.fill(self.x, v[1] - theme.px(1), self.w, theme.px(1), c["editorWidget.border"])
+        scroll.clip_back(clip)
+        clip := scroll.clip_to(v[0], v[1], v[2], v[3])
+        if clip == none { return none }
+        alloc row0 := self.top // self.line
+        alloc row1 := core.least_of(self.rows(), (self.top + v[3]) // self.line + 1)
+        alloc [first, last] := [row0 * n, core.least_of(self.doc.size, row1 * n)]
+        alloc b := self.doc.read(first, last - first)
+        # what was found, and what is chosen
+        alloc i0 := place_in(self.found, first - self.found_n + 1)
+        loop i0 < length(self.found) and self.found[i0] < last {
+            self.band(self.found[i0], self.found[i0] + self.found_n, c["editor.findMatchHighlightBackground"], first, last)
+            i0 += 1
+        }
+        alloc r := self.range()
+        if r[1] - r[0] > 1 { self.band(r[0], r[1], c[self.focused() ? "editor.selectionBackground" : "editor.inactiveSelectionBackground"], first, last) }
+        alloc changed := self.doc.changed_in(first, last - first)
+        alloc new := c["gitDecoration.modifiedResourceForeground"]
+        alloc ink := c["editor.foreground"]
+        alloc ch := 0
+        for row in row0..row1 {
+            alloc y := v[1] - self.top + row * self.line + self.base
+            canvas.write(f, hex_of(row * n, self.digits()), x0 + k.pad, y, row == self.at // n ? bright : dim)
+            alloc end := core.least_of(last, (row + 1) * n)
+            for at in row * n..end {
+                alloc value := b[at - first]
+                loop ch < length(changed) and changed[ch][1] <= at { ch += 1 }
+                alloc is_new := ch < length(changed) and changed[ch][0] <= at
+                alloc col := at - row * n
+                canvas.write(f, PAIRS[value], x0 + k.hex + col * k.step, y, is_new ? new : (value == 0 ? dim : ink))
+                if self.letters_shown {
+                    alloc plain := value >= 32 and value < 127
+                    if value != 32 { canvas.text(f, [plain ? value : 46], 0, 1, x0 + k.text + col * k.letter + theme.px(1), y, is_new ? new : (plain ? ink : dim)) }
+                }
+            }
+            if self.doc.size >= row * n and self.doc.size < (row + 1) * n and not self.readonly { canvas.write(f, "+", x0 + k.hex + (self.doc.size - row * n) * k.step, y, dim) }
+        }
+        # the caret, and the same byte in the other column
+        for side in self.letters_shown ? [false, true] : [false] {
+            alloc q := self.cell_of(self.at, side)
+            alloc mine := side == self.letters_side and self.focused()
+            if side and self.at == self.doc.size { continue }
+            if mine and self.insert { canvas.fill(q[0], q[1], theme.px(2), q[3], c["editorCursor.foreground"]) } else { canvas.frame(q[0], q[1], q[2], q[3], theme.px(1), mine ? c["focusBorder"] : dim) }
+            if mine and self.half >= 0 { canvas.fill(q[0] + self.cell // 2 + self.cell, q[1] + q[3] - theme.px(2), self.cell, theme.px(2), c["editorCursor.foreground"]) }
+        }
+        return scroll.clip_back(clip)
+    }
+
+    # --- for a screen reader, and for tests ---
+
+    proc value() {
+        if self.doc.size == 0 { return "" }
+        alloc r := self.range()
+        if r[1] - r[0] > 1 { return f"{hex_of(r[0], AT_LEAST)} to {hex_of(r[1] - 1, AT_LEAST)}" }
+        if self.at >= self.doc.size { return hex_of(self.at, AT_LEAST) }
+        alloc b := self.doc.read(self.at, 1)[0]
+        return f"{hex_of(self.at, AT_LEAST)}: {PAIRS[b]}" + (b >= 32 and b < 127 ? " " + chr(b) : "")
+    }
+}
+
+# The first of a sorted list that is not below n
+proc place_in(list: List, n: Int): Int {
+    alloc [a, b] := [0, length(list)]
+    loop a < b {
+        alloc m := (a + b) // 2
+        if list[m] < n { a := m + 1 } else { b := m }
+    }
+    return a
+}
+proc as_hex(b: Bytes): String { return list_join([PAIRS[v] for v in b], " ") }
+proc as_letters(b: Bytes): String { return utf8.encode(utf8.cps(bytes_to_string(b))) }
+proc from_hex(text: String): Bytes? {
+    alloc out := bytes_repeat(0, 0)
+    alloc half := -1
+    alloc s := string_bytes(text)
+    alloc i := 0
+    loop i < length(s) {
+        alloc c := s[i]
+        i += 1
+        if c in [32, 9, 10, 13, 44] { continue }
+        if c == 48 and i < length(s) and (s[i] | 32) == 120 and half < 0 {
+            i += 1
+            continue
+        }
+        alloc v := c >= 48 and c <= 57 ? c - 48 : ((c | 32) >= 97 and (c | 32) <= 102 ? (c | 32) - 87 : -1)
+        if v < 0 { return none }
+        if half < 0 { half := v } else {
+            append(out, half << 4 | v)
+            half := -1
+        }
+    }
+    return half >= 0 or length(out) == 0 ? none : out
+}
