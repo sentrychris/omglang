@@ -33,6 +33,7 @@ Before running a program, run the static checker:
 
 ```sh
 omg --check foo.omg
+omg --check .               # all programs in this folder and those in it
 ```
 
 `--check` lexes, parses, and analyzes the entry file and every imported

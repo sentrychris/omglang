@@ -97,7 +97,7 @@ omg --build foo.omg foo   # Build a standalone executable
 | Mode      | What happens                              | Output         | When to use            |
 | --------- | ----------------------------------------- | -------------- | ---------------------- |
 | `omg -e 'emit 2 ** 10'` | Evaluate an inline snippet          | runs           | quick one-liners       |
-| `omg --check foo.omg` | Static-check names, module calls and kinds of values (no run) | diagnostics | catch typos and wrong types before running |
+| `omg --check foo.omg` | Static-check names, module calls and kinds of values (no run); several files, or all in a folder | diagnostics | catch typos and wrong types before running |
 | `omg --fmt [--check] foo.omg` | Format source files, or all in a folder; `-` formats stdin (`--check` exits 1 on diff) | formatted `.omg` | keep code tidy / CI |
 | `omg --doc list.sort_on` | Say what a builtin, a keyword, a module or a proc does | text | when you do not know a name or what it takes |
 | `omg --test [path...]` | Run the procs `test_*` of `*_test.omg` files | pass/fail summary | run tests |
@@ -185,7 +185,7 @@ emit {msg: "hello", sha256: digest[:16]} |> json.pretty(2)
 omg -e 'emit [x ** 2 for x in 1..=5]'
 
 # Check without running (fields, kinds of values, numbers of arguments)
-omg --check foo.omg
+omg --check foo.omg        # or a folder: omg --check .
 
 # Format source files (add --check to verify without modifying)
 omg --fmt foo.omg

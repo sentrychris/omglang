@@ -14,7 +14,7 @@
 #   omg --fmt [--check] <file.omg | folder>...  Format OMG source files
 #   omg --test [--only TEXT] [--all] [path...]   Run the tests in *_test.omg files
 #   omg --compile <in.omg> <out.omgb>  Compile to bytecode (no run)
-#   omg --check <file.omg>             Static-check without running
+#   omg --check <file.omg | folder>... Static-check without running
 #   omg --build <in.omg> [<out>]       Build a native executable
 #       [--target linux-x64 | linux-arm64 | macos-arm64 | macos-x64 | windows-x64 | windows-arm64 | c]
 #       [--debug | --steps] [--window | --raw]
@@ -207,6 +207,13 @@ proc compile_diagnostic(err: String): Bool | String {
 # of `file` where the caller has it, which may be in no file at all, or
 # none.
 proc compile_guarded(step: Proc, file: String, text: String?): List {
+    alloc [result, why] := compile_or_why(step, file, text)
+    if why != "" { exit_with_error(why) }
+    return result
+}
+
+# The same as [what it gives, ""], or as [none, why it cannot be compiled].
+proc compile_or_why(step: Proc, file: String, text: String?): List {
     alloc result := false
     alloc failure := ""
     cc.compile_reset()
@@ -216,14 +223,14 @@ proc compile_guarded(step: Proc, file: String, text: String?): List {
         failure := "" + err
     }
     if failure == "" {
-        return result
+        return [result, ""]
     }
     alloc clean := compile_diagnostic(failure)
     if clean != false {
-        exit_with_error(dg.explain(clean, file, text))
+        return [none, dg.explain(clean, file, text)]
     }
     cc.compile_reset()
-    return step()
+    return [step(), ""]
 }
 
 # === Files that the command line names ====================================
@@ -603,33 +610,91 @@ proc compile_only(in_path: String, out_path: String) {
 
 # === --check (compile + static name/arity check, no run) =================
 
-proc check_only(in_path: String) {
-    if ends_with(in_path, ".omg") == false {
-        exit_with_error("--check: expected .omg, got '" + in_path + "'")
-    }
+# What is wrong with the program that begins with this file, and what else there is to say:
+# [mistakes, notes].
+proc check_program(in_path: String): [[String]] {
     source_text(in_path)
+    alloc main := absolute_normalised(in_path)
     proc step() {
-        alloc diags := cc.check_file(absolute_normalised(in_path)) + dg.misspelt_kinds()
+        alloc diags := cc.check_file(main) + dg.misspelt_kinds()
         # Types only make sense when every name does.
         return length(diags) > 0 ? diags : flow.check_all(cc.checked_units())
     }
-    alloc diags := compile_guarded(step, in_path, none)
-    # No mistakes, so they go where a program writes, and the exit code is that of the rest.
-    alloc main := absolute_normalised(in_path)
-    for line in outdated.notes(main) + idle.notes(cc.checked_units(), main, diags) { emit line }
-    if length(diags) > 0 {
-        alloc out := ""
-        alloc i := 0
-        alloc n := length(diags)
-        loop i < n {
-            if i > 0 {
-                out := out + "\n"
-            }
-            out := out + diags[i]
-            i := i + 1
-        }
-        exit_with_error(out)
+    alloc [diags, why] := compile_or_why(step, in_path, none)
+    if why != "" { return [[why], []] }
+    return [diags, outdated.notes(main) + idle.notes(cc.checked_units(), main, diags)]
+}
+
+# `omg --check trip.omg` or `omg --check .`: a folder means all programs in it. What a file
+# imports is looked at with it, so a file that another one of these has imported is not begun
+# with again, and whatever there is to say is said once.
+proc check_files(argv: [String]) {
+    alloc files := []
+    alloc named := {}
+    for name in argv {
+        if starts_with(name, "--") { exit_with_error("omg --check: unknown option '" + name + "'") }
+        if is_dir(name) {
+            alloc before := length(files)
+            fmt_files_in(name, files)
+            if length(files) == before { exit_with_error("omg --check: no program in '" + name + "'") }
+        } elif ends_with(name, ".omg") {
+            append(files, name)
+            named[name] := true
+        } else { exit_with_error("--check: expected .omg, got '" + name + "'") }
     }
+    if length(files) == 0 { exit_with_error("usage: omg --check <file.omg | folder>...") }
+    alloc done := {}
+    alloc said := {}
+    alloc failed := false
+    alloc raw := 0
+    for file in programs_first(files) {
+        if has_key(done, absolute_normalised(file)) { continue }
+        alloc [mistakes, notes] := check_program(file)
+        if file not in named and is_in_raw_mode(mistakes) {
+            raw += 1
+            continue
+        }
+        if length(mistakes) == 0 { for unit in cc.checked_units() { done[unit[0]] := true } }
+        # No mistakes, so they go where a program writes, and the exit code is that of the rest.
+        for line in notes { if line not in said { emit line } }
+        for line in mistakes { if line not in said { to_error_output(line) } }
+        for line in notes + mistakes { said[line] := true }
+        failed := failed or length(mistakes) > 0
+    }
+    if raw > 0 { to_error_output(f"omg --check: left out {raw} {raw == 1 ? "file" : "files"} in raw mode") }
+    if failed { exit(1) }
+}
+
+# Is what is missing there one of the builtins that only raw mode has?
+proc is_in_raw_mode(mistakes: [String]): Bool {
+    alloc before := ": undefined function '"
+    for line in mistakes {
+        alloc at := str_find(line, before)
+        if at >= 0 and has_key(words.raw_ops(), line[at + length(before):length(line) - 1]) { return true }
+    }
+    return false
+}
+
+# These files, first those that no other one of them imports.
+proc programs_first(files: [String]): [String] {
+    if length(files) < 2 { return files }
+    alloc imported := {}
+    for file in files {
+        for line in format.split_lines(source_text(file)) {
+            alloc parts := doc.split(line, "\"")
+            if length(parts) > 2 and str_find(parts[0], "import ") >= 0 and str_find(parts[0], "#") < 0 {
+                imported[cc.cc_resolve_import_path(parts[1], absolute_normalised(file))] := true
+            }
+        }
+    }
+    proc is_imported(file) { return has_key(imported, absolute_normalised(file)) }
+    return [file for file in files if not is_imported(file)] + [file for file in files if is_imported(file)]
+}
+
+proc to_error_output(line: String) {
+    alloc h := file_open("/dev/stderr", "a")
+    file_write(h, line + "\n")
+    file_close(h)
 }
 
 # === --emit-c / --emit-js / --build =======================================
@@ -1553,7 +1618,7 @@ proc fmt_files_in(dir: String, out: [String]) {
     for name in disasm_sort_names(or_say("read", dir, proc() { return read_dir(dir) })) {
         alloc full := test_join_path(dir, name)
         if is_dir(full) {
-            if not test_skip_dir(name) { fmt_files_in(full, out) }
+            if not test_skip_dir(dir, name) { fmt_files_in(full, out) }
         } elif ends_with(name, ".omg") { append(out, full) }
     }
 }
@@ -1571,9 +1636,7 @@ proc fmt_files(argv: [String]) {
     alloc failed := false
     proc fails(why: String) {
         failed := true
-        alloc h := file_open("/dev/stderr", "a")
-        file_write(h, why + "\n")
-        file_close(h)
+        to_error_output(why)
     }
     if names[0] == "-" {
         alloc text := stdin_read()
@@ -1679,17 +1742,10 @@ proc run_covered(given: [String]) {
 
 # === --test (built-in test runner) =======================================
 
-proc test_skip_dir(name: String): Bool {
-    if length(name) == 0 {
-        return true
-    }
-    if name[0] == "." {
-        return true
-    }
-    if name == "node_modules" or name == "target" or name == "build" or name == "__pycache__" {
-        return true
-    }
-    return false
+# Is the folder `name` in `dir` none of a project's own? `packages` beside omg.toml has those of others.
+proc test_skip_dir(dir: String, name: String): Bool {
+    return name == "" or name[0] == "." or name in ["node_modules", "target", "build", "__pycache__"] or
+        name == "packages" and file_exists(test_join_path(dir, "omg.toml"))
 }
 
 proc test_join_path(dir, name: String): String {
@@ -1716,7 +1772,7 @@ proc test_discover_dir(dir, out: List) {
         alloc name := sorted[i]
         alloc full := test_join_path(dir, name)
         if is_dir(full) {
-            if test_skip_dir(name) == false {
+            if test_skip_dir(dir, name) == false {
                 test_discover_dir(full, out)
             }
         } elif ends_with(name, "_test.omg") {
@@ -2030,7 +2086,7 @@ proc usage() {
     emit "      [--cover]                       and say which statements no test ran. The"
     emit "                                      options of --cover may follow"
     emit "  omg --compile <in.omg> <out.omgb>   Compile to bytecode (no run)"
-    emit "  omg --check <file.omg>              Static-check without running"
+    emit "  omg --check <file | dir>...         Static-check without running"
     emit "  omg --build <in.omg> [<out>]        Build a native executable"
     emit "      [--target <t>]                  for linux-x64, linux-arm64,"
     emit "                                      macos-arm64, macos-x64,"
@@ -2167,10 +2223,7 @@ if cmd == "-h" or cmd == "--help" {
     not_over_source("--compile", args[2], args[3])
     compile_only(args[2], args[3])
 } elif cmd == "--check" {
-    if length(args) < 3 {
-        exit_with_error("usage: omg --check <file.omg>")
-    }
-    check_only(args[2])
+    check_files(args_tail(2))
 } elif cmd == "--build" {
     # --target may come anywhere after --build; the rest are the paths.
     alloc paths := []

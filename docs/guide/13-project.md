@@ -246,8 +246,8 @@ Try 'trip pay --help'.
 ## Before you call it done
 
 ```console
-$ omg --check trip.omg
-$ omg --fmt --check trip.omg costs.omg costs_test.omg
+$ omg --check .
+$ omg --fmt --check .
 $ omg --test --cover .
 ...
 ---
@@ -255,8 +255,8 @@ $ omg --test --cover .
 ...
 ```
 
-`--check` finds mistakes without running anything, in all files that `trip.omg` imports. It says
-nothing if it finds none, and so does `--fmt --check` if all files are tidy. If you keep the project
+`--check` finds mistakes without running anything, in all files of the folder; `omg --check trip.omg` looks at
+`trip.omg` and what it imports. It says nothing if it finds none, and so does `--fmt --check` if all files are tidy. If you keep the project
 on GitHub, its Actions can run these three after every push.
 
 ## Give it away

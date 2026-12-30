@@ -151,7 +151,7 @@ source map of the bytecode.
 | `omg <script.omg>`             | Compile to machine code in memory and run it. |
 | `omg <script.omgb>`            | The same from bytecode. |
 | `omg --vm <script>`            | Run either of them on the VM. |
-| `omg --check <file.omg>`       | Check names, kinds of values and numbers of arguments without running. |
+| `omg --check <file.omg \| folder>...` | Check names, kinds of values and numbers of arguments without running. |
 | `omg --compile <in> <out>`     | Compile, write the bytecode to a file. |
 | `omg --disasm <file>`          | Compile if needed, print the instructions. |
 | `omg --build <in> [<out>]`     | Compile, then hand the bytecode to a back end, which writes an executable. The VM is not involved. |

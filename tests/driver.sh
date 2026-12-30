@@ -1166,6 +1166,40 @@ assert_eq "--check names them too when a kind is worked out, but none that a tex
     "line 4: nothing raises 'ValueEror': did you mean 'ValueError'?" \
     "$(printf '%s\n' "$chk_kinds_out" | sed 's/^File "[^"]*", //')"
 
+# Several files, and folders: each program in them, and what it imports with it. What there is to say is
+# said once, and a file that cannot be read as a program does not stop the rest.
+mkdir -p "$TMPDIR_TEST/chk-all/parts" "$TMPDIR_TEST/chk-all/packages" "$TMPDIR_TEST/chk-none"
+(cd "$TMPDIR_TEST/chk-all" || exit
+    printf 'import "parts/area.omg" as area\nemit area.of("a", 1)\n' > a.omg
+    printf 'import "parts/area.omg" as area\nemit area.of(2, 1) + gone\n' > b.omg
+    printf 'proc of(w: Int, h: Int): Int { return w * h }\nproc side(x) { x }\n' > parts/area.omg
+    printf 'emit 1 +\n' > parts/bad.omg
+    printf 'emit missing\n' > packages/other.omg
+    printf '[package]\nname = "all"\n' > omg.toml)
+chk_all() { (cd "$TMPDIR_TEST/chk-all" && "$OMG_NATIVE" --check "$@" 2>&1; echo "exit code $?") | tr -d '\r' | sed 's/^File ".*[/\\]\([a-z]*\.omg\)", line /\1 /; s/^\(SyntaxError: .*\) in .*[/\\]\([a-z]*\.omg\)$/\1 in \2/'; }
+chk_all_said="area.omg 2: a value alone does nothing: 'return' gives it back, 'emit' shows it
+a.omg 2: argument 1 of of() must be Int, not String
+b.omg 2: undefined identifier 'gone'
+SyntaxError: Unexpected token 'newline' on line 1 in bad.omg
+  1:9 | emit 1 +
+      |         ^"
+assert_eq "--check FOLDER" "$chk_all_said
+exit code 1" "$(chk_all .)"
+assert_eq "--check of the folder with the packages of others" "other.omg 1: undefined identifier 'missing'
+exit code 1" "$(chk_all packages)"
+assert_eq "--check of several files says it once" "$(printf '%s\n' "$chk_all_said" | head -n 3)
+exit code 1" "$(chk_all parts/area.omg a.omg b.omg)"
+assert_eq "--check of what is right, with something to say" "area.omg 2: a value alone does nothing: 'return' gives it back, 'emit' shows it
+exit code 0" "$(chk_all parts/area.omg)"
+printf 'emit __peek8(1)\n' > "$TMPDIR_TEST/chk-none/raw.omg"
+assert_eq "--check of a folder leaves out what is in raw mode" "omg --check: left out 1 file in raw mode
+exit code 0" "$(chk_all ../chk-none)"
+assert_eq "but not of the file" "raw.omg 1: undefined function '__peek8'
+exit code 1" "$(chk_all ../chk-none/raw.omg)"
+rm "$TMPDIR_TEST/chk-none/raw.omg"
+assert_eq "--check of a folder with no program" "omg --check: no program in '../chk-none'
+exit code 1" "$(chk_all ../chk-none)"
+
 # === omg -e / --eval =====================================================
 section "Driver: omg -e / --eval"
 
