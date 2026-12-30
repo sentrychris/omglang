@@ -22,7 +22,7 @@ which=$(sha256sum "$omg" | cut -c1-16)
 "$omg" --build tests/fuzz/fuzz.omg "$work/fuzz" > /dev/null || exit 2
 
 while [ "$(date +%s)" -lt "$end" ]; do
-    for kind in "--cases 12" "--loops 8" "--sure 6" "--fields 6" "--typed 3" "--coroutines 4" "--cases 12 --with operators,generators,keys" "--coroutines 4 --with generators"; do
+    for kind in "--cases 12" "--loops 8" "--sure 6" "--fields 6" "--typed 3" "--coroutines 4" "--cases 12 --with operators,generators,keys,names" "--imports 5" "--small 6" "--coroutines 4 --with generators"; do
         # One that nobody had yet: ms since 1970. 40 programs take more than 40 of them.
         seed=$(($(date +%s%N) / 1000000))
         # shellcheck disable=SC2086
