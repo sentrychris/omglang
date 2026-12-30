@@ -7,6 +7,7 @@
 
 import "std/files" as files
 import "std/test" as test
+import "std/tls/der" as der
 import "std/tls/identity" as identity
 import "std/tls/pem" as pem
 import "std/tls/reasons" as reasons
@@ -115,6 +116,56 @@ t.eq([stapled.staple == files.read_bytes(HERE + "good.der"), length(stapled.chai
 t.eq(identity.Identity(HERE + "server.pem", none, {staple: HERE + "revoked.der"}).staple, none, "one that says it was revoked is not")
 t.eq(identity.Identity(HERE + "server.pem", none, {staple: HERE + "server.pem"}).staple, none, "nor what is none")
 has(proc() { identity.Identity(HERE + "server.pem", none, {staple: at("nothing.der")}) }, "ValueError: tls: staple: the file '", "no such answer")
+
+# --- certificates that are not written by the rules (X.690, RFC 5280)
+
+# The parts of what is signed in the certificate `one`: version, serial number, method, issuer, dates, subject, key,
+# and behind them the extensions.
+alloc made := pem.all(one.cert, "CERTIFICATE")[0]
+alloc outer := der.listed(made, 0, length(made))
+proc cut(b, all) { return [b[e[3]:e[2]] for e in all] }
+alloc fields := cut(made, der.elements(made, outer[0][1], outer[0][2]))
+alloc [_, method, signature] := cut(made, outer)
+# Is there a certificate in it when the field `i` is `with`?
+proc reads(i: Int, with) {
+    alloc all := fields[:]
+    if i >= 0 { all[i] := with }
+    return x509.parse(der.sequence([der.sequence(all), method, signature]))
+}
+proc raw(tag, body) { return der.element(tag, to_bytes(body)) }
+alloc [cn, dates, key] := [der.sequence([der.oid_of("2.5.4.3"), der.text("a")]), der.elements(fields[4], 2, length(fields[4])), fields[6]]
+proc extension(id, body) { return der.sequence([der.oid_of(id), der.octets(body)]) }
+proc extended(all) { return der.element(0xA3, der.sequence(all)) }
+t.check(reads(-1, none) != none, "as it was made")
+for [label, i, with, good] in [
+    ["a serial number", 1, raw(2, [5]), true], ["one below zero", 1, raw(2, [128]), true], ["with a zero too many", 1, raw(2, [0, 5]), false], ["none", 1, raw(2, []), false],
+    ["a serial number that is a text", 1, raw(4, [5]), false],
+    ["a name", 3, der.sequence([der.set(cn)]), true], ["one that is a set", 3, der.set(der.set(cn)), false], ["parts that are no sets", 3, der.sequence([cn]), false],
+    ["an empty part", 3, der.sequence([der.set([])]), false], ["a part with three things in it", 3, der.sequence([der.set(der.sequence([der.oid_of("2.5.4.3"), der.text("a"), der.text("b")]))]), false],
+    ["a kind that has no end", 3, der.sequence([der.set(der.sequence([raw(6, [85, 4, 131]), der.text("a")]))]), false],
+    ["three dates", 4, der.sequence([der.time(0), der.time(0), der.time(0)]), false], ["one date", 4, der.sequence([der.time(0)]), false],
+    ["two numbers of old times, and the extensions", 7, raw(0x81, [0, 1]) + raw(0x82, [0, 1]) + fields[7], true], ["the other way round", 7, raw(0x82, [0, 1]) + raw(0x81, [0, 1]) + fields[7], false],
+    ["extensions twice", 7, fields[7] + fields[7], false], ["something else in front of them", 7, raw(5, []) + fields[7], false], ["something else behind them", 7, fields[7] + raw(0x84, []), false],
+    ["two lists of extensions", 7, der.element(0xA3, der.sequence([extension("2.5.29.37", der.sequence([der.oid_of(x509.SERVERS)]))]) + der.sequence([])), false]
+] { t.eq(reads(i, with) != none, good, label) }
+
+alloc YES := raw(1, [255])
+for [label, ext, good] in [
+    ["an extension that is unknown", der.sequence([der.oid_of("1.2.3"), der.octets([])]), true], ["one that has to be known", der.sequence([der.oid_of("1.2.3"), YES, der.octets([])]), true],
+    ["yes written as 1", der.sequence([der.oid_of("1.2.3"), raw(1, [1]), der.octets([])]), false], ["four things in it", der.sequence([der.oid_of("1.2.3"), YES, YES, der.octets([])]), false],
+    ["what it says is a text", der.sequence([der.oid_of("1.2.3"), der.text("a")]), false],
+    ["an authority", extension("2.5.29.19", der.sequence([YES, raw(2, [3])])), true], ["with something behind it", extension("2.5.29.19", der.sequence([YES]) + raw(5, [])), false],
+    ["with something else in it", extension("2.5.29.19", der.sequence([YES, raw(2, [3]), raw(5, [])])), false], ["to a depth below zero", extension("2.5.29.19", der.sequence([YES, raw(2, [255])])), false],
+    ["a use", extension("2.5.29.15", der.bits(to_bytes([128]), 7)), true], ["with bits that are not in use", extension("2.5.29.15", der.bits(to_bytes([129]), 7)), false],
+    ["a name of a server", extension("2.5.29.17", der.sequence([raw(0x82, [97])])), true], ["one that is no ASCII", extension("2.5.29.17", der.sequence([raw(0x82, [195, 164])])), false],
+    ["an address of five bytes", extension("2.5.29.17", der.sequence([raw(0x87, [1, 2, 3, 4, 5])])), false],
+    ["a limit to names", extension("2.5.29.30", der.sequence([der.element(0xA1, der.sequence([raw(0x82, string_bytes("a.b"))]))])), true],
+    ["a limit of a kind that there is not", extension("2.5.29.30", der.sequence([der.element(0xA1, der.sequence([raw(0x14, string_bytes("a.b"))]))])), false],
+    ["a limit that is no name", extension("2.5.29.30", der.sequence([der.element(0xA1, der.sequence([raw(0x82, string_bytes("a.b "))]))])), false],
+    ["what is forbidden twice", extension("2.5.29.30", der.sequence([der.element(0xA1, der.sequence([raw(0x82, string_bytes("a.b"))])), der.element(0xA1, der.sequence([raw(0x82, string_bytes("a.b"))]))])), false]
+] { t.eq(reads(7, extended([ext])) != none, good, label) }
+t.eq([reads(7, extended([der.sequence([der.oid_of("1.2.3"), critical, der.octets([])])])).unknown for critical in [YES, raw(1, [0])]], [true, false], "what has to be known")
+t.eq([der.oid(to_bytes(b), 0, length(b)) for b in [[42, 3], [83, 1], [136, 55, 3]]], ["1.2.3", "2.3.1", "2.999.3"], "numbers of kinds")
 
 # --- names
 

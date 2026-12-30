@@ -99,7 +99,8 @@ proc hash_name(id: String): String {
 # [kind, hash] of the signature method (an "algorithm identifier") in
 # element t, both "" for one that is not accepted.
 proc method_at(b, t: [Int]): [String] {
-    alloc parts := der.elements(b, t[1], t[2])
+    alloc parts := der.inside(b, t, 0x30)
+    if length(parts) < 1 or length(parts) > 2 or parts[0][0] != 0x06 { der.broken() }
     alloc method := sig_method(der.oid(b, parts[0][1], parts[0][2]))
     if method == none {
         return ["", ""]
@@ -121,16 +122,17 @@ proc method_at(b, t: [Int]): [String] {
 proc name_text(b, from: Int, to: Int): String {
     alloc best := ""
     for set in der.elements(b, from, to) {
-        for pair in der.elements(b, set[1], set[2]) {
-            alloc kv := der.elements(b, pair[1], pair[2])
-            if length(kv) >= 2 {
-                alloc id := der.oid(b, kv[0][1], kv[0][2])
-                if id == "2.5.4.3" or (id == "2.5.4.10" and best == "") {
-                    try {
-                        best := bytes_to_string(b[kv[1][1]:kv[1][2]])
-                    } except e {
-                        best := ""
-                    }
+        alloc pairs := der.inside(b, set, 0x31)
+        if length(pairs) == 0 { der.broken() }
+        for pair in pairs {
+            alloc kv := der.inside(b, pair, 0x30)
+            if length(kv) != 2 or kv[0][0] != 0x06 { der.broken() }
+            alloc id := der.oid(b, kv[0][1], kv[0][2])
+            if id == "2.5.4.3" or (id == "2.5.4.10" and best == "") {
+                try {
+                    best := bytes_to_string(b[kv[1][1]:kv[1][2]])
+                } except e {
+                    best := ""
                 }
             }
         }
@@ -138,31 +140,46 @@ proc name_text(b, from: Int, to: Int): String {
     return best
 }
 
+# The tags of a name, by its kind: something else, a mail address, a server, X.400, a person or an organisation,
+# EDI, an address of the web, the number of a computer, an identifier (RFC 5280, 4.2.1.6).
+alloc _KINDS_OF_NAMES := [0xA0, 0x81, 0x82, 0xA3, 0xA4, 0xA5, 0x86, 0x87, 0x88]
+
 # The names an authority may vouch for: {allowed, forbidden}, each a
 # list of [the kind of name, the top of the tree of names it stands for],
 # and how many bytes it took to say so.
 proc name_limits(b, from: Int, to: Int): Dict {
     alloc out := {allowed: [], forbidden: [], size: to - from}
-    alloc nc := der.tlv(b, from, to)
-    for part in der.elements(b, nc[1], nc[2]) {
-        if part[0] != 0xA0 and part[0] != 0xA1 {
+    alloc last := 0
+    for part in der.listed(b, from, to) {
+        # what is allowed comes first, and each of the two once
+        if part[0] != 0xA0 and part[0] != 0xA1 or part[0] <= last {
             der.broken()
         }
+        last := part[0]
         alloc trees := der.elements(b, part[1], part[2])
         if length(trees) == 0 {
             # must not pass for no limit
             raise("ValueError", "a limit that says nothing")
         }
         for tree in trees {
-            alloc t := der.elements(b, tree[1], tree[2])
+            alloc t := der.inside(b, tree, 0x30)
+            # a kind that there is not must not pass for one that nobody has
+            if length(t) == 0 or not (t[0][0] in _KINDS_OF_NAMES) {
+                der.broken()
+            }
             # there may be a smallest depth, which has to be 0, and no
             # largest one
-            if length(t) > 2 or (length(t) == 2 and b[t[1][3]:t[1][2]] != to_bytes([0x80, 1, 0])) {
+            if length(t) > 2 or (length(t) == 2 and b[t[1][3]:t[1][2]] != [0x80, 1, 0]) {
                 der.broken()
             }
             alloc top := [t[0][0], b[t[0][1]:t[0][2]]]
             if top[0] == 0x82 {
                 top[1] := lower(bytes_to_string(top[1]))
+                # What no server can be called would limit nothing.
+                alloc name := _begins(top[1], ".") ? top[1][1:] : top[1]
+                if name != "" and (_begins(name, "*") or not is_dns_name(name)) {
+                    der.broken()
+                }
             } elif top[0] == 0x87 and length(top[1]) != 8 and length(top[1]) != 32 {
                 der.broken()
             }
@@ -197,9 +214,8 @@ proc web_names(b, from: Int, to: Int): [String] {
 proc list_addresses(b, from: Int, to: Int): List {
     alloc out := []
     alloc all := true
-    alloc points := der.tlv(b, from, to)
-    for point in der.elements(b, points[1], points[2]) {
-        alloc parts := der.elements(b, point[1], point[2])
+    for point in der.listed(b, from, to) {
+        alloc parts := der.inside(b, point, 0x30)
         alloc names := []
         if length(parts) == 1 and parts[0][0] == 0xA0 {
             alloc name := der.tlv(b, parts[0][1], parts[0][2])
@@ -233,12 +249,7 @@ proc _whole_bytes(b, t: [Int]): [Int] {
 # ca and path_len; lists (of revoked ones), must_staple, serial, old (no version 3), and unknown: it
 # sets a condition that is not known here.
 proc _parsed(b): Dict? {
-    alloc n := length(b)
-    alloc top := der.tlv(b, 0, n)
-    if top == none or top[0] != 0x30 or top[2] != n {
-        return none
-    }
-    alloc parts := der.elements(b, top[1], top[2])
+    alloc parts := der.listed(b, 0, length(b))
     if length(parts) != 3 or parts[0][0] != 0x30 or parts[2][0] != 0x03 {
         return none
     }
@@ -259,10 +270,14 @@ proc _parsed(b): Dict? {
     c.old := true
     if f[0][0] == 0xA0 {
         i := 1
-        alloc version := der.tlv(b, f[0][1], f[0][2])
-        c.old := der.small(b, version[1], version[2]) != 2
+        alloc version := der.whole(b, der.single(b, f[0][1], f[0][2], 0x02))
+        if version != [0] and version != [1] and version != [2] { der.broken() }
+        c.old := version != [2]
     }
     # serial, signature method, issuer, validity, subject, key
+    for k, tag in [0x02, 0x30, 0x30, 0x30, 0x30, 0x30] { if f[i + k][0] != tag { der.broken() } }
+    # (some old ones have a serial number below zero)
+    if f[i][2] == f[i][1] or f[i][2] - f[i][1] > 1 and (b[f[i][1]] == 0 and b[f[i][1] + 1] < 128 or b[f[i][1]] == 255 and b[f[i][1] + 1] >= 128) { der.broken() }
     if b[f[i + 1][3]:f[i + 1][2]] != b[parts[1][3]:parts[1][2]] {
         raise("ValueError", "the part that is signed names another method")
     }
@@ -271,18 +286,20 @@ proc _parsed(b): Dict? {
     alloc dates := der.elements(b, f[i + 3][1], f[i + 3][2])
     alloc subject := f[i + 4]
     alloc spki := der.elements(b, f[i + 5][1], f[i + 5][2])
+    if length(dates) != 2 or length(spki) != 2 { der.broken() }
     c.issuer := b[issuer[3]:issuer[2]]
     c.subject := b[subject[3]:subject[2]]
     c.issuer_text := name_text(b, issuer[1], issuer[2])
     c.subject_text := name_text(b, subject[1], subject[2])
     c.not_before := der.time_of(b, dates[0])
     c.not_after := der.time_of(b, dates[1])
-    alloc kalg := der.elements(b, spki[0][1], spki[0][2])
+    alloc kalg := der.inside(b, spki[0], 0x30)
+    if length(kalg) < 1 or length(kalg) > 2 or kalg[0][0] != 0x06 { der.broken() }
     c.key_alg := der.oid(b, kalg[0][1], kalg[0][2])
     c.key := _whole_bytes(b, spki[1])
     if c.key_alg == "1.2.840.113549.1.1.1" or c.key_alg == "1.2.840.113549.1.1.10" {
-        alloc kt := der.tlv(c.key, 0, length(c.key))
-        alloc ne := der.elements(c.key, kt[1], kt[2])
+        alloc ne := der.listed(c.key, 0, length(c.key))
+        if length(ne) != 2 { der.broken() }
         if c.key_alg != "1.2.840.113549.1.1.1" {
             # for RSA-PSS and nothing else, perhaps with only one hash
             alloc hash := length(kalg) > 1 ? method_at(b, spki[0])[1] : "any"
@@ -308,44 +325,52 @@ proc _parsed(b): Dict? {
         }
     }
     i += 6
+    # Two numbers for names that are used again, which nobody has, and the extensions: each once at most.
+    alloc before := 0
     loop i < length(f) {
-        if f[i][0] == 0xA3 {
+        alloc tag := f[i][0]
+        if tag != 0x81 and tag != 0x82 and tag != 0xA3 or tag <= before { der.broken() }
+        before := tag
+        if tag == 0xA3 {
             if c.old {
                 raise("ValueError", "extensions, and a version without them")
             }
-            alloc seq := der.tlv(b, f[i][1], f[i][2])
             alloc seen := {}
-            for ext in der.elements(b, seq[1], seq[2]) {
-                alloc e := der.elements(b, ext[1], ext[2])
+            for ext in der.listed(b, f[i][1], f[i][2]) {
+                # what it is, perhaps whether it must be known, and what it says
+                alloc e := der.inside(b, ext, 0x30)
+                if length(e) != 2 and length(e) != 3 or e[0][0] != 0x06 or e[length(e) - 1][0] != 0x04 { der.broken() }
                 alloc id := der.oid(b, e[0][1], e[0][2])
                 if has_key(seen, id) {
                     raise("ValueError", "the same extension twice")
                 }
                 seen[id] := true
                 alloc v := e[length(e) - 1]
-                alloc critical := length(e) > 2 and b[e[1][1]] != 0
+                alloc critical := length(e) > 2 and der.yes(b, e[1])
                 if id == "2.5.29.19" {
                     c.basic := true
-                    alloc bc := der.tlv(b, v[1], v[2])
-                    for item in der.elements(b, bc[1], bc[2]) {
-                        if item[0] == 1 {
-                            c.ca := b[item[1]] != 0
-                        } elif item[0] == 2 {
-                            c.path_len := der.small(b, item[1], item[2])
-                        }
+                    alloc bc := der.listed(b, v[1], v[2])
+                    if length(bc) > 0 and bc[0][0] == 0x01 { c.ca := der.yes(b, list_pop(bc, 0)) }
+                    if length(bc) > 0 {
+                        alloc most := der.whole(b, list_pop(bc, 0))
+                        c.path_len := length(most) > 2 ? 65535 : der.small(most, 0, length(most))
                     }
+                    if length(bc) > 0 { der.broken() }
                 } elif id == "2.5.29.15" {
                     c.usage := 0
-                    alloc ku := der.tlv(b, v[1], v[2])
+                    alloc ku := der.single(b, v[1], v[2], 0x03)
+                    # in front stands how many bits at the end are not used, and those are zero
+                    if ku[2] == ku[1] or b[ku[1]] > 7 or b[ku[1]] > 0 and (ku[2] - ku[1] < 2 or (b[ku[2] - 1] & ((1 << b[ku[1]]) - 1)) != 0) { der.broken() }
                     if ku[2] - ku[1] >= 2 {
                         c.usage := b[ku[1] + 1]
                     }
                 } elif id == "2.5.29.17" {
-                    alloc san := der.tlv(b, v[1], v[2])
-                    for nm in der.elements(b, san[1], san[2]) {
+                    for nm in der.listed(b, v[1], v[2]) {
                         if nm[0] == 0x82 {
+                            for k in nm[1]..nm[2] { if b[k] >= 128 { der.broken() } }
                             append(c.names, lower(bytes_to_string(b[nm[1]:nm[2]])))
                         } elif nm[0] == 0x87 {
+                            if nm[2] - nm[1] != 4 and nm[2] - nm[1] != 16 { der.broken() }
                             append(c.ips, b[nm[1]:nm[2]])
                         } elif nm[0] == 0xA4 {
                             append(c.dirs, b[nm[1]:nm[2]])
@@ -354,9 +379,9 @@ proc _parsed(b): Dict? {
                         }
                     }
                 } elif id == "2.5.29.37" {
-                    alloc eku := der.tlv(b, v[1], v[2])
                     alloc ids := []
-                    for item2 in der.elements(b, eku[1], eku[2]) {
+                    for item2 in der.listed(b, v[1], v[2]) {
+                        if item2[0] != 0x06 { der.broken() }
                         append(ids, der.oid(b, item2[1], item2[2]))
                     }
                     c.eku := ids
@@ -371,8 +396,7 @@ proc _parsed(b): Dict? {
                 } elif id == "1.3.6.1.5.5.7.1.24" {
                     # what a server with this certificate has to do in TLS:
                     # 5 is to send along proof that it was not revoked
-                    alloc features := der.tlv(b, v[1], v[2])
-                    for feature in der.elements(b, features[1], features[2]) {
+                    for feature in der.listed(b, v[1], v[2]) {
                         if der.small(b, feature[1], feature[2]) == 5 {
                             c.must_staple := true
                         } elif critical {
