@@ -814,6 +814,22 @@ Connections over which both sides send messages at any time, as web pages have t
 - [`websocket.handshake(request: Dict, options: Dict := {}): Dict`](websocket.md#handshake): Says whether a request may become a WebSocket, and what to answer: the server's side of the beginning without a connection, for servers that read requests themselves.
 - [`websocket.accept(c, request: Dict? := none, options: Dict := {}): Socket`](websocket.md#accept): The server's side: makes a WebSocket of a connection that came.
 
+## std/mail
+
+Mails, written and read (RFC 5322 and MIME). [More](mail.md)
+
+- [`mail.stringify(m: Dict, options := {}): String`](mail.md#stringify): A mail as it travels: ASCII only, with lines that end in CR LF.
+- [`mail.recipients(m: Dict): [String]`](mail.md#recipients): The addresses of all who get a mail, from `to`, `cc` and `bcc`, each once.
+- [`mail.parse(b: List | String): Dict`](mail.md#parse): What is in a mail: the fields above.
+- [`mail.tree(b: List | String): Part`](mail.md#tree): A mail as it is built, for programs to which `parse` does not tell enough: the outermost part, with the others in it.
+- [`mail.Part(p: Dict)`](mail.md#part): One part of a mail: a text, a file, or a box with other parts.
+- [`header(name: String): String`](mail.md#partheader): The first header of this name in plain letters, or `""`.
+- [`bytes(): Bytes`](mail.md#partbytes): What is in it, unpacked.
+- [`text(): String`](mail.md#parttext): The same as a text, by the character set that the mail names.
+- [`mail.address(text: String): Dict`](mail.md#address): One person that a program or a user has written, as `{name, address}`.
+- [`mail.is_address(text: String): Bool`](mail.md#is_address): Is this an address, without a name, to which a mail can go?
+- [`mail.addresses(text: String): [Dict]`](mail.md#addresses): The people of a list as mails have it, with commas between them.
+
 ## std/tls
 
 Connections that nobody on the way can read or change (TLS 1.3 and 1.2). [More](tls.md)
