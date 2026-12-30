@@ -103,6 +103,37 @@ emit length(last)
 OMG
     "$OMG_NATIVE" --build "$TMPDIR_TEST/mem_limit.omg" "$MEM_W/one/limit" >/dev/null 2>&1
     assert_eq "one of 100 million bytes after some of 40 million" 100000000 "$( (ulimit -v 140000; "$MEM_W/one/limit") 2>&1)"
+
+    # The machine code lets go of small values itself, which the runtime above does not do.
+    # Three million of each: if one block of any of them were lost, that is over the limit.
+    section "What small values had is used again"
+    cat > "$TMPDIR_TEST/mem_again.omg" <<'OMG'
+class Pair { proc init(a, b) { self.a := a self.b := b } }
+proc made(way, i) {
+    match way {
+        case "texts" { return "text " + i }
+        case "lists" { return [i, i] }
+        case "dicts" { return {a: i, b: i} }
+        case "objects" { return Pair(i, i) }
+        case "empty" { return [[], {}] }
+        case "nested" { return [["t" + i], {k: "u" + i}, Pair("v" + i, [i])] }
+        case "keys" {
+            alloc d := {}
+            d["k" + i] := i
+            return d
+        }
+    }
+}
+alloc sum := 0
+for i in 0..3000000 { sum += length(made(args[1], i)) > 0 ? 1 : 0 }
+emit sum
+OMG
+    "$OMG_NATIVE" --build "$TMPDIR_TEST/mem_again.omg" "$MEM_W/one/again" >/dev/null 2>&1
+    mem_again() { (ulimit -v 100000; "$MEM_W/one/again" "$1") 2>&1 | sed "s/^/$1 /"; }
+    export -f mem_again
+    assert_eq "texts, lists, dicts, objects, and what lies in them" \
+        "$(printf '%s 3000000\n' dicts empty keys lists nested objects texts)" \
+        "$(printf '%s\n' texts lists dicts objects empty nested keys | xargs -P "${OMG_TEST_JOBS:-4}" -I{} bash -c 'mem_again {}' | sort)"
 fi
 
 section "The compiler looks after its memory"

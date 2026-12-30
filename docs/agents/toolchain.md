@@ -751,10 +751,10 @@ bytes, for one of the targets with machine code (`MACHINES` in omg.omg).
   pieces of their size: `rt_quick()` says up to which size, `rt_take()` and
   `rt_give()` do it. The memory tests set `rt_quick()` to 0, so that all of it
   goes through the checked `rt_alloc()`.
-- **Objects are made by code written by hand, too** ([ADR 132](../adr/0132-objects-without-the-runtime.md)):
-  `.object` and `.add` in `gen_lookup`. They know what a node, an entry and the lists of
-  free blocks look like, as `rt_dict_build` and `rt_store_attr_at` do. The memory tests turn
-  them off with `rt_made_by_hand`. `a.x := v` notes at its place what `.add` needs;
+- **Objects are made and small values let go of by code written by hand, too** ([ADR 132](../adr/0132-objects-without-the-runtime.md)):
+  `.object`, `.add` and `.free` in `gen_lookup`. They know what a node, an entry and the lists of
+  free blocks look like, as `rt_dict_build`, `rt_store_attr_at` and `rt_destroy` do. The memory tests turn
+  them off with `rt_made_by_hand` and `rt_by_hand`. `a.x := v` notes at its place what `.add` needs;
   its value has to be somewhere else than in R8 to R11.
 - `BUILTIN name` calls the runtime proc `bi_<name>` (or
   `bi_<name>_<argc>`), found by name: nothing per builtin lives here.
