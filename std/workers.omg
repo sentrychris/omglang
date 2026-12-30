@@ -400,6 +400,7 @@ alloc _found := none                    # the same, with `port`, of what was han
 alloc _former := -1                     # the version before, or -1
 alloc _leaves := false                  # is this a copy that is to take no more work?
 alloc _told := -1                       # where a copy says that it is ready, -1 when it has
+alloc _all_ready := none                # a promise: given when it may begin
 
 # The listening socket for this address, as `tcp_listen(host, port)` gives it. When somebody has handed one to this
 # program, it is that one: its former version (`renew` of `copies`), or systemd, which opens the sockets of a service
@@ -508,7 +509,8 @@ proc copies(work: Proc | Dict, n: Int? := none, options: Dict := {}) {
 proc leaving(): Bool { return _leaves }
 
 # Says that this copy can answer. A new version of a server (`renew`) does the work when each of its copies has
-# said so; until then the former one does it, so that nobody waits for a copy that still opens a database or fills a cache.
+# said so, and this waits until then; meanwhile the former one does it, so that no visitor waits for a copy that still opens a
+# database or fills a cache.
 #
 # `tasks.serve` says it by itself as it begins with a socket from `listen`. A program that accepts connections in another way
 # calls this just before. One that has no socket from `listen` need not: its copies count as ready at once. Not in a copy, or
@@ -523,7 +525,10 @@ proc leaving(): Bool { return _leaves }
 proc ready() {
     alloc to := _told
     _told := -1
-    if to >= 0 { tcp_write(to, "+") }
+    if to < 0 { return none }
+    tcp_write(to, "+")
+    _all_ready.result()
+    return none
 }
 append(tasks._at_serve, proc(listener) {
     if _told >= 0 { for own in _open { if own.socket == listener { ready() } } }
@@ -585,7 +590,9 @@ class _Server {
         return length(self.versions) > 0 or self.again > 0 and self.last < 0 and not self.leaves
     }
 
-    # The former version is told when everybody here can answer, not sooner.
+    proc may_begin(one) { if one.socket >= 0 { try { tcp_write(one.socket, "g") } except _: NetError { } } }
+
+    # The former version is told when everybody here can answer, and nobody here begins sooner: this version may be given up yet.
     proc see_if_ready(ms) {
         alloc late := length(_open) == 0 ? [] : [one.number for one in self.all if not one.ready]
         if length(late) > 0 {
@@ -595,6 +602,7 @@ class _Server {
             if self.renew != none { tasks._say(what) }
         }
         self.ready := true
+        for one in self.all { if one.ready { self.may_begin(one) } }
         if _former >= 0 { self.tell_former(list_join([f"uses {one.name}\n" for one in _open], "") + "ready\n") }
         return none
     }
@@ -682,6 +690,7 @@ class _Server {
             if one.said[:1] == "+" {
                 one.ready := true
                 one.said := one.said[1:]
+                if self.ready or _former < 0 { self.may_begin(one) }
             }
             return none
         }
@@ -718,14 +727,20 @@ class _Server {
         if pid == 0 {
             _is_copy := true
             _told := pair[1]
+            _all_ready := tasks.Promise()
             tasks._apart(proc() {
                 alloc said := "r"
                 try {
                     for h in [pair[0], _former] + [other.socket for other in self.all + self.versions] { if h >= 0 { tcp_close(h) } }
                     tasks.group(proc(g) {
-                        # When there is nothing more to read, this is to end, or the program has. A "d": it is to leave.
+                        # When there is nothing more to read, this is to end, or the program has. A "g": it may begin,
+                        # and a "d": it is to leave.
                         g.start(proc() {
-                            loop _read_some(pair[1]) != "" {
+                            loop true {
+                                alloc said := _read_some(pair[1])
+                                if said == "" { break }
+                                _all_ready.give(true)
+                                if "d" not in said { continue }
                                 _leaves := true
                                 for own in _open { try { tcp_close(own.socket) } except _: ValueError { } }
                             }
