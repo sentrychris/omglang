@@ -16,7 +16,8 @@
 #     [2] registers how many
 #     [3] params    how many arguments land in registers 0..n-1
 #     [4] flags     those of the parser, + 512 keeps its arguments,
-#                   + 1024 is a script
+#                   + 1024 is a script, + 2048 a generator that yields once when
+#                   its parameters are worked out
 #     [5] name
 #     [6] lines     pc, line, pc, line ...
 #     [7] source    the name of the file
@@ -245,6 +246,7 @@ alloc OP_DDONE := 140
 alloc OP_ACLOSE := 141
 alloc OP_SETCELL := 142
 alloc OP_WITHIN := 143
+alloc OP_INITFN := 144
 
 alloc BINOPS := {
     "+": 10, "-": 25, "*": 26, "/": 32, "%": 33, "**": 66,
@@ -276,6 +278,7 @@ alloc IS_SCRIPT := false
 alloc FN_SCOPE := 0            # the index in SC of its outermost scope
 alloc CTRL := []               # what a break, continue or return has to get out of
 alloc NCTRL := 0
+alloc RESULT := -1             # the register for the value of eval()'s last statement, or -1
 alloc RRET := -1               # the register a return value waits in while finally blocks run
 alloc OPTS := false            # the jumps of the ?. chain being compiled
 alloc SRC := ""
@@ -1126,6 +1129,9 @@ proc this_value() {
     return emit1(DERIVED ? OP_THISD : OP_THIS)
 }
 
+# A function or a class that has no name of its own?
+proc nameless(n) { return (n[0] == N_FUNC or n[0] == N_CLASS) and n[1] == "" }
+
 proc expr_named(n, name) {
     name := said(name)
     if n[0] == N_FUNC and n[1] == "" {
@@ -1564,7 +1570,12 @@ proc object_expr(n) {
             if kind == 0 {
                 expr(p[2])
                 home_of(p[2], 1)
-                emit1(OP_INITEL)
+                # (a function without a name gets that of the key)
+                if nameless(p[2]) {
+                    emit2(OP_INITFN, 0)
+                } else {
+                    emit1(OP_INITEL)
+                }
             } else {
                 emit2(OP_CLOSURE, kany(function(p[2], "")))
                 home_of(p[2], 1)
@@ -2003,7 +2014,10 @@ proc expr(n) {
         } else {
             expr_named(n[3], n[1] == false ? "" : n[1])
         }
-        return n[1] == false ? emit1(OP_FIELDEL) : emit2(OP_FIELD, kstr(key_of(n[1])))
+        if n[1] == false {
+            return n[3] != false and nameless(n[3]) ? emit2(OP_INITFN, 1) : emit1(OP_FIELDEL)
+        }
+        return emit2(OP_FIELD, kstr(key_of(n[1])))
     }
     if k == N_META {
         return emit2(OP_GETCELL, kcell("import.meta", META))
@@ -2376,7 +2390,10 @@ proc try_statement(s) {
         emit3(OP_SETRI, rt, 1)
         patch(to_fin)
         patch_all(fin[3])
+        alloc kept := RESULT
+        RESULT := -1                   # finally has no say in the value
         block(s[4][1], s[4][2], -1)
+        RESULT := kept
         emit3(OP_ENDFIN, rt, rv)
     }
     return true
@@ -2454,7 +2471,18 @@ proc statement(s, labels) {
     alloc k := s[0]
     mark(line_of(s))
     if k == S_EXPR {
-        return expr_drop(s[1])
+        if RESULT < 0 {
+            return expr_drop(s[1])
+        }
+        expr(s[1])
+        emit2(OP_SETR, RESULT)
+        return emit1(OP_POP)
+    }
+    if RESULT >= 0 and (k >= S_IF and k <= S_DOWHILE or k == S_TRY or k == S_SWITCH or k == S_WITH) {
+        # what does nothing has the value undefined
+        emit1(OP_UNDEF)
+        emit2(OP_SETR, RESULT)
+        emit1(OP_POP)
     }
     if k == S_VAR {
         return var_statement(s)
@@ -2622,7 +2650,9 @@ proc function(n, name) {
     alloc flags := n[4]
     alloc outer_nsc := NSC
     alloc outer_first := FIRST
+    alloc outer_result := RESULT
     FIRST := false
+    RESULT := -1
     save_state()
     IS_ENV := n[5]
     FN_SCOPE := NSC
@@ -2666,6 +2696,15 @@ proc function(n, name) {
         }
         i := i + 1
     }
+    alloc names := SC[si][0]
+    if n[6] and (flags & 1) == 0 and has_key(names, "arguments") == false {
+        # (what stands behind the "=" of a parameter may ask for it)
+        declare_in("arguments", si)
+        emit1(OP_ARGUMENTS)
+        store("arguments")
+        emit1(OP_POP)
+        flags := flags | 512
+    }
     i := 0
     loop i < np {
         alloc p3 := params[i]
@@ -2680,15 +2719,13 @@ proc function(n, name) {
         store_to(rest, true)
         flags := flags | 512
     }
-    alloc names := SC[si][0]
-    alloc own_name := false
-    if n[6] and (flags & 1) == 0 and has_key(names, "arguments") == false {
-        declare_in("arguments", si)
-        emit1(OP_ARGUMENTS)
-        store("arguments")
-        emit1(OP_POP)
-        flags := flags | 512
+    if (flags & 2) != 0 and (declared < np or rest != false or length([1 for p in params if p[0] != N_ID]) > 0) {
+        # A generator begins with next(), but its parameters are worked out before
+        emit1(OP_UNDEF)
+        emit1(OP_YIELD)
+        flags := flags | 2048
     }
+    alloc own_name := false
     alloc vars := collect_vars(body, [], true)
     if (flags & 128) != 0 and n[1] != "" and not has_key(names, n[1]) and not (n[1] in vars) and not (n[1] in lexicals(body)) {
         # a function expression can call itself by its name, unless that is
@@ -2716,6 +2753,7 @@ proc function(n, name) {
     alloc t := [CODE, KS, NREG, np, flags, name, LINES, SRC, declared, NAMES, KEY, [TEXT, n[8], n[9]]]
     restore_state()
     FIRST := outer_first
+    RESULT := outer_result
     return t
 }
 
@@ -2788,7 +2826,7 @@ proc script_lexicals(body, vars, source) {
 }
 
 # The template of a whole script. With want_value, the script returns
-# the value of its last statement when that is an expression (eval).
+# the value of its last statement (eval).
 proc script(tree, source, want_value) {
     alloc body := tree[0]
     begin(source)
@@ -2814,6 +2852,7 @@ proc script(tree, source, want_value) {
     }
     hoist_functions(body)
     alloc n := length(body)
+    RESULT := want_value and (n == 0 or body[n - 1][0] != S_EXPR) ? new_reg() : -1
     alloc i := 0
     for s in body {
         i := i + 1
@@ -2825,7 +2864,13 @@ proc script(tree, source, want_value) {
             statement(s, [])
         }
     }
-    emit1(OP_RETU)
+    if RESULT >= 0 {
+        emit2(OP_GETR, RESULT)
+        emit1(OP_RET)
+        RESULT := -1
+    } else {
+        emit1(OP_RETU)
+    }
     pop_scope()
     pop_scope()
     alloc flags := 1024
