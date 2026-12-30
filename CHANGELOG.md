@@ -329,6 +329,27 @@ larger changes are listed; the pull requests have the rest.
   programs on Linux, before it is merged; the rest follows right after it
   ([ADR 94](docs/adr/0094-the-language-is-tested-first.md)). A suite that stands still for 15 minutes is ended and
   named. `scripts/try.sh` tries a branch on Windows (also on ARM), Linux on ARM and Macs before there is a pull request.
+- L77. **Texts inside lists, dicts and objects are shown in quotes**, `["a", 1]`, and an empty one can be seen
+  ([ADR 103](docs/adr/0103-texts-in-lists-are-in-quotes.md)).
+- L78. **An object made with a wrong number of values**, `Dog(1, 2)`, is a SyntaxError before the program runs, when it is
+  clear which class it is (ADR 107).
+- **A source file that is not UTF-8 is a SyntaxError** with its line. Its texts had broken letters. Files with a byte order
+  mark or with line ends of Windows are read everywhere.
+- **`"text" |> raise()` in an `except` raises that text.** It raised the error of the `except`.
+- L76. **`omg --fmt` writes the one style of OMG**: spaces, blank lines, long lists and all else, not only the indentation
+  ([ADR 104](docs/adr/0104-one-way-to-write-a-program.md)). Most files change a little the first time, and for a file
+  with a syntax error the command ends with 1.
+- `omg --check` tells when a proc that promises a result can end without a `return`. It took `v.y ?? "x"` for a mistake
+  where only some objects have a field `y`.
+- Hints for `if x return y`, loops as in C, a block in one line, and for what a module of the library does not have.
+- A range with more numbers than there is memory for, `alloc xs := 0..n`, is a SystemError.Limit that can be caught. It
+  took all memory of the computer. A long range that is kept as a list takes about twice as long to make as before.
+- A program that is nested too deeply for the compiler is told with its file and line. Many `? :` behind each other become
+  JavaScript in a moment: 4,000 took 124 s and take 0.26 s.
+- `omg --build prog.omg prog.omg` and its like went over their own source and refuse now. A file that is a link stays one,
+  and what it leads to is written.
+- A field with a type of an object whose class was changed, and a class that stands before the import of its parent, were not
+  always tested.
 
 ## 0.3.1 (2026-12-30)
 
