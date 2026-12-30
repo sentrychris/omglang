@@ -85,6 +85,16 @@ mac_shows() {
         assert_eq "$name.omg does what it says ($MAC_TARGET)" "$(cat "tests/macos/$name.expected")" \
             "$(cat "$MAC_D/said"; echo "=="; cat "$MAC_D/shown" 2>/dev/null)"
     done
+    if mac_build tests/macos/sharp.omg "$MAC_D/sharp" > "$MAC_W/log" 2>&1; then
+        rm -f "$MAC_D/shown"
+        MACHRUN_SCALE=2 MACHRUN_EVENTS=tests/macos/sharp.events MACHRUN_LOG="$MAC_D/shown" mac "$MAC_D/sharp" > "$MAC_D/said" 2>&1
+        assert_eq "sharp.omg does what it says ($MAC_TARGET)" "$(cat tests/macos/sharp.expected)" \
+            "$(cat "$MAC_D/said"; echo "=="; cat "$MAC_D/shown" 2>/dev/null)"
+        assert_contains "the scale of no screen is an error ($MAC_TARGET)" "SystemError: window_scale: " \
+            "$(MACHRUN_NO_SCREEN=1 mac "$MAC_D/sharp" 2>&1)"
+    else
+        fail "sharp.omg builds for $MAC_TARGET" "$(cat "$MAC_W/log")"
+    fi
     assert_contains "no screen is an error ($MAC_TARGET)" "SystemError: window_open: " \
         "$(MACHRUN_NO_SCREEN=1 mac "$MAC_D/window" 2>&1)"
     assert_contains "nor is a computer without sound something else ($MAC_TARGET)" "SystemError: audio_open: " \

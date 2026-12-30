@@ -2971,6 +2971,7 @@ const _omg_builtins = {
     dns_lookup: omg_dns_lookup,
     interrupted: omg_interrupted,
     window_open: omg_window_open,
+    window_scale: omg_window_scale,
     window_draw: omg_window_draw,
     window_poll: omg_window_poll,
     window_close: omg_window_close,
@@ -3285,8 +3286,11 @@ function omg_interrupted() {
 
 // A window is opened by OMG's own native runtime; a program run as
 // JavaScript has none, and the calls raise.
-function omg_window_open(_title, _w, _h) {
+function omg_window_open(_title, _w, _h, _options) {
     omg_panic('SystemError.Unsupported', 'window_open is not supported in the JS runtime');
+}
+function omg_window_scale() {
+    omg_panic('SystemError.Unsupported', 'window_scale is not supported in the JS runtime');
 }
 function omg_window_draw(_win, _pixels, _w) {
     omg_panic('SystemError.Unsupported', 'window_draw is not supported in the JS runtime');
@@ -3463,7 +3467,7 @@ const _omg_builtins_spare = new Map([
     ['binary', 1], ['bytes_to_value', 1], ['co_make', 1], ['co_run', 1], ['co_value', 1], ['file_info', 1], ['file_open', 1], ['file_read', 1],
     ['file_set_times', 1], ['fork', 1], ['list_pop', 1], ['process_limit', 2], ['process_nice', 1],
     ['signal_action', 1], ['str_find', 1], ['tcp_connect', 1], ['tcp_write', 1],
-    ['terminal_group', 1], ['terminal_settings', 1], ['umask', 1], ['value_to_bytes', 1]
+    ['terminal_group', 1], ['terminal_settings', 1], ['umask', 1], ['value_to_bytes', 1], ['window_open', 1]
 ]);
 
 // === Procs and calls ======================================================

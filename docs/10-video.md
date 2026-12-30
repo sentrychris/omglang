@@ -47,6 +47,8 @@ five that give it sound, then the video tools built on them.
 | Builtin | What it does |
 | ------- | ------------ |
 | `window_open(title, width, height)` | Open a window whose inside is `width` x `height` pixels. Returns a handle. |
+| `window_open(title, width, height, {sharp: true})` | The same in the pixels of the screen: see [below](#sharp-on-every-screen). |
+| `window_scale()` | How many of those make one pixel of ordinary size, side by side: `1.0`, `1.25`, `1.5`, `2.0`. |
 | `window_draw(win, pixels, width)` | Show a picture: a list with one int per pixel, or a byte list with four bytes for each: blue, green, red and one that means nothing. |
 | `window_poll(win)` | The next thing that happened to the window, or `false`. Never waits. |
 | `window_title(win, title)` | Give the window a new title. |
@@ -113,6 +115,7 @@ and otherwise one of:
 | `["up", x, y, button, held]` | It came up again. |
 | `["wheel", x, y, turn, held]` | The wheel turned: 1 for a notch away from the user, -1 for one towards. |
 | `["resize", width, height]` | The window has a new size. The picture has already been fitted to it. |
+| `["scale", s]` | Only for a sharp window: what `window_scale` says is `s` where the window is now. |
 | `["close"]` | The user closed the window. It is gone: stop drawing. |
 
 Keys that print are named by their character: `"a"`, `"A"` with Shift,
@@ -187,8 +190,29 @@ Linux: `DISPLAY` is not set, or no X server answers there; on macOS: the program
 was started by a service or over ssh, and nobody is at the screen).
 
 On a Mac the Command key counts as Ctrl, and Ctrl with a click is the right button, as
-people expect of it there. A picture has one pixel for each point of the screen, so on a
-Retina screen each of them is four small ones.
+people expect of it there. On a Retina screen each pixel of a picture is four small ones, unless the window is
+[sharp](#sharp-on-every-screen).
+
+### Sharp on every screen
+
+The screens of many notebooks have more pixels than are
+needed to read, and the system is set to 125, 150 or 200 %. There Windows and macOS enlarge the windows of a program
+that says nothing about it: they have the right size, but one pixel of the picture is several of the screen, and letters
+look blurred or coarse. A program that wants all the pixels says so, and draws that many times larger:
+
+```omg
+alloc scale := window_scale()
+alloc win := window_open("Sharp", int(400 * scale), int(300 * scale), {sharp: true})
+```
+
+Everything about such a window is in the pixels of the screen: its size, the places of the pointer, and the picture, which
+is not enlarged when it is as large as the window. When the user moves it to another screen or changes the setting,
+`window_poll` tells `["scale", s]`. The window keeps the size that it has for the eye, so
+mostly a `["resize", width, height]` comes right after it, and that is when to draw the picture again. `std/ui` does all of this by itself.
+
+On Linux `window_scale` is what the desktop tells its programs (`Xft.dpi`, a setting that all desktops write), and nothing
+is enlarged there, also not a window without `sharp`. Windows before Windows 10 1607 cannot do it for one window
+alone: `window_scale` is 1.0 there and all windows are enlarged.
 
 ## How the window gets on the screen
 
