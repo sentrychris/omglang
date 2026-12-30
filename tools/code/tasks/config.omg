@@ -1,0 +1,256 @@
+;;;omg
+
+# tools/code/tasks/config.omg
+#
+# What tasks.json says, as tasks with everything filled in. One task is a dict:
+#
+#   key, label, type ("shell", "process", or that of a provider), source ("folder", "user", "found"), folder ("" for none), file, define (as written)
+#   command: {text | quoted, args: [text or {value, quoting}], cwd, env, shell: {executable, args, quoting} or none} or none when it only depends on others
+#   group: "" | "build" | "test" | "clean" | "none", usual: it is the default one of its group (or a pattern for files)
+#   show: {echo, reveal, problems, focus, panel, says_reuse, clear, close, group}
+#   matchers: as written, or none when nothing was said; at: its place in the list of the file; background, needs: [label or {type, ...}], in_turn, again: {reevaluate, limit, policy, on}
+#   detail, hide, icon: {id, color}, asks_on_close, inputs
+#
+# Version 0.1.0 is not read; VS Code itself does no more than to offer to change it.
+
+import "std/json" as json
+import "std/path" as path
+import "std/str" as str
+import "../base/jsonc.omg" as jsonc
+import "../base/util.omg" as util
+import "variables.omg" as variables
+
+alloc FILE := ".vscode/tasks.json"
+alloc GROUPS := ["build", "test", "clean", "none"]
+
+proc is_text(v): Bool { return type_of(v) == 4 }
+proc is_dict(v): Bool { return type_of(v) == 6 }
+proc is_list(v): Bool { return type_of(v) == 5 }
+proc flag(d, name: String, usual: Bool): Bool {
+    alloc v := d[name] ?? none
+    return v == true or v == false ? v : usual
+}
+
+alloc kept := {}                       # file -> {stamp, value, errors}
+# The value of a file with comments: {value: dict or none, errors: [text]}. Read again only when it has changed.
+proc read_file_of(file: String): Dict {
+    alloc info := file_info(file, true)
+    if info == none { return {value: none, errors: []} }
+    alloc stamp := [info.size, info.mtime]
+    alloc was := kept[file] ?? none
+    if was != none and was.stamp == stamp { return was }
+    alloc out := {stamp: stamp, value: none, errors: []}
+    try {
+        alloc r := jsonc.read(read_file(file))
+        out.value := is_dict(r.value) ? r.value : none
+        for e in r.errors { append(out.errors, e.says) }
+    } except e2 { append(out.errors, "" + e2) }
+    kept[file] := out
+    return out
+}
+
+# All tasks that a file describes. tell(text) is called with what is wrong in it.
+proc of_file(file: String, folder: String, source: String, tell: Proc): List {
+    alloc r := read_file_of(file)
+    for e in r.errors { tell(f"{file}: {e}") }
+    if r.value == none { return [] }
+    return of_value(r.value, folder, source, file, tell)
+}
+proc of_value(value: Dict, folder: String, source: String, file: String, tell: Proc): List {
+    if is_text(value.version ?? none) and value.version[:2] == "0." {
+        tell(f"{file} is for a version of tasks that is no longer read. Write \"version\": \"2.0.0\".")
+        return []
+    }
+    alloc common := variables.for_system(value)
+    alloc out := []
+    alloc inputs := is_list(value.inputs ?? none) ? value.inputs : []
+    for at, raw in is_list(value.tasks ?? none) ? value.tasks : [] {
+        if not is_dict(raw) { continue }
+        alloc t := of_dict(raw, common, folder, source, file, tell)
+        if t == none { continue }
+        t.inputs := inputs
+        t.at := at
+        append(out, t)
+    }
+    # an old way to write it: one command for the whole file
+    if length(out) == 0 and has_key(common, "command") and not is_list(value.tasks ?? none) {
+        alloc one := of_dict({label: is_text(common.command) ? common.command : "task", **common}, {}, folder, source, file, tell)
+        if one != none {
+            one.inputs := inputs
+            if one.group == "" { one.group := "build" }
+            append(out, one)
+        }
+    }
+    # of two with one name the last counts
+    alloc by := {}
+    for t2 in out { by[t2.key] := t2 }
+    return [v for _, v in by]
+}
+
+# common: what stands beside "tasks" and counts for all of them.
+proc of_dict(raw: Dict, common: Dict, folder: String, source: String, file: String, tell: Proc) {
+    alloc d := variables.for_system(raw)
+    alloc t := d["type"] ?? none
+    # without a type it is a process in version 2.0.0 of VS Code, or a shell when the file says so
+    if not is_text(t) { t := flag(common, "isShellCommand", false) or flag(d, "isShellCommand", false) ? "shell" : (is_text(common["type"] ?? none) ? common["type"] : "process") }
+    alloc own := t in ["shell", "process"]
+    alloc command := none
+    if has_key(d, "command") or own and has_key(common, "command") {
+        command := command_of(d, common, t, tell)
+        if command == none { return none }
+    }
+    alloc label := is_text(d.label ?? none) ? d.label : (is_text(d.taskName ?? none) ? d.taskName : "")
+    if label == "" and own {
+        if command == none {
+            tell(f"{file}: a task without a \"label\" cannot be run: {str.trim(json.stringify(raw))[:120]}")
+            return none
+        }
+        label := name_of(command)
+    }
+    alloc needs := needs_of(d.dependsOn ?? none)
+    if own and command == none and length(needs) == 0 {
+        tell(f"{file}: the task '{label}' has neither a \"command\" nor a \"dependsOn\", so there is nothing to run.")
+        return none
+    }
+    alloc g := group_of(d.group ?? common.group ?? none)
+    alloc run := {**(is_dict(common.runOptions ?? none) ? common.runOptions : {}), **(is_dict(d.runOptions ?? none) ? d.runOptions : {})}
+    return {
+        key: f"{source}|{folder}|{label == "" ? json.stringify(raw) : label}", label: label, "type": t, source: source, folder: folder, file: file, define: raw, command: command,
+        group: g[0], usual: g[1], show: show_of(d.presentation ?? d.terminal ?? {}, common.presentation ?? common.terminal ?? {}, d, common),
+        matchers: has_key(d, "problemMatcher") ? d.problemMatcher ?? [] : (own ? common.problemMatcher ?? none : none), background: flag(d, "isBackground", flag(d, "isWatching", flag(common, "isBackground", false))),
+        needs: needs, in_turn: (d.dependsOrder ?? "") == "sequence",
+        again: {reevaluate: flag(run, "reevaluateOnRerun", true), limit: type_of(run.instanceLimit ?? none) == 2 and run.instanceLimit > 0 ? run.instanceLimit : 1, policy: is_text(run.instancePolicy ?? none) ? run.instancePolicy : "prompt", on: run.runOn ?? "default"},
+        detail: is_text(d.detail ?? none) ? d.detail : "", hide: flag(d, "hide", false), icon: is_dict(d.icon ?? none) ? {id: d.icon.id ?? "", color: d.icon.color ?? ""} : none,
+        asks_on_close: flag(d, "promptOnClose", not flag(d, "isBackground", false)), inputs: []
+    }
+}
+proc name_of(command: Dict): String {
+    alloc words := [is_dict(a) ? a.value : a for a in command.args]
+    return str.join([is_dict(command.text) ? command.text.value : command.text, *words], " ")
+}
+# "x", "x" in quotes of one's own, or none.
+proc word_of(v) {
+    if is_text(v) { return v }
+    if type_of(v) == 2 { return "" + v }
+    if is_list(v) { return str.join([x for x in v if is_text(x)], " ") }
+    if is_dict(v) {
+        alloc text := word_of(v.value ?? none)
+        if text == none or is_dict(text) { return none }
+        return {value: text, quoting: v.quoting ?? "strong"}
+    }
+    return none
+}
+proc command_of(d: Dict, common: Dict, t: String, tell: Proc) {
+    alloc own := has_key(d, "command")
+    alloc text := word_of(own ? d.command : common.command)
+    if text == none {
+        tell("A \"command\" has to be a text.")
+        return none
+    }
+    alloc args := []
+    # arguments that count for all tasks come first when the command does, too
+    alloc lists := own ? [d.args ?? none] : [common.args ?? none, d.args ?? none]
+    for list in lists {
+        for a in is_list(list) ? list : [] {
+            alloc w := word_of(a)
+            # empty ones are left out, in quotes too, as in VS Code
+            if w == none { tell("An argument in \"args\" has to be a text.") } elif (is_dict(w) ? w.value : w) != "" { append(args, w) }
+        }
+    }
+    alloc options := {**(is_dict(common.options ?? none) ? common.options : {}), **(is_dict(d.options ?? none) ? d.options : {})}
+    alloc env := {}
+    for each in [common.options ?? none, d.options ?? none] { if is_dict(each) and is_dict(each.env ?? none) { for k, v in each.env { env[k] := v == none ? none : "" + v } } }
+    alloc shell := is_dict(options.shell ?? none) ? options.shell : none
+    return {text: text, args: args, cwd: is_text(options.cwd ?? none) ? options.cwd : "", env: env, shell: t == "shell" and shell != none ? {executable: shell.executable ?? "", args: is_list(shell.args ?? none) ? shell.args : none, quoting: shell.quoting ?? none} : none, plain: t == "process"}
+}
+proc needs_of(v): List {
+    if is_text(v) or is_dict(v) { return [v] }
+    return is_list(v) ? [x for x in v if is_text(x) or is_dict(x)] : []
+}
+# -> [group, whether it is the one that the keys run]
+proc group_of(v): List {
+    if is_text(v) { return [v in GROUPS ? v : "", false] }
+    if is_dict(v) and is_text(v.kind ?? none) and v.kind in GROUPS { return [v.kind, is_text(v.isDefault ?? none) or (v.isDefault ?? false) == true ? v.isDefault : false] }
+    return ["", false]
+}
+proc show_of(own, common, d, all): Dict {
+    alloc p := {**(is_dict(common) ? common : {}), **(is_dict(own) ? own : {})}
+    alloc reveal := p.reveal ?? d.showOutput ?? all.showOutput ?? "always"
+    return {
+        echo: flag(p, "echo", flag(d, "echoCommand", true)), reveal: reveal in ["always", "silent", "never"] ? reveal : "always", problems: (p.revealProblems ?? "never") in ["always", "onProblem"] ? p.revealProblems : "never",
+        focus: flag(p, "focus", false), panel: (p.panel ?? "shared") in ["dedicated", "new"] ? p.panel : "shared", says_reuse: flag(p, "showReuseMessage", true), clear: flag(p, "clear", false),
+        close: has_key(p, "close") ? p.close == true : none, group: is_text(p.group ?? none) ? p.group : "", keeps_name: flag(p, "preserveTerminalName", false)
+    }
+}
+
+# A task that was found and not written: how as above, as far as it matters.
+proc found(how: Dict): Dict {
+    alloc t := {
+        source: "found", folder: "", file: "", define: {}, command: none, group: "", usual: false, show: show_of({}, {}, {}, {}), matchers: none, background: false, needs: [], in_turn: false,
+        again: {reevaluate: true, limit: 1, policy: "prompt", on: "default"}, detail: "", hide: false, icon: none, asks_on_close: true, inputs: [], **how
+    }
+    t.key := f"found|{t.folder}|{json.stringify(t.define)}"
+    return t
+}
+
+# --- the line for a shell ---------------------------------------------------------------------------------
+
+# How shells quote: `also` are the letters that get `escape` before them; `passes`: is a letter behind it left alone when it is asked whether a word needs quotes?
+alloc QUOTES := {
+    cmd: {strong: "\"", weak: "", escape: "", also: ""},
+    pwsh: {strong: "'", weak: "\"", escape: "`", also: " \"'(),"},
+    sh: {strong: "'", weak: "\"", escape: "\\", also: " \"',"}
+}
+proc quotes_of(kind: String, own): Dict {
+    alloc q := QUOTES[kind in ["cmd", "pwsh"] ? kind : "sh"]
+    if not is_dict(own) { return q }
+    alloc e := own.escape ?? none
+    return {strong: own.strong ?? "", weak: own.weak ?? "", escape: is_dict(e) ? e.escapeChar ?? "" : (e ?? ""), also: is_dict(e) ? e.charsToEscape ?? " " : " ", passes: is_text(e)}
+}
+proc needs_quotes(text: String, q: Dict): Bool {
+    if length(text) >= 2 and text[0] == text[-1] and text[0] in [q.strong, q.weak] { return false }
+    alloc in_quote := ""
+    alloc i := 0
+    loop i < length(text) {
+        alloc c := text[i]
+        if in_quote != "" { if c == in_quote { in_quote := "" } } elif c == q.escape and (q.passes ?? false) { i += 1 } elif c == q.strong or c == q.weak { in_quote := c } elif c == " " { return true }
+        i += 1
+    }
+    return false
+}
+proc quoted(text: String, how: String, q: Dict): List {
+    if how == "weak" and q.weak != "" { return [q.weak + text + q.weak, true] }
+    if how == "escape" and q.escape != "" {
+        alloc out := ""
+        for c in text { out += (str_find(q.also, c) >= 0 ? q.escape : "") + c }
+        return [out, true]
+    }
+    if how == "strong" and q.strong != "" { return [q.strong + text + q.strong, true] }
+    return [text, false]
+}
+# command: as above with its variables filled in; `before` is its text without that.
+proc line_of(command: Dict, before, kind: String): String {
+    alloc q := quotes_of(kind, command.shell == none ? none : command.shell.quoting)
+    proc one(w) { return is_dict(w) ? quoted(w.value, w.quoting, q) : (needs_quotes(w, q) ? quoted(w, "strong", q) : [w, false]) }
+    # one text without arguments is a line for the shell as it stands, unless its variables have brought blanks into it
+    if length(command.args) == 0 and is_text(command.text) and (command.text == before or not is_text(before) or needs_quotes(before, q)) { return command.text }
+    alloc first := one(command.text)
+    alloc out := [first[0]]
+    alloc any := false
+    for a in command.args {
+        alloc w := one(a)
+        append(out, w[0])
+        any := any or w[1]
+    }
+    alloc line := str.join(out, " ")
+    if kind == "cmd" and first[1] and any { return "\"" + line + "\"" }
+    return kind == "pwsh" and first[1] ? "& " + line : line
+}
+# The arguments that make a shell run one line and end.
+proc args_for(kind: String): List {
+    match kind {
+        case "cmd" { return ["/d", "/c"] }
+        case "pwsh" { return ["-Command"] }
+        else { return util.MAC ? ["-l", "-c"] : ["-c"] }
+    }
+}

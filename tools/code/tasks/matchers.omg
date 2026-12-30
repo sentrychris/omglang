@@ -1,0 +1,566 @@
+;;;omg
+
+# tools/code/tasks/matchers.omg
+#
+# Problem matchers: they find in what a program writes the places it complains about, as in tasks.json of VS Code. The named ones ($tsc, $gcc, ...)
+# are at the end, and extensions bring more.
+#
+#     alloc all := matchers.Registry(wb)
+#     alloc list := all.read(task.problemMatcher, tell)            # "$tsc", ["$tsc", {...}], {base: "$tsc", ...}
+#     alloc c := matchers.Collector(wb, list, {prefix: proc(text) -> text})
+#     c.line("src/a.c:3:5: error: no such thing")                  # and at the end:
+#     c.done()
+#
+# The rules, also the odd ones, are those of VS Code: of a pattern with several lines each has to match a line in a row; "loop" at the last one takes
+# more lines of its kind; a problem that comes twice is there once; what was there before from the same owner goes when the program has
+# ended, or for one that watches when it begins again.
+
+import "std/path" as path
+import "std/str" as str
+import "../../browser/js/matcher.omg" as matcher
+import "../base/event.omg" as event
+import "../base/uri.omg" as uris
+import "../base/util.omg" as util
+
+alloc FAR := 1 << 30                   # the end of a line, whatever its length
+alloc PARTS := ["file", "message", "code", "severity", "location", "line", "column", "endLine", "endColumn"]
+
+proc is_text(v): Bool { return type_of(v) == 4 }
+proc is_dict(v): Bool { return type_of(v) == 6 }
+proc compiled(source: String, tell: Proc) {
+    try { return matcher.compile(source, "") } except {
+        tell(f"\"{source}\" is not a valid regular expression.")
+        return none
+    }
+}
+
+class Registry {
+    proc init(wb) {
+        self.patterns := {}
+        self.matchers := {}
+        self.on_change := event.Event()
+        for name, p in PATTERNS { self.patterns[name] := self.read_pattern(type_of(p) == 5 ? p : {**p, whole: true}, proc(text) { }) }
+        for m in MATCHERS { self.add(m) }
+        self.own := {**self.matchers}
+        self.own_patterns := {**self.patterns}
+        if wb != none {
+            wb.extensions.point("problemPatterns", proc(list) {
+                self.patterns := {**self.own_patterns}
+                for each in list {
+                    alloc p := each.value
+                    if is_dict(p) and is_text(p.name ?? none) { self.patterns[p.name] := self.read_pattern(p.patterns ?? p, proc(text) { }) }
+                }
+                self.take(wb.extensions.of("problemMatchers"))
+            })
+            wb.extensions.point("problemMatchers", proc(list) { self.take(list) })
+        }
+    }
+    proc take(list: List) {
+        self.matchers := {**self.own}
+        for each in list { if is_dict(each.value) and is_text(each.value.name ?? none) { self.add(each.value) } }
+        return self.on_change.fire(none)
+    }
+    proc add(spec: Dict) {
+        alloc m := self.read_one(spec, proc(text) { })
+        if m == none { return none }
+        # several with one name are looked for side by side
+        self.matchers[spec.name] := has_key(spec, "more") and has_key(self.matchers, spec.name) ? [*self.matchers[spec.name], m] : [m]
+        return none
+    }
+    # Those to choose from: [{name, label}, ...], by their labels.
+    proc names(): List {
+        alloc out := []
+        for name, list in self.matchers { if not list[0].deprecated { append(out, {name: "$" + name, label: list[0].label}) } }
+        return out
+    }
+    # What is written in a task: a name, a matcher, or a list of both. tell(text) is called with what is wrong.
+    proc read(spec, tell: Proc): List {
+        alloc out := []
+        for each in type_of(spec) == 5 ? spec : [spec] {
+            if each == none { continue }
+            if is_text(each) {
+                if each == "" { continue }
+                if each[0] != "$" { tell(f"The problem matcher \"{each}\" has to begin with \"$\".") } elif not has_key(self.matchers, each[1:]) { tell(f"There is no problem matcher \"{each}\".") } else {
+                    for m in self.matchers[each[1:]] { append(out, m) }
+                }
+            } elif is_dict(each) {
+                alloc m2 := self.read_one(each, tell)
+                if m2 != none { append(out, m2) }
+            }
+        }
+        return out
+    }
+    proc read_one(spec: Dict, tell: Proc) {
+        alloc owner := is_text(spec.owner ?? none) ? spec.owner : none
+        alloc source := is_text(spec.source ?? none) ? spec.source : none
+        alloc apply := ({alldocuments: "all", opendocuments: "open", closeddocuments: "closed"})[str.to_lower("" + (spec.applyTo ?? ""))] ?? none
+        alloc place := none
+        alloc prefix := none
+        alloc told := spec.fileLocation ?? none
+        alloc kind := str.to_lower("" + (type_of(told) == 5 ? (length(told) > 0 ? told[0] : "") : (told ?? "relative")))
+        if kind in ["relative", "absolute", "autodetect", "search"] {
+            place := kind
+            if type_of(told) == 5 and length(told) > 1 { prefix := told[1] } elif kind in ["relative", "autodetect"] {
+                if type_of(told) == 5 { place := none } else { prefix := "${workspaceFolder}" }
+            } elif kind == "search" { prefix := {include: ["${workspaceFolder}"]} }
+        }
+        alloc pattern := has_key(spec, "pattern") ? self.read_pattern(spec.pattern, tell) : none
+        alloc severity := none
+        if is_text(spec.severity ?? none) {
+            severity := severity_of(spec.severity)
+            if severity == "" {
+                tell(f"\"{spec.severity}\" is no severity: error, warning or info.")
+                severity := "error"
+            }
+        }
+        alloc out := none
+        if is_text(spec.base ?? none) {
+            alloc base := self.matchers[str.trim_prefix(spec.base, "$")] ?? none
+            if base == none { tell(f"There is no problem matcher \"{spec.base}\".") } else {
+                out := {**base[0]}
+                if owner != none { out.owner := owner }
+                if source != none { out.source := source }
+                if told != none and place != none {
+                    out.place := place
+                    out.prefix := prefix
+                }
+                if pattern != none { out.pattern := pattern }
+                if severity != none { out.severity := severity }
+                if apply != none { out.apply := apply }
+            }
+        } elif pattern != none and place != none {
+            out := {name: "", label: "", owner: owner ?? "task." + str.join([f"{b:02x}" for b in random_bytes(6)], ""), source: source ?? "", apply: apply ?? "all", place: place, prefix: prefix, pattern: pattern, severity: severity ?? "", watching: none, deprecated: spec.deprecated ?? false}
+        }
+        if out == none {
+            if pattern == none and not has_key(spec, "base") { tell("A problem matcher needs a \"pattern\" or a \"base\".") }
+            return none
+        }
+        if is_text(spec.name ?? none) {
+            out.name := spec.name
+            out.label := is_text(spec.label ?? none) ? spec.label : spec.name
+        }
+        alloc begins := none
+        alloc ends := none
+        if is_text(spec.watchedTaskBeginsRegExp ?? none) and is_text(spec.watchedTaskEndsRegExp ?? none) {
+            begins := self.read_mark(spec.watchedTaskBeginsRegExp, tell)
+            ends := self.read_mark(spec.watchedTaskEndsRegExp, tell)
+            if begins != none and ends != none { out.watching := {active: false, begins: begins, ends: ends} }
+        } else {
+            alloc w := spec.background ?? spec.watching ?? none
+            if is_dict(w) {
+                begins := self.read_mark(w.beginsPattern ?? none, tell)
+                ends := self.read_mark(w.endsPattern ?? none, tell)
+                if begins != none and ends != none { out.watching := {active: (w.activeOnStart ?? false) == true, begins: begins, ends: ends} } elif begins != none or ends != none { tell("A problem matcher that watches needs both a \"beginsPattern\" and an \"endsPattern\".") }
+            }
+        }
+        return out
+    }
+    proc read_mark(spec, tell) {
+        alloc source := is_dict(spec) ? spec.regexp ?? none : spec
+        if not is_text(source) or source == "" { return none }
+        alloc prog := compiled(source, tell)
+        return prog == none ? none : {prog: prog, file: is_dict(spec) and type_of(spec.file ?? none) == 2 ? spec.file : 1}
+    }
+    # -> [{prog, kind, loop, file, message, ...}, ...], or none
+    proc read_pattern(spec, tell: Proc) {
+        if is_text(spec) {
+            alloc p := self.patterns[str.trim_prefix(spec, "$")] ?? none
+            if p == none { tell(f"There is no problem pattern \"{spec}\".") }
+            return p
+        }
+        alloc list := type_of(spec) == 5 ? spec : [spec]
+        if length(list) == 0 { return none }
+        alloc out := []
+        for i, each in list {
+            if not is_dict(each) or not is_text(each.regexp ?? none) {
+                tell("A problem pattern needs a \"regexp\".")
+                return none
+            }
+            alloc prog := compiled(each.regexp, tell)
+            if prog == none { return none }
+            alloc p2 := {prog: prog, kind: each.kind ?? "", "loop": (each["loop"] ?? false) == true}
+            for name in PARTS {
+                alloc n := each[name] ?? (name == "column" ? each["character"] ?? none : (name == "endColumn" ? each["endCharacter"] ?? none : none))
+                if type_of(n) == 2 { p2[name] := n }
+            }
+            if type_of(spec) != 5 and not (type_of(each) == 6 and (each["whole"] ?? false)) {
+                # what is not said, as VS Code takes it; its own patterns say all that they mean
+                for name2, n2 in has_key(p2, "location") or p2.kind == "file" ? {file: 1, message: 0} : {file: 1, line: 2, column: 3, message: 0} { if not has_key(p2, name2) { p2[name2] := n2 } }
+            }
+            if p2["loop"] and i < length(list) - 1 {
+                tell("Only the last pattern can have \"loop\".")
+                return none
+            }
+            append(out, p2)
+        }
+        if out[0].kind not in ["file", "location"] { out[0].kind := "location" }
+        alloc has := {}
+        for p3 in out { for name3 in PARTS { if has_key(p3, name3) { has[name3] := true } } }
+        if not has_key(has, "file") or not has_key(has, "message") {
+            tell("A problem pattern needs at least \"file\" and \"message\".")
+            return none
+        }
+        if out[0].kind == "location" and not has_key(has, "location") and not has_key(has, "line") {
+            tell("A problem pattern needs \"line\" or \"location\", or \"kind\": \"file\".")
+            return none
+        }
+        return out
+    }
+}
+
+# "error", "warning", "info", or "" for a word that is none.
+proc severity_of(word: String): String {
+    match str.to_lower(word) {
+        case "error" { return "error" }
+        case "warning" { return "warning" }
+        case "warn" { return "warning" }
+        case "info" { return "info" }
+        else { return "" }
+    }
+}
+
+# --- one that reads ----------------------------------------------------------------------------------
+
+class Collector {
+    alloc count := 0                   # problems since the last beginning
+    alloc worst := ""                  # their worst severity
+    # how: {prefix: proc(text) -> with its variables, is_open: proc(uri), state: proc("begins" or "ends")}
+    proc init(wb, list: List, how: Dict) {
+        self.wb := wb
+        self.how := how
+        self.list := list
+        self.buffer := []
+        self.next := none                  # [matcher, data]: its last pattern may match again
+        self.found := {}                   # owner -> uri -> name of the problem -> marker
+        self.told := {}                    # owner -> uri -> how many of them others know
+        self.old := {}                     # owner -> uri -> true: what was there before
+        self.active := {}                  # those that watch and have begun, by their place in the list
+        self.watches := length([m for m in list if m.watching != none]) > 0
+        self.most := 0
+        for m in list { if length(m.pattern) > self.most { self.most := length(m.pattern) } }
+        self.applies := {}
+        for m2 in list { self.applies[m2.owner] := has_key(self.applies, m2.owner) and self.applies[m2.owner] != m2.apply ? "all" : m2.apply }
+        self.begun := false
+        self.now := none                   # [owner, uri] of the last one
+        if not self.watches { for m3 in list { self.remember(m3.owner) } }
+    }
+    # Before anything was read: those that say so count as at work from the start.
+    proc start() {
+        for i, m in self.list {
+            if m.watching != none and m.watching.active and not has_key(self.active, i) {
+                self.active[i] := true
+                self.remember(m.owner)
+                self.tell("begins")
+            }
+        }
+        return none
+    }
+    proc tell(what: String) {
+        alloc fn := self.how.state ?? none
+        return fn == none ? none : fn(what)
+    }
+    # Is something being built now?
+    proc is_active(): Bool { return length(self.active) > 0 }
+    proc remember(owner: String) {
+        if not has_key(self.old, owner) { self.old[owner] := {} }
+        for uri, by in self.wb.markers.by_uri { if has_key(by, owner) { self.old[owner][uri] := true } }
+        return none
+    }
+    proc line(text: String) {
+        if not self.watches and not self.begun {
+            self.begun := true
+            self.tell("begins")
+        }
+        if self.watches and (self.begins(text) or self.ends(text)) { return none }
+        alloc f := self.look(text)
+        if f == none { return none }
+        alloc [m, uri, marker] := f
+        if has_key(self.old, m.owner) and has_key(self.old[m.owner], uri) { dict_delete(self.old[m.owner], uri) }
+        alloc open := (self.how.is_open ?? proc(u) { return false })(uri)
+        if m.apply == "open" and not open or m.apply == "closed" and open { return none }
+        if not has_key(self.found, m.owner) { self.found[m.owner] := {} }
+        if not has_key(self.found[m.owner], uri) { self.found[m.owner][uri] := {} }
+        # of several at one place with one number the first counts, as in VS Code (on Windows the longer one: long lines come there in pieces)
+        alloc key := f"{marker.range} {marker.severity} {marker.code}"
+        alloc was := self.found[m.owner][uri][key] ?? none
+        if was == none or util.WINDOWS and length(was.text) < length(marker.text) { self.found[m.owner][uri][key] := marker }
+        if self.now != [m.owner, uri] {
+            self.deliver()
+            self.now := [m.owner, uri]
+        }
+        return none
+    }
+    proc deliver() { return self.now == none ? none : self.deliver_of(self.now[0], self.now[1]) }
+    proc deliver_of(owner, uri) {
+        alloc list := (self.found[owner] ?? {})[uri] ?? {}
+        if not has_key(self.told, owner) { self.told[owner] := {} }
+        if length(list) == 0 or length(list) == (self.told[owner][uri] ?? 0) { return none }
+        self.told[owner][uri] := length(list)
+        return self.wb.markers.set(owner, uri, [v for _, v in list])
+    }
+    # The program has ended.
+    proc done() {
+        for owner, by in self.found { for uri, _ in by { self.deliver_of(owner, uri) } }
+        for owner2 in dict_keys(self.old) { self.clean(owner2) }
+        self.next := none
+        return none
+    }
+    # What was there before and did not come again.
+    proc clean(owner) {
+        for uri in dict_keys(self.old[owner] ?? {}) {
+            alloc open := (self.how.is_open ?? proc(u) { return false })(uri)
+            alloc a := self.applies[owner] ?? "all"
+            if a == "all" or a == "open" and open or a == "closed" and not open { self.wb.markers.set(owner, uri, []) }
+        }
+        dict_delete(self.old, owner)
+        return none
+    }
+    proc begins(text): Bool {
+        alloc any := false
+        for i, m in self.list {
+            if m.watching == none { continue }
+            alloc r := matcher.search(m.watching.begins.prog, text, 0, false)
+            if r == false or r == none or has_key(self.active, i) { continue }
+            self.active[i] := true
+            any := true
+            self.tell("begins")
+            self.fresh()
+            alloc file := group(text, r, m.watching.begins.file)
+            if file != none and file != "" {
+                if not has_key(self.old, m.owner) { self.old[m.owner] := {} }
+                self.old[m.owner][self.uri_of(m, str.trim(file))] := true
+            } else { self.remember(m.owner) }
+        }
+        return any
+    }
+    proc ends(text): Bool {
+        alloc any := false
+        for i, m in self.list {
+            if m.watching == none { continue }
+            alloc r := matcher.search(m.watching.ends.prog, text, 0, false)
+            if r == false or r == none { continue }
+            if not has_key(self.active, i) { continue }
+            self.deliver()
+            dict_delete(self.active, i)
+            any := true
+            if has_key(self.old, m.owner) { self.clean(m.owner) }
+            self.tell("ends")
+            self.found := {}
+            self.told := {}
+            self.now := none
+        }
+        return any
+    }
+    proc fresh() {
+        self.deliver()
+        self.count := 0
+        self.worst := ""
+        self.found := {}
+        self.told := {}
+        self.now := none
+        return none
+    }
+    # The next line: [matcher, uri, marker] of what it completes, or none.
+    proc look(text: String) {
+        if self.next != none {
+            alloc [m, data] := self.next
+            alloc last := m.pattern[-1]
+            alloc r := matcher.search(last.prog, text, 0, false)
+            if r != false and r != none {
+                alloc d := {**data}
+                fill(d, last, text, r)
+                alloc got := self.made(m, d)
+                if got != none { return got }
+            }
+            self.next := none
+            self.buffer := []
+        }
+        if length(self.buffer) >= self.most { self.buffer := self.buffer[length(self.buffer) - self.most + 1:] }
+        append(self.buffer, text)
+        # the longest that fits comes first
+        for from in 0..length(self.buffer) {
+            for m2 in self.list {
+                if length(m2.pattern) != length(self.buffer) - from { continue }
+                alloc got2 := self.try_at(m2, from)
+                if got2 != none {
+                    self.buffer := []
+                    return got2
+                }
+            }
+        }
+        return none
+    }
+    proc try_at(m, from: Int) {
+        alloc data := {kind: m.pattern[0].kind}
+        alloc before := data
+        for i, p in m.pattern {
+            alloc text := self.buffer[from + i]
+            alloc r := matcher.search(p.prog, text, 0, false)
+            if r == false or r == none { return none }
+            if p["loop"] and i == length(m.pattern) - 1 { before := {**data} }
+            fill(data, p, text, r)
+        }
+        if length(m.pattern) == 1 and data.kind == "location" and not has_key(data, "location") and not has_key(data, "line") and has_key(data, "file") { data.kind := "file" }
+        alloc got := self.made(m, data)
+        if m.pattern[-1]["loop"] and got != none and length(m.pattern) > 1 { self.next := [m, before] }
+        return got
+    }
+    proc made(m, d) {
+        if (d.file ?? "") == "" or (d.message ?? "") == "" { return none }
+        alloc range := place_of(d)
+        if range == none { return none }
+        alloc word := d.severity ?? ""
+        alloc severity := severity_of(word)
+        if severity == "" and word != "" {
+            alloc w := str.to_lower(word)
+            severity := word == "E" ? "error" : (word == "W" ? "warning" : (word == "I" or str.starts_with(w, "hint") or str.starts_with(w, "note") ? "info" : ""))
+        }
+        if severity == "" { severity := m.severity == "" ? "error" : m.severity }
+        self.count += 1
+        if self.worst != "error" and (severity == "error" or self.worst != "warning") { self.worst := severity }
+        return [m, self.uri_of(m, d.file), {range: range, severity: severity, text: d.message, code: d.code ?? "", source: m.source}]
+    }
+    proc uri_of(m, file: String): String {
+        alloc fill_in := self.how.prefix ?? proc(text) { return text }
+        proc at(p) {
+            p := str.replace_all(p, "\\", "/")
+            if util.WINDOWS and length(p) > 1 and p[1] == ":" { return uris.of_path(p) }
+            return uris.of_path(p[:1] == "/" ? p : "/" + p)
+        }
+        match m.place {
+            case "relative" { return at(joined(fill_in(m.prefix), file)) }
+            case "autodetect" {
+                alloc p := joined(fill_in(m.prefix), file)
+                return at(file_exists(p) ? p : file)
+            }
+            case "search" {
+                alloc list := is_dict(m.prefix) ? m.prefix.include ?? [] : []
+                alloc not_in := is_dict(m.prefix) ? m.prefix.exclude ?? [] : []
+                proc full(v) { return [uris.clean(fill_in(x)) for x in (type_of(v) == 5 ? v : [v])] }
+                for dir in full(list) {
+                    alloc hit := search(dir, file, full(not_in), [0])
+                    if hit != "" { return at(hit) }
+                }
+                return at(file)
+            }
+            else { return at(file) }
+        }
+    }
+}
+# A name below a folder. One that is absolute already stays: programs that are called with whole names give them back.
+proc joined(dir: String, file: String): String { return path.is_abs(file) ? file : path.join(dir, file) }
+
+alloc MANY := 20000                    # files that are looked at for one name
+proc search(dir: String, file: String, not_in: List, seen: List): String {
+    if dir in not_in or seen[0] > MANY { return "" }
+    alloc dirs := []
+    alloc names := []
+    try { names := read_dir(dir) } except { return "" }
+    for name in names {
+        seen[0] += 1
+        alloc p := dir + "/" + name
+        if is_dir(p) { if name not in [".git", "node_modules"] { append(dirs, p) } } elif str.ends_with(p, file) { return p }
+    }
+    for d in dirs {
+        alloc hit := search(d, file, not_in, seen)
+        if hit != "" { return hit }
+    }
+    return ""
+}
+
+proc group(text: String, r: List, n: Int) {
+    if n < 0 or 2 * n + 1 >= length(r) or r[2 * n] == none or r[2 * n] < 0 { return none }
+    return text[r[2 * n]:r[2 * n + 1]]
+}
+# The first pattern that says something counts; the message is put together from all.
+proc fill(d: Dict, p: Dict, text: String, r: List) {
+    for name in PARTS {
+        if not has_key(p, name) { continue }
+        alloc v := group(text, r, p[name])
+        if v == none { continue }
+        if name not in ["line", "column", "endLine", "endColumn"] { v := str.trim(v) }
+        if name == "message" and has_key(d, name) { d.message := d.message + "\n" + v } elif not has_key(d, name) { d[name] := v }
+    }
+    return none
+}
+proc number(s): Int { return str.to_int(str.trim(s ?? ""), 0) }
+proc place_of(d) {
+    if d.kind == "file" { return [0, 0, 0, 0] }
+    alloc n := []
+    if has_key(d, "location") and d.location != "" {
+        for part in str.split(d.location, ",") { append(n, number(part)) }
+        if n[0] == 0 and str_find("0123456789", d.location[0]) < 0 { return none }
+        if length(n) < 4 and length(n) > 2 { n := n[:2] }
+    } elif (d.line ?? "") != "" {
+        append(n, number(d.line))
+        if (d.column ?? "") != "" {
+            append(n, number(d.column))
+            if (d.endColumn ?? "") != "" { n := [*n, (d.endLine ?? "") == "" ? n[0] : number(d.endLine), number(d.endColumn)] }
+        }
+    } else { return none }
+    alloc line := util.most(0, n[0] - 1)
+    if length(n) >= 4 { return [line, util.most(0, n[1] - 1), util.most(line, n[2] - 1), util.most(0, n[3] - 1)] }
+    if length(n) == 2 { return [line, util.most(0, n[1] - 1), line, util.most(0, n[1] - 1)] }
+    return [line, 0, line, FAR]
+}
+
+# --- the named ones ----------------------------------------------------------------------------------------
+#
+# The expressions are those of VS Code and of its extensions for C++, Rust and TypeScript (all MIT), so that a tasks.json finds the same here.
+
+alloc SPOT := "\\((\\d+|\\d+,\\d+|\\d+,\\d+,\\d+,\\d+)\\)"
+proc ms(letters) { return {regexp: "^(\\S.*)" + SPOT + ":\\s+(error|warning|info)\\s+(" + letters + "\\d+)\\s*:\\s*(.*)$", kind: "location", file: 1, location: 2, severity: 3, code: 4, message: 5} }
+
+alloc PATTERNS := {
+    "msCompile": {regexp: "^\\s*(?:\\s*\\d+>)?(\\S.*?)(?:" + SPOT + ")?\\s*:\\s+(?:(\\S+)\\s+)?((?:fatal +)?error|warning|info)\\s+(\\w+\\d+)?\\s*:\\s*(.*)$", file: 1, location: 2, severity: 4, code: 5, message: 6},
+    "gulp-tsc": {regexp: "^([^\\s].*)" + SPOT + ":\\s+(\\d+)\\s+(.*)$", file: 1, location: 2, code: 3, message: 4},
+    "cpp": ms("C"), "csc": ms("CS"), "vb": ms("BC"),
+    "lessCompile": {regexp: "^\\s*(.*) in file (.*) line no. (\\d+)$", message: 1, file: 2, line: 3},
+    "jshint": {regexp: "^(.*):\\s+line\\s+(\\d+),\\s+col\\s+(\\d+),\\s(.+?)(?:\\s+\\((\\w)(\\d+)\\))?$", file: 1, line: 2, column: 3, message: 4, severity: 5, code: 6},
+    "jshint-stylish": [{regexp: "^(.+)$", file: 1}, {regexp: "^\\s+line\\s+(\\d+)\\s+col\\s+(\\d+)\\s+(.+?)(?:\\s+\\((\\w)(\\d+)\\))?$", line: 1, column: 2, message: 3, severity: 4, code: 5, "loop": true}],
+    "eslint-compact": {regexp: "^(.+):\\sline\\s(\\d+),\\scol\\s(\\d+),\\s(Error|Warning|Info)\\s-\\s(.+)\\s\\((.+)\\)$", file: 1, line: 2, column: 3, severity: 4, message: 5, code: 6},
+    "eslint-stylish": [{regexp: "^((?:[a-zA-Z]:)*[./\\\\]+.*?)$", file: 1}, {regexp: "^\\s+(\\d+):(\\d+)\\s+(error|warning|info)\\s+(.+?)(?:\\s\\s+(.*))?$", line: 1, column: 2, severity: 3, message: 4, code: 5, "loop": true}],
+    "go": {regexp: "^([^:]*: )?((.:)?[^:]*):(\\d+)(:(\\d+))?: (.*)$", file: 2, line: 4, column: 6, message: 7},
+    "tsc": {regexp: "^([^\\s].*)[\\(:](\\d+)[,:](\\d+)(?:\\):\\s+|\\s+-\\s+)(error|warning|info)\\s+TS(\\d+)\\s*:\\s*(.*)$", file: 1, line: 2, column: 3, severity: 4, code: 5, message: 6},
+    "nvcc-location": {regexp: "^(.*)\\((\\d+)\\):\\s+(warning|error):\\s+(.*)", kind: "location", file: 1, location: 2, severity: 3, message: 4},
+    "gcc": {regexp: "^(.*?):(\\d+):(\\d*):?\\s+(?:fatal\\s+)?(warning|error):\\s+(.*)$", file: 1, line: 2, column: 3, severity: 4, message: 5},
+    "rustc": [{regexp: "^(warning|warn|error)(?:\\[(.*?)\\])?: (.*)$", severity: 1, code: 2, message: 3}, {regexp: "^[\\s->=]*(.*?):(\\d*):(\\d*)\\s*$", file: 1, line: 2, column: 3}],
+    "rust-panic": [{regexp: "^thread '.*'.* panicked at (.*?):(\\d+):(\\d+):?$", file: 1, line: 2, column: 3}, {regexp: "^(.*)$", message: 1}],
+    "python": [{regexp: "^\\s+File \"(.*)\", line (\\d+)(?:, in .*)?$", file: 1, line: 2}, {regexp: "^\\s{2,}.*$"}, {regexp: "^\\s*[~^]+\\s*$"}, {regexp: "^(\\w+(?:\\.\\w+)*(?:Error|Exception|Exit|Interrupt|Warning)): (.*)$", code: 1, message: 2}],
+    "python-short": [{regexp: "^\\s+File \"(.*)\", line (\\d+)(?:, in .*)?$", file: 1, line: 2}, {regexp: "^\\s{2,}.*$"}, {regexp: "^(\\w+(?:\\.\\w+)*(?:Error|Exception|Exit|Interrupt|Warning)): (.*)$", code: 1, message: 2}],
+    "omg-syntax": [{regexp: "^(\\w+Error): (.*) on line (\\d+) in (.+)$", code: 1, message: 2, line: 3, file: 4}, {regexp: "^\\s*(\\d+):(\\d+) \\|", line: 1, column: 2}],
+    "omg-check": {regexp: "^File \"(.+)\", line (\\d+): (.*)$", file: 1, line: 2, message: 3},
+    "omg-trace": [{regexp: "^  File \"(.+)\", line (\\d+), column (\\d+), in .*$", file: 1, line: 2, column: 3}, {regexp: "^    .*$"}, {regexp: "^\\s+\\^+\\s*$"}, {regexp: "^(\\w+): (.*)$", code: 1, message: 2}],
+    "omg-short": [{regexp: "^  File \"(.+)\", line (\\d+), column (\\d+), in .*$", file: 1, line: 2, column: 3}, {regexp: "^(\\w+): (.*)$", code: 1, message: 2}]
+}
+
+alloc CLOCK := "\\[?\\D*.{1,2}[:.].{1,2}[:.].{1,2}\\D*(├\\D*\\d{1,2}\\D+┤)?(?:\\]| -)) "
+alloc HERE := ["relative", "${workspaceFolder}"]
+alloc CWD := ["relative", "${cwd}"]
+alloc MATCHERS := [
+    {name: "msCompile", label: "Microsoft compiler problems", owner: "msCompile", source: "cpp", fileLocation: "absolute", pattern: "$msCompile"},
+    {name: "lessCompile", label: "Less problems", deprecated: true, owner: "lessCompile", source: "less", fileLocation: "absolute", pattern: "$lessCompile", severity: "error"},
+    {name: "gulp-tsc", label: "Gulp TSC Problems", owner: "typescript", source: "ts", applyTo: "closedDocuments", fileLocation: HERE, pattern: "$gulp-tsc"},
+    {name: "jshint", label: "JSHint problems", owner: "jshint", source: "jshint", fileLocation: "absolute", pattern: "$jshint"},
+    {name: "jshint-stylish", label: "JSHint stylish problems", owner: "jshint", source: "jshint", fileLocation: "absolute", pattern: "$jshint-stylish"},
+    {name: "eslint-compact", label: "ESLint compact problems", owner: "eslint", source: "eslint", fileLocation: "absolute", pattern: "$eslint-compact"},
+    {name: "eslint-stylish", label: "ESLint stylish problems", owner: "eslint", source: "eslint", fileLocation: "absolute", pattern: "$eslint-stylish"},
+    {name: "go", label: "Go problems", owner: "go", source: "go", fileLocation: HERE, pattern: "$go"},
+    {name: "tsc", label: "TypeScript problems", owner: "typescript", source: "ts", applyTo: "closedDocuments", fileLocation: CWD, pattern: "$tsc"},
+    {name: "tsc-watch", label: "TypeScript problems (watch mode)", owner: "typescript", source: "ts", applyTo: "closedDocuments", fileLocation: CWD, pattern: "$tsc", background: {activeOnStart: true,
+        beginsPattern: "^\\s*(?:message TS6032:|" + CLOCK + "(Starting compilation in watch mode|File change detected\\. Starting incremental compilation)\\.\\.\\.",
+        endsPattern: "^\\s*(?:message TS6042:|" + CLOCK + "(?:Compilation complete\\.|Found \\d+ errors?\\.) Watching for file changes\\."}},
+    {name: "tsgo-watch", label: "TypeScript problems (watch mode of tsgo)", owner: "typescript", source: "ts", applyTo: "closedDocuments", fileLocation: CWD, pattern: "$tsc", background: {activeOnStart: true, beginsPattern: "^build starting at .*$", endsPattern: "^build finished in .*$"}},
+    {name: "lessc", label: "Lessc compiler", owner: "lessc", source: "less", fileLocation: "absolute", pattern: {regexp: "(.*)\\sin\\s(.*)\\son line\\s(\\d+),\\scolumn\\s(\\d+)", message: 1, file: 2, line: 3, column: 4}},
+    {name: "nvcc", label: "CUDA problems", owner: "cuda-cpp", fileLocation: HERE, pattern: "$nvcc-location"},
+    {name: "gcc", label: "GCC and Clang problems", owner: "cpptools", source: "gcc", fileLocation: ["autoDetect", "${cwd}"], pattern: "$gcc"},
+    {name: "rustc", label: "Rust problems", owner: "rustc", source: "rustc", fileLocation: ["autoDetect", "${workspaceRoot}"], pattern: "$rustc"},
+    {name: "rust-panic", label: "Rust panics", owner: "rust-panic", source: "rust", fileLocation: ["autoDetect", "${workspaceRoot}"], pattern: "$rust-panic"},
+    {name: "rustc-watch", label: "Rust problems (cargo watch)", owner: "rustc", source: "rustc", fileLocation: ["autoDetect", "${workspaceRoot}"], pattern: "$rustc", background: {beginsPattern: "^\\[Running\\b", endsPattern: "^\\[Finished running\\b"}},
+    {name: "python", label: "Python errors", owner: "python", source: "python", fileLocation: ["autoDetect", "${cwd}"], pattern: "$python"},
+    {name: "python", more: true, owner: "python", source: "python", fileLocation: ["autoDetect", "${cwd}"], pattern: "$python-short"},
+    {name: "omg", label: "OMG problems", owner: "omg-task", source: "omg", fileLocation: ["autoDetect", "${cwd}"], pattern: "$omg-syntax"},
+    {name: "omg", more: true, owner: "omg-task", source: "omg", severity: "warning", fileLocation: ["autoDetect", "${cwd}"], pattern: "$omg-check"},
+    {name: "omg", more: true, owner: "omg-task", source: "omg", fileLocation: ["autoDetect", "${cwd}"], pattern: "$omg-trace"},
+    {name: "omg", more: true, owner: "omg-task", source: "omg", fileLocation: ["autoDetect", "${cwd}"], pattern: "$omg-short"}
+]

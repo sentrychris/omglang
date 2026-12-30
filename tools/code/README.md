@@ -55,6 +55,19 @@ that are installed. A terminal can also stand among the editors ("Create New Ter
   (`terminal.integrated.enablePersistentSessions`).
 - Not on Windows yet: OMG has no way to a console there.
 
+## Tasks
+
+`Ctrl+Shift+B` builds: it runs the default build task of the folder, or lets you choose one. "Terminal > Run Task..." lists all.
+
+- Tasks are written in `.vscode/tasks.json`, in the format of VS Code (version 2.0.0). "Configure Tasks..." begins one from an example, and
+  puts the ones that were found into it. Those for all folders are in "Open User Tasks".
+- Without that file there are the scripts of `package.json`, the targets of a `Makefile`, `tsconfig.json`, what `cargo` and `go` can do, and
+  for OMG the programs of `omg.toml` and the tests in `tests/`. Those of gulp, grunt and jake are found when their setting is on
+  (`gulp.autoDetect`), because their files have to be run for it.
+- What a compiler writes becomes problems in the text and in the list. `"problemMatcher"` says how to read it: `$omg`, `$gcc` (clang too),
+  `$tsc`, `$eslint-stylish`, `$msCompile`, `$go`, `$rustc`, `$python` and more, or a pattern of your own.
+- Tasks that want to run when the folder is opened do so only after you have allowed it, once for each folder.
+
 ## Extensions
 
 `Ctrl+Shift+X` searches [open-vsx.org](https://open-vsx.org), the registry of the Eclipse Foundation, and shows what is

@@ -1,0 +1,464 @@
+;;;omg
+
+# tools/code/tasks/start.omg
+#
+# The part "tasks": commands, lists to choose from, menus, the entry in the status bar and tasks that run by themselves. What tasks are and how they run is in tasks.omg.
+
+import "std/path" as path
+import "std/str" as str
+import "../base/glob.omg" as glob
+import "../base/jsonc.omg" as jsonc
+import "../base/order.omg" as order
+import "../base/uri.omg" as uris
+import "../work/look.omg" as look
+import "config.omg" as config
+import "detect.omg" as detect
+import "options.omg" as options
+import "schema.omg" as schema
+import "tasks.omg" as tasks
+import "variables.omg" as variables
+import "write.omg" as write
+
+alloc A := "workbench.action.tasks."
+alloc BEGIN := "{\n    // The tasks of this folder. Point at a name to see what it means.\n    \"version\": \"2.0.0\",\n    \"tasks\": []\n}\n"
+alloc ALLOWED := "tasks.allowed"       # may tasks of this folder run by themselves?
+alloc DOCS := "https://code.visualstudio.com/docs/debugtest/tasks"
+alloc TEMPLATES := [
+    ["OMG", "Builds a program and runs its tests", {label: "build", "type": "shell", command: "omg", args: ["--build", "${file}", "${fileDirname}/${fileBasenameNoExtension}"], group: {kind: "build", isDefault: true}, problemMatcher: "$omg"}],
+    ["make", "Runs make in the folder", {label: "build", "type": "shell", command: "make", group: {kind: "build", isDefault: true}, problemMatcher: "$gcc"}],
+    ["C and C++", "Compiles the file that is open with gcc", {label: "build this file", "type": "shell", command: "gcc", args: ["-g", "-Wall", "${file}", "-o", "${fileDirname}/${fileBasenameNoExtension}"], group: {kind: "build", isDefault: true}, problemMatcher: "$gcc"}],
+    ["MSBuild", "Builds a project of Visual Studio", {label: "build", "type": "shell", command: "msbuild", args: ["/property:GenerateFullPaths=true", "/t:build", "/consoleloggerparameters:NoSummary"], group: "build", presentation: {reveal: "silent"}, problemMatcher: "$msCompile"}],
+    ["Maven", "Verifies and tests a Java project", {label: "verify", "type": "shell", command: "mvn -B verify", group: "build"}],
+    ["Others", "Any line for the shell", {label: "echo", "type": "shell", command: "echo Hello"}]
+]
+
+proc start(wb) {
+    options.start(wb)
+    alloc all := tasks.Tasks(wb)
+    wb.tasks := all
+    detect.start(all)
+    for name in ["shellExecutionSupported", "processExecutionSupported", "customExecutionSupported", "taskCommandsRegistered"] { wb.context.set(name, name != "customExecutionSupported") }
+    wb.context.set("taskRunning", false)
+    wb.schemas.add({uri: "omg://schemas/tasks", files: ["/.vscode/tasks.json", "%APP_SETTINGS_HOME%/tasks.json"], schema: proc() { return schema.of(all) }})
+    add_commands(wb, all)
+    add_menus(wb)
+    wb.quick.add("task ", {hint: "Type the name of a task to run.", help: "Run Task", context: "inTasksPicker", items: proc(text, give) {
+        return all.all(proc(list) { give([*rows_of(wb, all, list, false)]) })
+    }, run: proc(item, how) { return has_key(item, "work") ? run(wb, all, item.work, {}) : none }})
+    alloc sign := wb.status.add({id: "status.runningTasks", side: "left", priority: 49, text: "", name: "Running tasks", tip: "Show Running Tasks", command: A + "showTasks"})
+    all.on_change.on(proc(r) {
+        alloc n := length(all.runs)
+        return sign.update({name: f"{n} running {n == 1 ? "task" : "tasks"}", text: n == 0 ? "" : f"$(tools) {n}", tip: n == 1 ? f"\"{all.runs[0].task.label}\" is running" : f"{n} tasks are running"})
+    })
+    wb.settings.on_change.on(proc(e) { if e.affects("npm") or e.affects("typescript.tsc") or e.affects("gulp") or e.affects("grunt") or e.affects("jake") { all.forget() } })
+    append(wb.quit_asks, proc() {
+        alloc list := [r for r in all.runs if r.task.asks_on_close]
+        if length(list) == 0 { return none }
+        return {text: length(list) == 1 ? f"The task '{list[0].task.label}' is still running." : f"{length(list)} tasks are still running.", detail: "They end with the window.", yes: "End"}
+    })
+    wb.on_start.on(proc(x) { wb.win.after(0, proc() { by_themselves(wb, all) }) })
+    return none
+}
+
+# --- lists ------------------------------------------------------------------------------------------
+
+proc title_of(t: Dict): String { return f"$({t.icon == none or t.icon.id == "" ? "tools" : t.icon.id}) {t.label}" }
+proc place_of(wb, t: Dict): String { return t.source == "user" ? "User" : (length(wb.folders) > 1 and t.folder != "" ? path.basename(t.folder) : "") }
+proc row_of(wb, all, t: Dict, forgets: Bool, configures: Bool): Dict {
+    alloc buttons := []
+    if configures {
+        append(buttons, {icon: "gear", tip: "Configure Task", run: proc(it) {
+            wb.win.after(0, proc() { configure(wb, all, t) })
+            return "close"
+        }})
+        if forgets {
+            append(buttons, {icon: "close", tip: "Remove Recently Used Task", run: proc(it) {
+                all.forget_recent(t.key)
+                return "remove"
+            }})
+        }
+    }
+    alloc r := {text: title_of(t), detail: place_of(wb, t), note: wb.settings.get("task.quickOpen.detail") == false ? "" : t.detail, work: t, buttons: buttons}
+    if t.icon != none and t.icon.color != "" { r.color := t.icon.color }
+    return r
+}
+proc by_name(list: List): List { return order.sorted(list, proc(a, b) { return order.names(a.label, b.label) }) }
+# Those that were run last, those that are written down, and those that were found.
+proc rows_of(wb, all, list: List, only_own: Bool): List {
+    alloc shown := [t for t in list if not t.hide]
+    alloc recent := []
+    for key in all.recent() { for t in shown { if t.key == key { append(recent, t) } } }
+    alloc keys := {}
+    for t2 in recent { keys[t2.key] := true }
+    alloc others := [t for t in shown if not has_key(keys, t.key)]
+    proc under(heading, some, forgets) {
+        alloc rows := [row_of(wb, all, t, forgets, true) for t in some]
+        return length(rows) == 0 ? [] : [{kind: "line", text: heading}, *rows]
+    }
+    return [*under("recently used", recent, true), *under("configured", by_name([t for t in others if t.source != "found"]), false), *(only_own ? [] : under("found", by_name([t for t in others if t.source == "found"]), false))]
+}
+
+# "Run Task": first what one uses, then a row for each type of those that can be found.
+proc run_task(wb, all, how: Dict) {
+    proc none_there() { return wb.quick.pick([{text: "No configured tasks. Configure Tasks...", make: true}], {hint: "Select the task to run"}, proc(it) { if it != none { wb.commands.run(A + "configureTaskRunner", none) } }) }
+    alloc back := [none]                   # shows the first list again
+    proc turned(kind, to, again) {
+        wb.settings.set(kind + ".autoDetect", to, "user", "")
+        all.forget()
+        return again(kind)
+    }
+    proc of_type(kind) {
+        alloc title := all.providers[kind].title
+        alloc p := wb.quick.pick([], {hint: "Select the task to run", match_detail: true, busy: true, sort: false}, proc(it) {
+            if it == none { return none }
+            if has_key(it, "work") { return run(wb, all, it.work, how) }
+            if has_key(it, "turn") { return turned(kind, it.turn, of_type) }
+            alloc fn := back[0]
+            return fn()
+        })
+        return all.all_of(kind, proc(list) {
+            alloc rows := [row_of(wb, all, t, false, true) for t in by_name([t for t in list if t["type"] == kind and not t.hide])]
+            alloc more := [{text: length(rows) == 0 ? f"There are no tasks of {title} here. Go back ↩" : "Go back ↩", always: true}]
+            if kind in ["gulp", "grunt", "jake"] {
+                alloc is_on := wb.settings.get(kind + ".autoDetect") == "on"
+                append(more, {text: f"$(gear) {is_on ? "Do not look for" : "Look for"} the tasks of {kind}", note: is_on ? "" : f"This runs the {kind} file of the folder. Do it only where you trust it.", turn: is_on ? "off" : "on", always: true})
+            }
+            p.set_busy(false)
+            p.set_items(length(rows) == 0 ? more : [*rows, {kind: "line", text: ""}, *more])
+        })
+    }
+    proc chosen(it) {
+        if it == none { return none }
+        if has_key(it, "work") { return run(wb, all, it.work, how) }
+        if has_key(it, "make") { return wb.commands.run(A + "configureTaskRunner", none) }
+        return has_key(it, "kind_of") ? of_type(it.kind_of) : none
+    }
+    proc show_all() {
+        alloc p := wb.quick.pick([], {hint: "Select the task to run", match_detail: true, busy: true, sort: false}, chosen)
+        return all.all(proc(list) {
+            alloc rows := rows_of(wb, all, list, false)
+            p.set_busy(false)
+            p.set_items(length(rows) == 0 ? [{text: "No configured tasks. Configure Tasks...", make: true}] : rows)
+        })
+    }
+    proc first() {
+        if wb.settings.get("task.quickOpen.showAll") == true { return show_all() }
+        alloc rows := rows_of(wb, all, all.written(), true)
+        alloc kinds := []
+        if wb.settings.get("task.autoDetect") != "off" { for kind, p in all.providers { append(kinds, {text: "$(folder) " + p.title, kind_of: kind}) } }
+        if length(kinds) > 0 { rows := [*rows, {kind: "line", text: "contributed"}, *order.sorted(kinds, proc(a, b) { return order.names(a.text, b.text) }), {kind: "line", text: ""}, {text: "Show All Tasks...", all: true, always: true}] }
+        if length(rows) == 0 { return none_there() }
+        return wb.quick.pick(rows, {hint: "Select the task to run", match_detail: true, sort: false}, proc(it) { return it != none and has_key(it, "all") ? show_all() : chosen(it) })
+    }
+    back[0] := first
+    return first()
+}
+
+# Runs it, after asking how problems are found in what it writes when nobody has said it.
+proc run(wb, all, t: Dict, how: Dict) {
+    return ask_matcher(wb, all, t, proc(with) { if with != none { all.run(with, how, proc(r) { }) } })
+}
+proc ask_matcher(wb, all, t: Dict, fn: Proc) {
+    alloc never := wb.settings.get("task.problemMatchers.neverPrompt")
+    alloc kind := t["type"]
+    if t.matchers != none or t.command == none or never == true or type_of(never) == 6 and (never[kind] ?? false) == true { return fn(t) }
+    alloc rows := [
+        {text: "Continue without scanning the task output", way: "no"}, {text: "Never scan the task output for this task", way: "never"}, {text: f"Never scan the task output for {kind} tasks", way: "kind"},
+        {text: "Learn more about scanning the task output", way: "read"}, {kind: "line", text: "associate"}
+    ]
+    alloc known := []
+    for m in all.matchers.names() { append(known, {text: m.label, detail: m.label == m.name[1:] ? "" : m.name, name: m.name[1:]}) }
+    return wb.quick.pick([*rows, *order.sorted(known, proc(a, b) { return order.names(a.text, b.text) })], {hint: "Select for which kind of errors and warnings to scan the task output", match_detail: true, sort: false}, proc(it) {
+        if it == none { return fn(none) }
+        if has_key(it, "name") {
+            alloc more := {problemMatcher: ["$" + it.name]}
+            alloc background := t.background
+            for m in all.matchers.matchers[it.name] { if m.background ?? none != none { background := true } }
+            if background and not t.background { more.isBackground := true }
+            customize(wb, t, more, false)
+            return fn({**t, matchers: more.problemMatcher, background: background})
+        }
+        match it.way {
+            case "never" { customize(wb, t, {problemMatcher: []}, false) }
+            case "kind" { wb.settings.set("task.problemMatchers.neverPrompt", {**(type_of(never) == 6 ? never : {}), kind: true}, "user", "") }
+            case "read" {
+                wb.commands.run("vscode.open", DOCS)
+                return fn(none)
+            }
+            else { }
+        }
+        return fn(t)
+    })
+}
+
+# --- build and test -----------------------------------------------------------------------------------
+
+proc run_group(wb, all, group: String) {
+    alloc words := group == "build" ? "build" : "test"
+    all.all(proc(found) {
+        alloc list := [t for t in found if t.group == group]
+        # patterns: which one is for the file that is open
+        alloc p := wb.editors.active == none ? "" : uris.to_path(wb.editors.active.uri)
+        if p != "" {
+            alloc folder := variables.folder_with(wb, p)
+            alloc by_file := [t for t in list if type_of(t.usual) == 4 and fits(t.usual, variables.relative(folder, p))]
+            if length(by_file) == 1 { return run(wb, all, by_file[0], {}) }
+            if length(by_file) > 1 { list := by_file }
+        }
+        alloc usual := [t for t in list if t.usual == true]
+        if length(usual) == 1 { return run(wb, all, usual[0], {}) }
+        if length(usual) > 1 { list := usual }
+        list := [t for t in list if not t.hide]
+        if length(list) == 1 and wb.settings.get("task.quickOpen.skip") == true { return run(wb, all, list[0], {}) }
+        alloc rows := [row_of(wb, all, t, false, true) for t in by_name(list)]
+        if length(rows) == 0 { rows := [{text: group == "build" ? "No build task to run found. Configure Build Task..." : "No test task to run found. Configure Tasks...", make: true}] }
+        return wb.quick.pick(rows, {hint: f"Select the {words} task to run", match_detail: true, sort: false}, proc(it) {
+            if it == none { return none }
+            if has_key(it, "make") { return set_default(wb, all, group) }
+            return run(wb, all, it.work, {})
+        })
+    })
+    return none
+}
+proc fits(pattern: String, p: String): Bool {
+    alloc test := glob.matcher(pattern, {})
+    return test(p)
+}
+proc set_default(wb, all, group: String) {
+    return all.all(proc(list) {
+        if length(list) == 0 { return configure_any(wb, all) }
+        alloc now := [t for t in list if t.group == group and t.usual == true]
+        alloc rows := []
+        for t in by_name(list) {
+            alloc r := row_of(wb, all, t, false, false)
+            if length(now) == 1 and t.key == now[0].key {
+                r.text := f"{r.text} is already marked as the default {group} task"
+                rows := [r, *rows]
+            } else { append(rows, r) }
+        }
+        return wb.quick.pick(rows, {hint: "Select a task to configure", match_detail: true, sort: false}, proc(it) {
+            if it == none { return none }
+            alloc t2 := it.work
+            if length(now) == 1 and t2.key == now[0].key { return configure(wb, all, t2) }
+            for old in now { if old.source != "found" { customize(wb, old, {group: group}, false) } }
+            return customize(wb, t2, {group: {kind: group, isDefault: true}}, true)
+        })
+    })
+}
+
+# --- writing -----------------------------------------------------------------------------------------------
+
+proc file_for(wb, t: Dict): String { return t.source == "found" ? (t.folder == "" ? wb.folders[0] : t.folder) + "/" + config.FILE : t.file }
+# Puts more into the tasks.json of a task; one that was found is written there first.
+proc customize(wb, t: Dict, more: Dict, opens: Bool) {
+    alloc file := file_for(wb, t)
+    alloc in_settings := path.basename(file) == "settings.json"
+    alloc before := in_settings ? ["tasks", "tasks"] : ["tasks"]
+    alloc place := [0]
+    return write.change(wb, file, proc(old) {
+        alloc text := str.trim(old) == "" ? BEGIN : old
+        if t.source != "found" {
+            place[0] := t.at
+            for k, v in more { text := jsonc.set(text, [*before, t.at, k], v) }
+            return text
+        }
+        alloc v := jsonc.read(text).value
+        alloc list := type_of(v) == 6 and type_of(v["tasks"] ?? none) == 5 ? v["tasks"] : []
+        place[0] := length(list)
+        for i, each in list { if type_of(each) == 6 and (each["type"] ?? "") == t["type"] and same(wb.tasks.providers[t["type"]].names, each, t.define) { place[0] := i } }
+        if place[0] < length(list) {
+            for k2, v2 in more { text := jsonc.set(text, ["tasks", place[0], k2], v2) }
+            return text
+        }
+        alloc one := {"type": t["type"]}
+        for k3, v3 in t.define { one[k3] := v3 }
+        if t.matchers != none { one.problemMatcher := t.matchers } else { one.problemMatcher := [] }
+        if t.group != "" { one.group := t.group }
+        one.label := t["type"] + ": " + str.trim_prefix(t.label, t["type"] + ": ")
+        if t.detail != "" { one.detail := t.detail }
+        if type_of(v) == 6 and type_of(v["tasks"] ?? none) != 5 { text := jsonc.set(text, ["tasks"], []) }
+        return jsonc.set(text, ["tasks", place[0]], {**one, **more})
+    }, proc(ok) {
+        if not ok { return none }
+        wb.tasks.forget()
+        if opens { write.open_at(wb, file, [*before, place[0]]) }
+    })
+}
+proc same(names: List, a: Dict, b: Dict): Bool {
+    for n in names { if (a[n] ?? "") != (b[n] ?? "") { return false } }
+    return true
+}
+proc configure(wb, all, t: Dict) {
+    if t.source == "found" { return customize(wb, t, {}, true) }
+    return write.open_at(wb, t.file, path.basename(t.file) == "settings.json" ? ["tasks", "tasks", t.at] : ["tasks", t.at])
+}
+proc configure_any(wb, all) {
+    if length(wb.folders) == 0 and all.user_file() == "" { return wb.notify.info("Open a folder first: its tasks are kept there.", []) }
+    return all.all(proc(list) {
+        alloc rows := []
+        for t in by_name(list) { append(rows, row_of(wb, all, t, false, false)) }
+        alloc file := length(wb.folders) == 0 ? all.user_file() : wb.folders[0] + "/" + config.FILE
+        if length(rows) > 0 { append(rows, {kind: "line", text: ""}) }
+        append(rows, {text: file_exists(file) ? "Open tasks.json file" : "Create tasks.json file from template", always: true, file: file})
+        return wb.quick.pick(rows, {hint: "Select a task to configure", match_detail: true, sort: false}, proc(it) {
+            if it == none { return none }
+            if has_key(it, "work") { return configure(wb, all, it.work) }
+            return open_file(wb, it.file)
+        })
+    })
+}
+# Opens a tasks.json; one that is not there is begun from an example.
+proc open_file(wb, file: String) {
+    if file_exists(file) { return wb.editors.open(uris.of_path(file), {preview: false}) }
+    return wb.quick.pick([{text: t[0], detail: t[1], body: t[2]} for t in TEMPLATES], {hint: "Select a Task Template", match_detail: true, sort: false}, proc(it) {
+        if it == none { return none }
+        return write.change(wb, file, proc(old) { return jsonc.set(BEGIN, ["tasks", 0], it.body) }, proc(ok) { if ok { write.open_at(wb, file, ["tasks", 0]) } })
+    })
+}
+
+# --- running ones ------------------------------------------------------------------------------------------------
+
+proc pick_running(wb, all, hint: String, more: List, fn: Proc) {
+    if length(all.runs) == 0 { return wb.quick.pick([{text: "No task is currently running"}], {hint: hint}, proc(it) { return none }) }
+    alloc rows := []
+    for r in all.runs {
+        alloc row := row_of(wb, all, r.task, false, false)
+        row.running := r
+        append(rows, row)
+    }
+    if length(rows) > 1 { for each in more { rows := [*rows, {kind: "line", text: ""}, each] } }
+    return wb.quick.pick(rows, {hint: hint, match_detail: true, sort: false}, fn)
+}
+proc find_and(wb, all, args, fn: Proc, wrong: Proc) {
+    if args == none { return wrong() }
+    alloc want := args
+    if type_of(args) == 5 { want := length(args) > 0 ? args[0] : none }
+    if type_of(want) == 6 and type_of(want["task"] ?? none) == 4 and not has_key(want, "type") { want := want["task"] }
+    if type_of(want) != 4 and type_of(want) != 6 { return wrong() }
+    return all.find(want, "", proc(t) {
+        if t != none { return fn(t) }
+        if type_of(want) == 4 { return wb.quick.open("task " + want) }
+        return wb.notify.warn("There is no such task.", [])
+    })
+}
+
+# --- commands --------------------------------------------------------------------------------------------------------
+
+proc add_commands(wb, all) {
+    proc cmd(id, title, run, when) { return wb.commands.add(A + id, {title: title, category: "Tasks", run: run, when: when}) }
+    alloc CAN := "shellExecutionSupported || processExecutionSupported"
+    cmd("runTask", "Run Task", proc(args) { return find_and(wb, all, args, proc(t) { return run(wb, all, t, {}) }, proc() { return run_task(wb, all, {}) }) }, "")
+    cmd("reRunTask", "Rerun Last Task", proc(args) {
+        if all.last == none { return run_task(wb, all, {}) }
+        alloc going := all.of_task(all.last.key)
+        if length(going) > 0 { return all.restart(going[-1], proc(r) { }) }
+        # it may have been changed since
+        for t in all.written() { if t.key == all.last.key and all.last.source != "found" { return all.run({**t, matchers: t.matchers ?? all.last.matchers}, {again: true}, proc(r) { }) } }
+        return all.run(all.last, {again: true}, proc(r) { })
+    }, "")
+    proc find_run(args, none_said, fn) {
+        alloc want := type_of(args) == 4 ? args : (type_of(args) == 6 and type_of(args["task"] ?? none) == 4 ? args["task"] : "")
+        if want == "" { return none_said() }
+        for r in all.runs { if r.task.label == want or r.task.key == want { return fn(r) } }
+        return wb.notify.warn(f"The task '{want}' is not running.", [])
+    }
+    cmd("restartTask", "Restart Running Task", proc(args) {
+        return find_run(args, proc() {
+            if length(all.runs) == 1 { return all.restart(all.runs[0], proc(r) { }) }
+            return pick_running(wb, all, "Select the task to restart", [], proc(it) { if it != none and has_key(it, "running") { all.restart(it.running, proc(r) { }) } })
+        }, proc(r) { return all.restart(r, proc(x) { }) })
+    }, "")
+    cmd("rerunAllRunningTasks", "Rerun All Running Tasks", proc(args) {
+        if length(all.runs) == 0 { return wb.notify.info("No task is running.", []) }
+        for r in all.runs { all.restart(r, proc(x) { }) }
+        return none
+    }, "")
+    cmd("terminate", "Terminate Task", proc(args) {
+        if args == "terminateAll" {
+            for r in all.runs { all.terminate(r, proc() { }) }
+            return none
+        }
+        return find_run(args, proc() {
+            return pick_running(wb, all, "Select a task to terminate", [{text: "All Running Tasks", every: true}], proc(it) {
+                if it == none { return none }
+                if has_key(it, "every") { for r in all.runs { all.terminate(r, proc() { }) } } elif has_key(it, "running") { all.terminate(it.running, proc() { }) }
+            })
+        }, proc(r) { return all.terminate(r, proc() { }) })
+    }, "")
+    cmd("showTasks", "Show Running Tasks", proc(args) {
+        if length(all.runs) == 1 and all.runs[0].terminal != none { return all.runs[0].terminal.show(true) }
+        return pick_running(wb, all, "Select the task to show its output", [], proc(it) { if it != none and has_key(it, "running") and it.running.terminal != none { it.running.terminal.show(true) } })
+    }, "")
+    cmd("build", "Run Build Task", proc(args) { return run_group(wb, all, "build") }, "")
+    cmd("test", "Run Test Task", proc(args) { return run_group(wb, all, "test") }, "")
+    cmd("configureTaskRunner", "Configure Task", proc(args) { return configure_any(wb, all) }, "")
+    cmd("configureDefaultBuildTask", "Configure Default Build Task", proc(args) { return set_default(wb, all, "build") }, "")
+    cmd("configureDefaultTestTask", "Configure Default Test Task", proc(args) { return set_default(wb, all, "test") }, "")
+    cmd("openUserTasks", "Open User Tasks", proc(args) { return all.user_file() == "" ? none : open_file(wb, all.user_file()) }, "")
+    cmd("openWorkspaceFileTasks", "Open Workspace Tasks", proc(args) { return length(wb.folders) == 0 ? none : open_file(wb, wb.folders[0] + "/" + config.FILE) }, "workspaceFolderCount > 0")
+    cmd("showLog", "Show Task Log", proc(args) { return all.log().show() }, "")
+    cmd("manageAutomaticRunning", "Manage Automatic Tasks", proc(args) {
+        return wb.quick.pick([{text: "Allow Automatic Tasks", yes: true}, {text: "Disallow Automatic Tasks", yes: false}], {hint: "Select whether tasks of this folder may run by themselves when it is opened"}, proc(it) {
+            if it == none { return none }
+            wb.storage.of_folder.set(ALLOWED, it.yes)
+            if it.yes { by_themselves(wb, all) }
+        })
+    }, "workspaceFolderCount > 0")
+    cmd("rerunForActiveTerminal", "Rerun Task", proc(args) {
+        alloc t := wb.terminals.active
+        if t == none { return none }
+        for r in all.runs { if r.terminal != none and r.terminal.id == t.id { return all.restart(r, proc(x) { }) } }
+        alloc k := all.kept_terminals["" + t.id] ?? none
+        if k == none { return none }
+        return all.find(k[0], "", proc(found) { return found == none ? wb.notify.warn("This task is no longer there.", []) : all.run(found, {again: true}, proc(x) { }) })
+    }, "taskTerminalActive")
+    # scripts of npm: from the Explorer, a package.json and the palette
+    wb.commands.add("npm.runScriptFromFolder", {title: "Run NPM Script in Folder...", run: proc(args) {
+        alloc dir := type_of(args) == 4 ? uris.to_path(args) : (type_of(args) == 6 and type_of(args.uri ?? none) == 4 ? uris.to_path(args.uri) : "")
+        if dir == "" { return none }
+        alloc list := all.scripts_of(dir + "/package.json")
+        if length(list) == 0 { return wb.notify.warn(f"There are no scripts of npm in {dir}.", []) }
+        return wb.quick.pick([{text: name, note: text} for name, text in list], {hint: "Select the script to run"}, proc(it) { if it != none { run(wb, all, all.npm_task(variables.folder_with(wb, dir + "/x"), dir, it.text), {}) } })
+    }, when: "false"})
+    # for programs: what vscode.tasks has
+    for old, now in {"workbench.action.task.runTask": "runTask", "workbench.action.task.terminate": "terminate"} { wb.commands.add(old, {title: "", run: proc(args) { return wb.commands.run(A + now, args) }}) }
+    return none
+}
+proc add_menus(wb) {
+    proc add(menu, id, title, group, more) { return wb.menus.add(menu, {command: A + id, title: title, group: group, **more}) }
+    add("menubar/terminal", "runTask", "Run Task...", "3_run@1", {})
+    add("menubar/terminal", "build", "Run Build Task...", "3_run@2", {})
+    add("menubar/terminal", "showTasks", "Show Running Tasks...", "5_manage@1", {enabled: "taskRunning"})
+    add("menubar/terminal", "restartTask", "Restart Running Task...", "5_manage@2", {enabled: "taskRunning"})
+    add("menubar/terminal", "terminate", "Terminate Task...", "5_manage@3", {enabled: "taskRunning"})
+    add("menubar/terminal", "configureTaskRunner", "Configure Tasks...", "7_configure@1", {})
+    add("menubar/terminal", "configureDefaultBuildTask", "Configure Default Build Task...", "7_configure@2", {})
+    add("TerminalNewDropdownContext", "runTask", "Run Task...", "4_tasks@1", {})
+    add("TerminalNewDropdownContext", "configureTaskRunner", "Configure Tasks...", "4_tasks@2", {})
+    add("TerminalInstanceContext", "rerunForActiveTerminal", "Rerun Task", "2_task", {when: "taskTerminalActive"})
+    add("TerminalTabContext", "rerunForActiveTerminal", "Rerun Task", "2_task", {when: "taskTerminalActive"})
+    add("GlobalActivity", "openUserTasks", "Tasks", "2_configuration@6", {})
+    add("menubar/preferences", "openUserTasks", "Tasks", "2_configuration@6", {})
+    return none
+}
+
+# --- those with "runOn": "folderOpen" --------------------------------------------------------------------------------------
+
+proc by_themselves(wb, all) {
+    alloc list := [t for t in all.written() if t.again.on == "folderOpen"]
+    if length(list) == 0 { return none }
+    proc go() {
+        for t in list { all.run(t, {}, proc(r) { }) }
+        return none
+    }
+    if wb.settings.get("task.allowAutomaticTasks") == "on" { return go() }
+    if wb.settings.own("task.allowAutomaticTasks", "user", "") == "off" { return none }
+    alloc may := wb.storage.of_folder.get(ALLOWED, none)
+    if may == true { return go() }
+    if may == false { return none }
+    proc answer(yes) { return proc() {
+        wb.storage.of_folder.set(ALLOWED, yes)
+        return yes ? go() : none
+    } }
+    return wb.notify.info(f"This folder has tasks that want to run whenever it is opened: {str.join(["'" + t.label + "'" for t in list], ", ")}. Allow them only if you trust the folder.", [{title: "Allow", run: answer(true)}, {title: "Disallow", run: answer(false)}, {title: "Open tasks.json", run: proc() { return configure(wb, all, list[0]) }}])
+}

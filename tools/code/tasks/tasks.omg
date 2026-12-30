@@ -1,0 +1,580 @@
+;;;omg
+
+# tools/code/tasks/tasks.omg
+#
+# The tasks of the open folders, as `wb.tasks`: which there are, and running them in terminals.
+#
+#     wb.tasks.all(proc(list) { ... })                             # those of tasks.json, of the user, and those that were found (config.omg)
+#     wb.tasks.find("build", folder, proc(task) { ... })           # by its label, or {"type": "npm", script: "build"}; none when there is none
+#     wb.tasks.run(task, {}, proc(r) { ... })                      # r: {code, problems, worst, run}; code none: it never ran
+#     wb.tasks.runs                                                # those at work: Run
+#     wb.tasks.provide({type, title, names, list, resolve})        # more of them: detect.omg says how
+#
+# A task that watches is "done" for others when it has built once; it stays in `runs` until its program ends.
+
+import "std/json" as json
+import "std/path" as path
+import "std/str" as str
+import "../base/event.omg" as event
+import "../base/uri.omg" as uris
+import "../base/util.omg" as util
+import "../term/options.omg" as term_options
+import "../term/profiles.omg" as profiles
+import "../term/terminal.omg" as terminal
+import "config.omg" as config
+import "matchers.omg" as matchers
+import "variables.omg" as variables
+
+alloc PIECE := 8                       # ms at a time for reading what programs have written
+alloc FRESH := 5000                    # ms that tasks that were found are taken as they are
+alloc RECENT := "tasks.recent"
+alloc SILENT := "tasks.never_ask"      # keys of tasks that are never looked through for problems
+alloc ids := [0]
+
+class Run {
+    alloc id := 0
+    alloc terminal := none
+    alloc collector := none
+    alloc state := "waits"             # for others; "runs", "rests" (it watches, and nothing is built now), "ended"
+    alloc code := none
+    alloc began := 0
+    alloc problems := 0
+    alloc worst := ""
+    alloc stopped := false             # somebody has ended it
+    alloc timer := false
+    alloc closing := false
+    proc init(all, task: Dict) {
+        ids[0] += 1
+        self.id := ids[0]
+        self.all := all
+        self.task := task
+        self.lines := []
+        self.at := 0
+        self.on_done := []                 # procs: called once, when it has ended or has built once
+        self.on_ended := []                # procs: called once, when its program has ended
+    }
+    proc done(r) {
+        alloc list := self.on_done
+        self.on_done := []
+        for fn in list { fn(r) }
+        return none
+    }
+    proc result() { return {code: self.code, problems: self.problems, worst: self.worst, run: self} }
+    # --- what it writes ---
+    proc heard(text: String) {
+        append(self.lines, text)
+        return self.later()
+    }
+    proc later() {
+        if self.timer { return none }
+        self.timer := true
+        self.all.wb.win.after(0, proc() { self.read() })
+        return none
+    }
+    proc read() {
+        self.timer := false
+        alloc until := clock_ms() + PIECE
+        alloc c := self.collector
+        loop self.at < length(self.lines) and clock_ms() < until {
+            alloc n := util.least(self.at + 16, length(self.lines))
+            for i in self.at..n { c.line(self.lines[i]) }
+            self.at := n
+        }
+        if self.at < length(self.lines) { return self.later() }
+        self.lines := []
+        self.at := 0
+        if self.closing { return self.finish() }
+        return none
+    }
+    proc ended(code: Int) {
+        self.code := code
+        self.closing := true
+        if self.collector == none { return self.finish() }
+        alloc s := self.terminal.view.screen
+        # a last line without an end
+        alloc i := s.base + s.y
+        if i < length(s.lines) { append(self.lines, s.text_of(s.line_around(i)[0], i)) }
+        return self.later()
+    }
+    proc finish() {
+        self.closing := false
+        if self.collector != none {
+            self.collector.done()
+            self.count()
+        }
+        return self.all.ended(self)
+    }
+    proc count() {
+        self.problems := self.collector.count
+        self.worst := self.collector.worst
+        return none
+    }
+}
+
+class Tasks {
+    alloc runs := []
+    alloc last := none                 # the task that was run last by the user
+    proc init(wb) {
+        self.wb := wb
+        self.providers := {}
+        self.found := {}                   # folder and type -> {at, list}
+        self.kept_terminals := {}          # id of a terminal whose task has ended -> [key of the task, group, folder]
+        self.matchers := matchers.Registry(wb)
+        self.on_change := event.Event()        # a Run has begun, ended or changed its state
+        self.on_ended := event.Event()         # a Run
+        self.wrong := []
+        wb.terminals.on_close.on(proc(t) { dict_delete_if(self.kept_terminals, "" + t.id) })
+    }
+    proc log() { return self.wb.output.channel("Tasks") }
+    proc provide(p: Dict) {
+        self.providers[p["type"]] := p
+        return none
+    }
+    proc user_file(): String { return (self.wb.how.config ?? "") == "" ? "" : self.wb.how.config + "/tasks.json" }
+
+    # --- which there are ---------------------------------------------------------------------------------
+
+    proc tell(text: String) {
+        if text in self.wrong { return none }
+        append(self.wrong, text)
+        return self.log().line(text)
+    }
+    # Those that are written down, without what they get from providers.
+    proc written(): List {
+        alloc out := []
+        self.wrong := []
+        for folder in self.wb.folders {
+            for t in config.of_file(folder + "/" + config.FILE, folder, "folder", self.tell) { append(out, t) }
+            # settings of the folder can hold them, too
+            alloc more := self.wb.settings.get("tasks") ?? none
+            if type_of(more) == 6 and folder == self.wb.folders[0] { for t2 in config.of_value(more, folder, "folder", folder + "/.vscode/settings.json", self.tell) { append(out, t2) } }
+        }
+        if self.user_file() != "" { for t3 in config.of_file(self.user_file(), length(self.wb.folders) > 0 ? self.wb.folders[0] : "", "user", self.tell) { append(out, t3) } }
+        alloc whole := []
+        for t4 in out {
+            alloc w := self.whole(t4)
+            if w != none { append(whole, w) }
+        }
+        return whole
+    }
+    # A task that names the type of a provider has its command from there; what is written counts more.
+    proc whole(t: Dict) {
+        if t["type"] in ["shell", "process"] { return t }
+        alloc p := self.providers[t["type"]] ?? none
+        if p == none {
+            if t.command != none or length(t.needs) > 0 { return t }
+            self.tell(f"{t.file}: nothing here knows tasks of the type \"{t["type"]}\"{t.label == "" ? "" : f" ({t.label})"}.")
+            return none
+        }
+        alloc fn := p.resolve
+        alloc base := fn(t.define, t.folder)
+        if base == none {
+            self.tell(f"{t.file}: this task of the type \"{t["type"]}\" cannot be understood: {json.stringify(t.define)}")
+            return none
+        }
+        alloc out := {**t}
+        out.identity := identity(p, t.define)
+        if out.label == "" { out.label := base.label }
+        if out.command == none { out.command := base.command }
+        if out.group == "" { out.group := base.group }
+        if out.matchers == none { out.matchers := base.matchers }
+        if out.detail == "" { out.detail := base.detail }
+        if not has_key(t.define, "isBackground") { out.background := base.background }
+        # options that are written count for a command from elsewhere, too
+        alloc o := t.define.options ?? none
+        if type_of(o) == 6 and t.command == none {
+            out.command := {**base.command, cwd: type_of(o.cwd ?? none) == 4 ? o.cwd : base.command.cwd, env: {**base.command.env, **(type_of(o.env ?? none) == 6 ? o.env : {})}}
+        }
+        return out
+    }
+    # All: fn([task, ...]), those that are written first. `only` is a type, or "".
+    proc all_of(only: String, fn: Proc) {
+        alloc out := self.written()
+        alloc known := {}
+        for t in out { if has_key(t, "identity") { known[t.folder + "|" + t["type"] + "|" + t.identity] := true } }
+        alloc todo := []
+        if self.wb.settings.get("task.autoDetect") != "off" { for folder in self.wb.folders { for kind, p in self.providers { if only == "" or only == kind { append(todo, [folder, kind, p]) } } } }
+        alloc open := length(todo)
+        alloc lists := [none for each in todo]
+        proc over() {
+            for i, list in lists { for t in list { if not has_key(known, t.folder + "|" + t["type"] + "|" + identity(todo[i][2], t.define)) { append(out, t) } } }
+            return fn(out)
+        }
+        if open == 0 { return over() }
+        for i, each in todo {
+            alloc [folder2, kind2, p2] := each
+            alloc key := folder2 + "|" + kind2
+            alloc was := self.found[key] ?? none
+            proc give(list) {
+                if lists[i] != none { return none }
+                lists[i] := list
+                self.found[key] := {at: clock_ms(), list: list}
+                open -= 1
+                return open == 0 ? over() : none
+            }
+            if was != none and clock_ms() - was.at < FRESH { give(was.list) } else {
+                alloc ask := p2.list
+                ask(folder2, give)
+            }
+        }
+        return none
+    }
+    proc all(fn: Proc) { return self.all_of("", fn) }
+    # What was found may be old: a file has changed.
+    proc forget() {
+        self.found := {}
+        return none
+    }
+    # want: a label, or a dict with a type as in a tasks.json. folder: where one looks first, "" for everywhere.
+    proc find(want, folder: String, fn: Proc) {
+        alloc own := self.written()
+        proc fits(t) {
+            if folder != "" and t.folder != folder { return false }
+            if type_of(want) == 4 { return t.label == want or t.key == want }
+            alloc p := self.providers[want["type"] ?? ""] ?? none
+            if p == none { return type_of(want) == 6 and want == t.define }
+            return t["type"] == want["type"] and identity(p, t.define) == identity(p, want)
+        }
+        if type_of(want) == 4 and str_find(want, "${") >= 0 {
+            # ${defaultBuildTask}
+            for t0 in own { if want == "${defaultBuildTask}" and t0.group == "build" and t0.usual != false { return fn(t0) } }
+        }
+        for t in own { if fits(t) { return fn(t) } }
+        return self.all(proc(list) {
+            for t2 in list { if fits(t2) { return fn(t2) } }
+            if folder != "" { return self.find(want, "", fn) }
+            return fn(none)
+        })
+    }
+
+    # --- running ------------------------------------------------------------------------------------------------
+
+    proc of_task(key: String): List { return [r for r in self.runs if r.task.key == key] }
+    # how: {quiet: do not bring it into sight, again: it is run once more with the answers of before}
+    proc run(task: Dict, how: Dict, fn: Proc) {
+        self.save_first(proc(ok) {
+            if not ok { return fn({code: none, problems: 0, worst: "", run: none}) }
+            # tasks may have changed with what was saved
+            self.last := task
+            self.remember(task)
+            self.go(task, how, {done: {}, path: []}, fn)
+        })
+        return none
+    }
+    proc save_first(fn: Proc) {
+        alloc how := self.wb.settings.get("task.saveBeforeRun")
+        alloc list := [m for m in self.wb.files.dirty() if m.path != ""]
+        if how == "never" or length(list) == 0 { return fn(true) }
+        proc save() {
+            alloc left := length(list)
+            for m in list {
+                self.wb.files.save(m, {}, proc(ok) {
+                    left -= 1
+                    if left == 0 { fn(true) }
+                })
+            }
+            return none
+        }
+        if how == "prompt" {
+            return self.wb.ask("Save all files before the task runs?", "", ["Don't Save", "Save"], proc(title) {
+                if title == "Save" { return save() }
+                return fn(title != none)
+            })
+        }
+        return save()
+    }
+    proc nothing(): Dict { return {code: none, problems: 0, worst: "", run: none} }
+    # One task with all that it needs. round: what was run in this round already, so that a task that two others need runs once.
+    proc go(task: Dict, how: Dict, round: Dict, fn: Proc) {
+        if task.key in round.path {
+            self.fail(f"The task '{task.label}' needs itself: {str.join([*[k[str.last_index_of(k, "|") + 1:] for k in round.path], task.label], " > ")}")
+            return fn(self.nothing())
+        }
+        if has_key(round.done, task.key) {
+            alloc was := round.done[task.key]
+            if type_of(was) == 5 { append(was, fn) } else { fn(was) }
+            return none
+        }
+        round.done[task.key] := []
+        proc over(r) {
+            alloc wait := round.done[task.key]
+            round.done[task.key] := r
+            fn(r)
+            for w in type_of(wait) == 5 ? wait : [] { w(r) }
+            return none
+        }
+        alloc inner := {done: round.done, path: [*round.path, task.key]}
+        self.go_needs(task, how, inner, proc(r) {
+            if r != none { return over(r) }
+            if task.command == none { return over({code: 0, problems: 0, worst: "", run: none}) }
+            self.check_limit(task, proc(ok) {
+                if not ok { return over(self.nothing()) }
+                self.begin(task, how, over)
+            })
+        })
+        return none
+    }
+    # fn(none) when all has gone well, or the result that stops it.
+    proc go_needs(task: Dict, how: Dict, round: Dict, fn: Proc) {
+        alloc list := task.needs
+        if length(list) == 0 { return fn(none) }
+        proc one(want, then) {
+            self.find(want, task.folder, proc(t) {
+                if t == none {
+                    self.fail(f"The task '{task.label}' needs '{type_of(want) == 4 ? want : json.stringify(want)}', and there is no such task.")
+                    return then(self.nothing())
+                }
+                self.go(t, how, round, then)
+            })
+            return none
+        }
+        proc is_bad(r) { return r.code == none or r.code != 0 }
+        if task.in_turn {
+            proc step(i) {
+                if i >= length(list) { return fn(none) }
+                return one(list[i], proc(r) { return is_bad(r) ? fn(r) : step(i + 1) })
+            }
+            return step(0)
+        }
+        alloc left := length(list)
+        alloc bad := none
+        for want in list {
+            one(want, proc(r) {
+                if is_bad(r) and bad == none { bad := r }
+                left -= 1
+                if left == 0 { fn(bad) }
+            })
+        }
+        return none
+    }
+    proc fail(text: String) {
+        self.log().line(text)
+        return self.wb.notify.error(text, [{title: "Open Tasks", run: proc() { self.wb.commands.run("workbench.action.tasks.configureTaskRunner", none) }}])
+    }
+    # A task runs once at a time unless it says otherwise.
+    proc check_limit(task: Dict, fn: Proc) {
+        alloc now := self.of_task(task.key)
+        if length(now) < task.again.limit { return fn(true) }
+        proc replace(run) { return self.stop(run, proc() { fn(true) }) }
+        match task.again.policy {
+            case "terminateNewest" { return replace(now[-1]) }
+            case "terminateOldest" { return replace(now[0]) }
+            case "warn" {
+                self.wb.notify.warn(f"The task '{task.label}' runs already.", [])
+                return fn(false)
+            }
+            case "silent" { return fn(false) }
+            else { }
+        }
+        alloc run := now[-1]
+        if run.terminal != none { run.terminal.show(false) }
+        return self.wb.ask(f"The task '{task.label}' runs already.", "", ["End Task", "Restart Task"], proc(title) {
+            if title == "End Task" { self.terminate(run, proc() { fn(false) }) } elif title == "Restart Task" { replace(run) } else { fn(false) }
+        })
+    }
+    alloc answers := {}                # key of a task -> its command with variables filled in, for "reevaluateOnRerun": false
+
+    proc begin(task: Dict, how: Dict, fn: Proc) {
+        proc go(command) {
+            if not task.again.reevaluate { self.answers[task.key] := command }
+            return self.start(task, command, how, fn)
+        }
+        if (how.again ?? false) and not task.again.reevaluate and has_key(self.answers, task.key) { return go(self.answers[task.key]) }
+        alloc c := task.command
+        alloc shell := c.shell == none ? {} : {executable: c.shell.executable, args: c.shell.args ?? []}
+        alloc value := {text: c.text, args: c.args, cwd: c.cwd, env: c.env, shell: shell}
+        return variables.ask(self.wb, value, {folder: task.folder, env: c.env, inputs: task.inputs, section: "tasks"}, proc(v, wrong) {
+            if v == none {
+                if wrong != "" { self.fail(f"The task '{task.label}' cannot run. {wrong}") }
+                return fn(self.nothing())
+            }
+            go({**c, text: v.text, args: v.args, cwd: v.cwd, env: v.env, shell: c.shell == none ? none : {**c.shell, executable: v.shell.executable, args: c.shell.args == none ? none : v.shell.args}})
+        })
+    }
+    # What a terminal has to run for it: [argv, the line that is shown, its environment]
+    proc argv_of(task: Dict, command: Dict): List {
+        if command.plain or task["type"] == "process" {
+            alloc argv := [plain(command.text), *[plain(a) for a in command.args]]
+            return [argv, terminal.shown_argv(argv), {}]
+        }
+        alloc shell := command.shell
+        alloc p := profiles.of_automation(self.wb)
+        alloc exe := shell == none or shell.executable == "" ? p.path : shell.executable
+        alloc kind := profiles.kind_of(exe)
+        alloc line := config.line_of(command, task.command.text, kind)
+        alloc args := shell != none and shell.args != none ? shell.args : (shell != none and shell.executable != "" ? config.args_for(kind) : args_with(type_of(p.args) == 4 ? profiles.split_args(p.args) : p.args, config.args_for(kind)))
+        return [[exe, *args, line], line, shell != none and shell.executable != "" ? {} : (p.env ?? {})]
+    }
+    proc start(task: Dict, command: Dict, how: Dict, fn: Proc) {
+        alloc wb := self.wb
+        alloc run := Run(self, task)
+        append(run.on_done, fn)
+        alloc folder := task.folder
+        alloc cwd := command.cwd == "" ? folder : command.cwd
+        if cwd != "" and not path.is_abs(cwd) { cwd := path.join(folder, cwd) }
+        alloc [argv, line, more_env] := self.argv_of(task, command)
+        alloc found := self.matchers.read(task.matchers ?? [], proc(text) { self.tell(f"{task.label}: {text}") })
+        if length(found) > 0 {
+            run.collector := matchers.Collector(wb, found, {
+                prefix: proc(text) {
+                    try { return variables.now(wb, str.replace_all(text, "${cwd}", cwd == "" ? "." : cwd), {folder: folder}) } except { return text }
+                }, is_open: proc(uri) { return wb.files.get(uri) != none },
+                state: proc(what) { self.turned(run, what) }
+            })
+        }
+        alloc show := task.show
+        alloc said := show.echo ? terminal.words(length(wb.folders) > 1 and folder != "" ? f"Running in {path.basename(folder)}: {line}" : f"Running the task: {line}", true) + "\r\n" : ""
+        alloc says_end := proc(code) {
+            alloc text := code == 0 ? "" : terminal.words(f"The task has ended with the exit code {code}.", true)
+            if show.panel == "new" { return text + terminal.words("Press any key to close the terminal.", false) }
+            return text + (show.says_reuse ? terminal.words("Tasks use this terminal again. Press any key to close it.", false) : "")
+        }
+        alloc icon := task.icon
+        alloc plan := {
+            name: task.label, argv: argv, dir: cwd, env: {**more_env, **command.env}, "task": task.key, icon: icon == none or icon.id == "" ? "tools" : icon.id, color: icon == none ? "" : icon.color, before: said,
+            stays: show.close == true ? false : "key", says_end: says_end, on_end: proc(code) { self.program_ended(run, code) }
+        }
+        alloc t := self.terminal_for(task)
+        if t == none {
+            alloc beside := show.group == "" ? none : self.beside(show.group)
+            t := wb.terminals.create({**plan, location: "panel", side: beside, show: false, focus: false})
+        } else {
+            dict_delete_if(self.kept_terminals, "" + t.id)
+            t.given_icon := none
+            t.restart({**plan, keep: not show.clear})
+            t.rename(show.keeps_name and t.given != "" ? t.given : task.label)
+        }
+        run.terminal := t
+        t.show_group := show.group
+        run.began := clock_ms()
+        run.state := "runs"
+        append(self.runs, run)
+        if run.collector != none {
+            t.view.screen.on_line := proc(text) { run.heard(text) }
+            if task.background { run.state := "rests" }
+            run.collector.start()
+        } else { t.view.screen.on_line := none }
+        self.sign(run)
+        if show.reveal == "always" and not (how.quiet ?? false) { t.show(show.focus) } elif show.focus and show.reveal != "never" { t.show(true) }
+        if show.problems == "always" { wb.commands.run("workbench.panel.markers.view.focus", none) }
+        self.changed(run)
+        # one that watches and says nothing about it holds nobody up
+        if task.background and run.collector == none { wb.win.after(0, proc() { run.done(run.result()) }) }
+        return none
+    }
+    # A terminal of a task that has ended and may be taken again.
+    proc terminal_for(task: Dict) {
+        alloc panel := task.show.panel
+        if panel == "new" { return none }
+        alloc other := none
+        for id, k in self.kept_terminals {
+            alloc list := [t for t in self.wb.terminals.list if "" + t.id == id and t.state == "ended"]
+            if length(list) == 0 { continue }
+            if k[0] == task.key { return list[0] }
+            if other == none and panel == "shared" and k[1] == task.show.group and k[2] != "dedicated" { other := list[0] }
+        }
+        return other
+    }
+    # Tasks of one "group" stand beside each other.
+    proc beside(name: String) {
+        for t in self.wb.terminals.list { if (t.show_group ?? "") == name and t.group != none { return t } }
+        return none
+    }
+    # What the matcher says: it builds, or it is through with that.
+    proc turned(run, what: String) {
+        if what == "begins" {
+            if run.state != "ended" { run.state := "runs" }
+        } else {
+            run.count()
+            if run.state != "ended" { run.state := "rests" }
+            self.show_problems(run)
+            self.wb.win.after(0, proc() { run.done({**run.result(), code: 0}) })
+        }
+        self.sign(run)
+        return self.changed(run)
+    }
+    proc program_ended(run, code: Int) {
+        if run.terminal == none { return self.wb.win.after(0, proc() { self.program_ended(run, code) }) }
+        return run.ended(code)
+    }
+    proc ended(run) {
+        run.state := "ended"
+        self.runs := [r for r in self.runs if r.id != run.id]
+        alloc t := run.terminal
+        alloc show := run.task.show
+        if t.id in [o.id for o in self.wb.terminals.list] {
+            if show.panel != "new" { self.kept_terminals["" + t.id] := [run.task.key, show.group, show.panel] }
+            t.view.screen.on_line := none
+        }
+        self.sign(run)
+        self.show_problems(run)
+        # one that was not to be seen is, when it has gone wrong
+        if show.reveal == "silent" and not run.stopped and (run.code != 0 and (run.collector == none or run.problems == 0)) and t.id in [o2.id for o2 in self.wb.terminals.list] { t.show(show.focus) }
+        self.changed(run)
+        self.on_ended.fire(run)
+        run.done(run.result())
+        alloc list := run.on_ended
+        run.on_ended := []
+        for fn in list { self.wb.win.after(0, fn) }
+        return none
+    }
+    proc show_problems(run) {
+        if run.task.show.problems == "onProblem" and run.problems > 0 { self.wb.commands.run("workbench.panel.markers.view.focus", none) }
+        return none
+    }
+    # The sign beside the name in the list of terminals.
+    proc sign(run) {
+        alloc t := run.terminal
+        if t == none { return none }
+        alloc bad := run.worst == "error" or run.state == "ended" and run.code != 0
+        alloc after := run.problems == 0 ? "" : f", {run.problems} {run.problems == 1 ? "problem" : "problems"}"
+        alloc s := none
+        if run.state == "runs" { s := {icon: "loading", spin: true, tip: "The task runs"} } elif bad {
+            s := {icon: "error", color: "list.errorForeground", tip: (run.state == "ended" ? "The task has failed" : "There are errors") + after}
+        } elif run.worst == "warning" { s := {icon: "warning", color: "list.warningForeground", tip: "The task has ended" + after} } else { s := {icon: "check", tip: run.state == "ended" ? "The task has ended well" : "All is built" } }
+        return t.sign("task", {weight: 3, **s})
+    }
+    proc changed(run) {
+        self.wb.context.set("taskRunning", length(self.runs) > 0)
+        return self.on_change.fire(run)
+    }
+    # Its terminal goes with it, as in VS Code.
+    proc terminate(run, fn: Proc) {
+        return self.stop(run, proc() {
+            if run.terminal != none { run.terminal.kill() }
+            fn()
+        })
+    }
+    proc stop(run, fn: Proc) {
+        if run.state == "ended" { return fn() }
+        run.stopped := true
+        append(run.on_ended, fn)
+        if run.terminal != none and run.terminal.program != none { run.terminal.program.end() }
+        return none
+    }
+    proc restart(run, fn: Proc) { return self.stop(run, proc() { self.run(run.task, {again: true}, fn) }) }
+
+    # --- those of before -------------------------------------------------------------------------------------------
+
+    proc remember(task: Dict) {
+        alloc most := self.wb.settings.get("task.quickOpen.history")
+        alloc list := [task.key, *[k for k in self.recent() if k != task.key]]
+        self.wb.storage.of_folder.set(RECENT, list[:util.between(type_of(most) == 2 ? most : 30, 0, 30)])
+        return none
+    }
+    proc recent(): List { return self.wb.storage.of_folder.get(RECENT, []) }
+    proc forget_recent(key: String) { return self.wb.storage.of_folder.set(RECENT, [k for k in self.recent() if k != key]) }
+}
+proc plain(w): String { return type_of(w) == 6 ? w.value : w }
+# What of a definition tells it from others of its type.
+proc identity(p: Dict, define: Dict): String {
+    alloc out := []
+    for name in p.names { append(out, json.stringify(define[name] ?? "")) }
+    return str.join(out, " ")
+}
+proc dict_delete_if(d: Dict, key: String) {
+    if has_key(d, key) { dict_delete(d, key) }
+    return none
+}
+# Those of the terminal's profile without what makes a shell wait for the user, and those that run a line.
+proc args_with(own: List, run: List): List { return [*[a for a in own if a not in ["-i", "-l", "--login", "-il", "-li"] or util.MAC and a != "-i"], *[r for r in run if r not in own]] }

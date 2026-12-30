@@ -1,0 +1,321 @@
+;;;omg
+
+# tools/code/tasks/detect.omg
+#
+# Tasks that nobody has to write down: scripts of package.json, tsconfig.json, targets of a makefile, cargo, go, and programs of an omg.toml; those of
+# gulp, grunt and jake, too, once their settings say so, because their files have to be run for that.
+#
+# Each is a provider for tasks.omg: {type, title, names: what tells two tasks of the type apart, list: proc(folder, give), resolve: proc(define, folder)}.
+# give() takes a list of tasks (config.omg). resolve() makes a task that a tasks.json only names, as {"type": "npm", "script": "build"}, or none.
+
+import "std/json" as json
+import "std/path" as path
+import "std/regex" as regex
+import "std/str" as str
+import "std/toml" as toml
+import "../base/glob.omg" as glob
+import "../base/jsonc.omg" as jsonc
+import "../base/run.omg" as run
+import "../base/util.omg" as util
+import "config.omg" as config
+import "variables.omg" as variables
+
+alloc DEEP := 6                        # folders in folders that are looked through
+alloc MOST := 30000                    # names
+alloc PIECE := 8                       # ms at a time
+alloc NOT_IN := ["node_modules", "bower_components", "target", "packages", "vendor", "__pycache__", "dist", "out"]
+
+proc text_of(file: String): String {
+    try { return read_file(file) } except { return "" }
+}
+
+# The files below a folder with one of these names, the nearest first: fn([paths]).
+proc find_files(win, folder: String, names: List, fn: Proc) {
+    alloc todo := [[folder, 0]]
+    alloc out := []
+    alloc seen := 0
+    alloc at := 0
+    proc go() {
+        alloc until := clock_ms() + PIECE
+        loop at < length(todo) and seen < MOST {
+            alloc [dir, deep] := todo[at]
+            at += 1
+            alloc list := []
+            try { list := read_dir(dir) } except { }
+            for name in list {
+                seen += 1
+                if name in names { append(out, dir + "/" + name) } elif deep < DEEP and name[:1] != "." and name not in NOT_IN and is_dir(dir + "/" + name) { append(todo, [dir + "/" + name, deep + 1]) }
+            }
+            if clock_ms() >= until and at < length(todo) {
+                win.after(0, go)
+                return none
+            }
+        }
+        return fn(out)
+    }
+    return go()
+}
+proc below(folder: String, dir: String): String { return dir == folder ? "" : variables.relative(folder, dir) }
+proc command(text: String, args: List, cwd: String): Dict { return {text: text, args: args, cwd: cwd, env: {}, shell: none, plain: false} }
+
+proc start(tasks) {
+    alloc wb := tasks.wb
+    alloc win := wb.win
+    alloc get := wb.settings.get
+
+    # --- npm, yarn, pnpm and bun ---
+
+    proc manager(dir: String, setting: String): String {
+        alloc want := get("npm." + setting) ?? "auto"
+        if want != "auto" { return want }
+        for each in [["package-lock.json", "npm"], ["pnpm-lock.yaml", "pnpm"], ["shrinkwrap.yaml", "pnpm"], ["yarn.lock", "yarn"], ["bun.lockb", "bun"], ["bun.lock", "bun"]] { if file_exists(dir + "/" + each[0]) { return each[1] } }
+        return "npm"
+    }
+    # what npm runs by itself before and after another one
+    proc is_side(script): Bool {
+        for word in ["pre", "post"] { if str.starts_with(script, word) and script[length(word):] in ["install", "pack", "publish", "restart", "shrinkwrap", "stop", "test", "uninstall", "version"] { return true } }
+        return false
+    }
+    proc npm(folder: String, dir: String, script: String, text: String): Dict {
+        alloc under := below(folder, dir)
+        alloc define := {"type": "npm", script: script}
+        if under != "" { define.path := under }
+        alloc runner := manager(dir, script == "install" ? "packageManager" : "scriptRunner")
+        alloc quiet := get("npm.runSilent") ? ["--silent"] : []
+        alloc args := script == "install" ? ["install", *quiet] : (runner == "node" ? ["--run", script] : ["run", *quiet, script])
+        alloc is_build := false
+        for word in ["build", "compile", "watch"] { if str_find(script, word) >= 0 { is_build := true } }
+        return config.found({
+            "type": "npm", label: "npm: " + script + (under == "" ? "" : " - " + under), folder: folder, define: define, detail: script == "install" ? "install the packages that package.json needs" : text,
+            command: command(runner, args, dir), group: script == "install" ? "clean" : (is_build ? "build" : (script == "test" ? "test" : (is_side(script) ? "clean" : "")))
+        })
+    }
+    proc scripts_of(file: String): Dict {
+        alloc v := jsonc.read(text_of(file)).value
+        alloc s := type_of(v) == 6 ? v.scripts ?? none : none
+        return type_of(s) == 6 ? s : {}
+    }
+    tasks.scripts_of := scripts_of
+    tasks.npm_task := npm
+    tasks.provide({"type": "npm", title: "npm", names: ["script", "path"], list: proc(folder, give) {
+        if get("npm.autoDetect") == "off" { return give([]) }
+        alloc not_in := get("npm.exclude") ?? ""
+        alloc globs := [glob.matcher(g, {folders: true}) for g in (type_of(not_in) == 5 ? not_in : [not_in]) if type_of(g) == 4 and g != ""]
+        find_files(win, folder, ["package.json"], proc(files) {
+            alloc out := []
+            for file in files {
+                alloc dir := path.dirname(file)
+                alloc skip := false
+                for g in globs { if g(below(folder, dir)) or g(dir) { skip := true } }
+                if skip { continue }
+                for script, text in scripts_of(file) { append(out, npm(folder, dir, script, type_of(text) == 4 ? text : "")) }
+                append(out, npm(folder, dir, "install", ""))
+            }
+            give(out)
+        })
+    }, resolve: proc(define, folder) {
+        if type_of(define.script ?? none) != 4 { return none }
+        alloc dir := (define.path ?? "") == "" ? folder : path.join(folder, define.path)
+        return npm(folder, dir, define.script, scripts_of(dir + "/package.json")[define.script] ?? "")
+    }})
+
+    # --- TypeScript ---
+
+    proc tsc(folder: String, define: Dict): Dict {
+        alloc file := path.normalize(define.tsconfig)
+        alloc watch := (define.option ?? "") == "watch"
+        alloc own := path.join(folder, "node_modules/.bin/tsc")
+        alloc dir := path.dirname(path.join(folder, file))
+        alloc near := path.join(dir, "node_modules/.bin/tsc")
+        return config.found({
+            "type": "typescript", label: f"tsc: {watch ? "watch" : "build"} - {file}", folder: folder, define: define, background: watch, matchers: watch ? ["$tsc-watch"] : ["$tsc"], group: "build",
+            command: command(file_exists(near) ? near : (file_exists(own) ? own : "tsc"), [*(watch ? ["--watch"] : []), "-p", path.join(folder, file)], folder)
+        })
+    }
+    tasks.provide({"type": "typescript", title: "tsc", names: ["tsconfig", "option"], list: proc(folder, give) {
+        alloc how := get("typescript.tsc.autoDetect") ?? "on"
+        if how == "off" { return give([]) }
+        find_files(win, folder, ["tsconfig.json"], proc(files) {
+            alloc out := []
+            for file in files {
+                alloc name := variables.relative(folder, file)
+                if how != "watch" { append(out, tsc(folder, {"type": "typescript", tsconfig: name})) }
+                if how != "build" { append(out, tsc(folder, {"type": "typescript", tsconfig: name, option: "watch"})) }
+            }
+            give(out)
+        })
+    }, resolve: proc(define, folder) { return type_of(define.tsconfig ?? none) == 4 ? tsc(folder, define) : none }})
+
+    # --- make ---
+
+    alloc target := regex.compile("^([A-Za-z0-9_][A-Za-z0-9_./+-]*)[ \\t]*:([^=]|$)")
+    proc make(folder: String, dir: String, name: String, file: String): Dict {
+        alloc under := below(folder, dir)
+        alloc define := {"type": "make", target: name}
+        if under != "" { define.path := under }
+        return config.found({
+            "type": "make", label: "make: " + (name == "" ? "all targets" : name) + (under == "" ? "" : " - " + under), folder: folder, define: define, matchers: ["$gcc"], command: command("make", name == "" ? [] : [name], dir),
+            group: name in ["", "all", "build"] ? "build" : (name in ["test", "check", "tests"] ? "test" : (name in ["clean", "distclean"] ? "clean" : ""))
+        })
+    }
+    tasks.provide({"type": "make", title: "make", names: ["target", "path"], list: proc(folder, give) {
+        find_files(win, folder, ["GNUmakefile", "makefile", "Makefile"], proc(files) {
+            alloc out := []
+            alloc dirs := {}
+            for file in files {
+                alloc dir := path.dirname(file)
+                if has_key(dirs, dir) { continue }
+                dirs[dir] := true
+                alloc names := {}
+                for line in str.split(text_of(file), "\n") {
+                    alloc m := regex.find(target, line)
+                    if m != none and str_find(m.groups[0], "%") < 0 { names[m.groups[0]] := true }
+                }
+                for name, _ in names { append(out, make(folder, dir, name, file)) }
+            }
+            give(out)
+        })
+    }, resolve: proc(define, folder) { return make(folder, (define.path ?? "") == "" ? folder : path.join(folder, define.path), define.target ?? "", "") }})
+
+    # --- cargo and go ---
+
+    alloc CARGO := {build: ["build", "compile the package"], check: ["build", "look for errors without compiling all"], test: ["test", "run the tests"], run: ["", "run the program"], clippy: ["build", "look for what could be better"], clean: ["clean", "remove what was built"]}
+    proc cargo(folder: String, dir: String, define: Dict): Dict {
+        alloc under := below(folder, dir)
+        alloc name := define.command
+        return config.found({
+            "type": "cargo", label: "cargo: " + name + (under == "" ? "" : " - " + under), folder: folder, define: define, matchers: ["$rustc", "$rust-panic"], group: (CARGO[name] ?? [""])[0], detail: (CARGO[name] ?? ["", ""])[1],
+            command: command("cargo", [name, *(type_of(define.args ?? none) == 5 ? define.args : [])], dir)
+        })
+    }
+    tasks.provide({"type": "cargo", title: "cargo", names: ["command", "path"], list: proc(folder, give) {
+        find_files(win, folder, ["Cargo.toml"], proc(files) {
+            alloc out := []
+            for file in files {
+                alloc under := below(folder, path.dirname(file))
+                # a member of a workspace is built with it
+                if under != "" and length(files) > 1 and length(out) > 0 { continue }
+                for name, _ in CARGO { append(out, cargo(folder, path.dirname(file), {"type": "cargo", command: name, **(under == "" ? {} : {path: under})})) }
+            }
+            give(out)
+        })
+    }, resolve: proc(define, folder) { return type_of(define.command ?? none) == 4 ? cargo(folder, (define.path ?? "") == "" ? folder : path.join(folder, define.path), define) : none }})
+
+    alloc GO := {build: [["build", "./..."], "build", "compile all packages"], vet: [["vet", "./..."], "build", "look for mistakes in all packages"], test: [["test", "./..."], "test", "run the tests of all packages"]}
+    proc go(folder: String, dir: String, define: Dict): Dict {
+        alloc under := below(folder, dir)
+        alloc own := GO[define.command] ?? [[define.command], "", ""]
+        return config.found({
+            "type": "go", label: "go: " + define.command + (under == "" ? "" : " - " + under), folder: folder, define: define, matchers: ["$go"], group: own[1], detail: own[2],
+            command: command("go", type_of(define.args ?? none) == 5 ? [define.command, *define.args] : own[0], dir)
+        })
+    }
+    tasks.provide({"type": "go", title: "go", names: ["command", "path"], list: proc(folder, give) {
+        find_files(win, folder, ["go.mod"], proc(files) {
+            alloc out := []
+            for file in files {
+                alloc under := below(folder, path.dirname(file))
+                for name, _ in GO { append(out, go(folder, path.dirname(file), {"type": "go", command: name, **(under == "" ? {} : {path: under})})) }
+            }
+            give(out)
+        })
+    }, resolve: proc(define, folder) { return type_of(define.command ?? none) == 4 ? go(folder, (define.path ?? "") == "" ? folder : path.join(folder, define.path), define) : none }})
+
+    # --- OMG ---
+
+    # {type: "omg", command: "build", "run", "check" or "test", file: the program}
+    proc omg(folder: String, define: Dict): Dict {
+        alloc what := define.command
+        alloc file := define.file ?? ""
+        alloc program := path.stem(file)
+        alloc args := []
+        match what {
+            case "build" { args := ["--build", file, define.out ?? program + (util.WINDOWS ? ".exe" : "")] }
+            case "check" { args := ["--check", file] }
+            else { args := [file] }
+        }
+        return config.found({
+            "type": "omg", label: f"omg: {what} {file}", folder: folder, define: define, matchers: ["$omg"], group: what == "build" or what == "check" ? "build" : (what == "test" ? "test" : ""),
+            command: command("omg", [*args, *(type_of(define.args ?? none) == 5 ? define.args : [])], folder)
+        })
+    }
+    tasks.provide({"type": "omg", title: "omg", names: ["command", "file"], list: proc(folder, give) {
+        find_files(win, folder, ["omg.toml"], proc(files) {
+            alloc out := []
+            for file in files {
+                alloc dir := path.dirname(file)
+                alloc under := below(folder, dir)
+                alloc about := {}
+                try { about := toml.parse(text_of(file)) } except { continue }
+                alloc programs := type_of(about.programs ?? none) == 6 ? about.programs : {}
+                for name, p in programs {
+                    alloc main := type_of(p) == 4 ? p : (type_of(p) == 6 ? p.file ?? "" : "")
+                    if type_of(main) != 4 or main == "" { continue }
+                    alloc at := under == "" ? main : under + "/" + main
+                    for what in ["build", "check", "run"] { append(out, omg(folder, {"type": "omg", command: what, file: at})) }
+                }
+                for test in tests_in(dir) { append(out, omg(folder, {"type": "omg", command: "test", file: (under == "" ? "" : under + "/") + test})) }
+            }
+            give(out)
+        })
+    }, resolve: proc(define, folder) { return type_of(define.command ?? none) == 4 and type_of(define.file ?? none) == 4 ? omg(folder, define) : none }})
+
+    # --- gulp, grunt and jake: they are asked, when the user wants it ---
+
+    proc asked(name: String, files: List, argv: List, read: Proc) {
+        proc one(folder, define) {
+            alloc word := define["task"] ?? ""
+            alloc small := str.to_lower(word)
+            alloc is_build := false
+            for w in ["build", "compile", "watch"] { if str_find(small, w) >= 0 { is_build := true } }
+            return config.found({"type": name, label: name + ": " + word, folder: folder, define: define, command: command(program_of(folder, name), [word, *(type_of(define.args ?? none) == 5 ? define.args : [])], folder), group: is_build ? "build" : (str_find(small, "test") >= 0 ? "test" : "")})
+        }
+        return tasks.provide({"type": name, title: name, names: ["task"], list: proc(folder, give) {
+            if get(name + ".autoDetect") != "on" or length([f for f in files if file_exists(folder + "/" + f)]) == 0 { return give([]) }
+            alloc p := program_of(folder, name)
+            run.all(win, [p, *argv], {dir: folder}, proc(r) {
+                if r.code != 0 {
+                    tasks.log().line(f"{name} could not say which tasks there are: {r.stderr}")
+                    return give([])
+                }
+                give([one(folder, {"type": name, "task": word}) for word in read(bytes_to_string(r.stdout))])
+            })
+            return none
+        }, resolve: proc(define, folder) { return type_of(define["task"] ?? none) == 4 ? one(folder, define) : none }})
+    }
+    asked("gulp", ["gulpfile.js", "Gulpfile.js", "gulpfile.ts", "gulpfile.mjs", "gulpfile.esm.js", "gulpfile.babel.js"], ["--tasks-simple", "--no-color"], proc(out) { return [str.trim(l) for l in str.split(out, "\n") if str.trim(l) != ""] })
+    asked("grunt", ["gruntfile.js", "Gruntfile.js", "Gruntfile.coffee"], ["--help", "--no-color"], proc(out) {
+        # the names stand in a column under "Available tasks"
+        alloc list := []
+        alloc inside := false
+        for line in str.split(out, "\n") {
+            if not inside { inside := str_find(line, "Available tasks") == 0 } elif str_find(line, "Tasks run in the order specified") == 0 { break } else {
+                alloc words := str.words(line)
+                if length(words) > 0 and line[:12] != "            " { append(list, words[0]) }
+            }
+        }
+        return list
+    })
+    asked("jake", ["Jakefile", "Jakefile.js", "jakefile", "jakefile.js"], ["--tasks"], proc(out) {
+        alloc list := []
+        for line in str.split(out, "\n") {
+            alloc words := str.words(line)
+            if length(words) > 1 and words[0] == "jake" { append(list, words[1]) }
+        }
+        return list
+    })
+    return none
+}
+proc program_of(folder: String, name: String): String {
+    alloc own := folder + "/node_modules/.bin/" + name + (util.WINDOWS ? ".cmd" : "")
+    return file_exists(own) ? own : name
+}
+# The programs that test a package of OMG: tests/*.omg.
+proc tests_in(dir: String): List {
+    alloc out := []
+    for sub in ["tests", "test"] {
+        if not is_dir(dir + "/" + sub) { continue }
+        for name in read_dir(dir + "/" + sub) { if str.ends_with(name, "_test.omg") or str.starts_with(name, "test_") and str.ends_with(name, ".omg") { append(out, sub + "/" + name) } }
+    }
+    return out
+}

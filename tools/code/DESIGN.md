@@ -72,6 +72,8 @@ The head of each file says how it is used. In short:
 - `terminals` (`term/terminals.omg`): `create({name, argv or profile, dir, env, location: "panel", "editor" or "hidden", stays, before, on_end, on_data, focus})`
   gives a terminal with `send(text, enter)`, `kill()`, `show(focus)`, `view.screen` (its text), `marks` (its commands, their codes and output).
   `tasks/variables.omg` puts values for `${file}`, `${workspaceFolder}`, `${config:...}`, `${input:...}` and so on: `now(wb, text, how)`, `ask(wb, value, how, fn)`.
+- `tasks` (`tasks/tasks.omg`): `all(fn)`, `find("build", folder, fn)`, `run(task, {}, proc(r) { r.code, r.problems, r.worst })`, `runs`, `terminate(run, fn)`,
+  `provide({type, title, names, list, resolve})` for tasks of another kind (`tasks/detect.omg`), `on_change`, `on_ended`, `matchers` (what finds problems in output).
 - `wb.quit_asks`: procs that say what to ask before the window closes. `Page.question(n)`: the same for a tab when that is not about saving.
 - `wb.folders`: the open folders; `set_folders(list)`, `on_folders`. `wb.on_start`: the window is there. `wb.on_quit`; `wb.on_stay`: the user did
   not want to go after all.
