@@ -1,0 +1,336 @@
+;;;omg
+
+# tools/code/editor/actions_fold.omg
+#
+# Folding: finds what can be folded in each editor, a moment after its text has changed, and the commands for it. The blocks come from the language
+# (a provider "folding", see work/languages.omg) or from the indentation and the marks like `#region`; editor.foldingStrategy says which.
+#
+#     e.folding.now(fn)          # fn() as soon as the blocks are those of the text as it is
+
+import "../base/event.omg" as event
+import "../base/util.omg" as util
+import "acting.omg" as acting
+import "fold_ranges.omg" as ranges
+import "indent.omg" as indent
+import "patterns.omg" as patterns
+import "rules.omg" as rules
+
+alloc WAIT := 200                      # ms after a change
+alloc SLICE := 4                       # ms at a time that a long text may take
+alloc FULL := 300_000                  # lines and bytes of a text that is too large for this, as in VS Code
+alloc FULL_SIZE := 20 * 1024 * 1024
+
+class Folding {
+    alloc timer := 0
+    alloc stop := none                 # ends the question that is open
+    alloc known := false               # the blocks are those of the text
+    alloc waits := []
+    alloc imports := false             # those have been closed once (editor.foldingImportsByDefault)
+    alloc limited := 0                 # how many there would be when not all are shown
+    alloc was := none
+    proc init(wb, e) {
+        self.wb := wb
+        self.e := e
+        e.on_model.on(proc(_) { return self.start() })
+        e.on_change.on(proc(_) { return self.stir(WAIT) })
+        e.on_options.on(proc(_) {
+            if self.was != none and self.was != self.wishes() { self.start() }
+        })
+        wb.languages.on_change.on(proc(kind) { if kind == "folding" or kind == "languages" { self.stir(WAIT) } })
+        alloc bag := event.Bag()
+        e.on_model.on(proc(_) {
+            bag.empty()
+            if e.model != none { bag.add(e.model.on_state.on(proc(what) { if what == "language" or what == "indent" { self.stir(0) } })) }
+        })
+        self.start()
+    }
+    proc wishes(): List {
+        alloc o := self.e.options
+        return [o.folding, o.foldingStrategy, o.foldingMaximumRegions]
+    }
+    proc most(): Int { return util.between(self.e.options.foldingMaximumRegions, 10, 65000) }
+    proc is_on(): Bool {
+        alloc m := self.e.model
+        return m != none and self.e.options.folding == true and not (self.e.options.largeFileOptimizations != false and (m.line_count() > FULL or m.buffer.size > FULL_SIZE))
+    }
+    proc start() {
+        self.halt()
+        self.was := self.wishes()
+        self.imports := false
+        self.known := false
+        self.limited := 0
+        self.e.context.foldingEnabled := self.e.options.folding == true
+        if not self.is_on() {
+            if length(self.e.folds.list) > 0 { self.e.folds.put([]) }
+            self.done()
+            return none
+        }
+        return self.stir(0)
+    }
+    proc halt() {
+        if self.timer != 0 and self.e.win != none { self.e.win.cancel(self.timer) }
+        self.timer := 0
+        if self.stop != none { self.stop() }
+        self.stop := none
+        return none
+    }
+    # The text is another one: look again in a moment.
+    proc stir(ms: Int) {
+        self.halt()
+        self.known := false
+        if not self.is_on() { return self.done() }
+        if self.e.win == none { return none }
+        self.timer := self.e.win.after(ms, proc() {
+            self.timer := 0
+            return self.look(false)
+        })
+        return none
+    }
+    # at_once: do not come back for the rest of a long text later
+    proc look(at_once: Bool) {
+        self.halt()
+        if not self.is_on() { return self.done() }
+        alloc m := self.e.model
+        if self.e.options.foldingStrategy != "indentation" and self.wb.languages.has("folding", m) {
+            alloc over := false
+            alloc stop := self.wb.languages.ask_all("folding", m, {}, proc(answers) {
+                over := true
+                self.stop := none
+                if length(answers) == 0 { return self.by_lines(at_once) }
+                alloc most := self.most()
+                alloc list := ranges.of_answers(answers, m.line_count(), most)
+                alloc all := 0
+                for a in answers { all += length(a) }
+                return self.found(list, all > most and length(list) == most ? all : 0)
+            })
+            if not over { self.stop := stop }
+            return none
+        }
+        return self.by_lines(at_once)
+    }
+    proc by_lines(at_once: Bool) {
+        alloc m := self.e.model
+        alloc f := rules.of(self.wb, m.language).folding
+        alloc work := ranges.Indents(m, {tab: indent.sizes(self.e).tab, offside: f.offside, start: f.start, end: f.end, most: self.most()})
+        proc go() {
+            loop not work.step(SLICE) {
+                if not at_once and self.e.win != none {
+                    self.timer := self.e.win.after(0, go)
+                    return none
+                }
+            }
+            self.timer := 0
+            alloc list := work.result()
+            return self.found(list, length(work.found) > length(list) ? length(work.found) : 0)
+        }
+        return go()
+    }
+    proc found(list: [Dict], limited: Int) {
+        if self.e.options.foldingImportsByDefault and not self.imports {
+            for f in list {
+                if f.kind == "imports" {
+                    f.closed := true
+                    self.imports := true
+                }
+            }
+        }
+        self.limited := limited
+        self.e.folds.update(list)
+        return self.done()
+    }
+    proc done() {
+        self.known := true
+        alloc waits := self.waits
+        self.waits := []
+        for fn in waits { fn() }
+        return none
+    }
+    proc now(fn: Proc) {
+        if self.known { return fn() }
+        append(self.waits, fn)
+        # when a server has been asked already its answer is what one waits for
+        return self.stop == none ? self.look(true) : none
+    }
+}
+
+proc start(wb) {
+    alloc a := acting.Acts(wb)
+    wb.on_editor.on(proc(e) { e.folding := Folding(wb, e) })
+    # fn(folds, the first line of each selection, args) gives the blocks to open or to close, or none
+    proc on(id, title, fn) {
+        a.add(id, title, "foldingEnabled", proc(e, args) {
+            if (e.folding ?? none) == none or not e.folding.is_on() { return none }
+            return e.folding.now(proc() {
+                alloc list := fn(e.folds, acting.arg(args, "selectionLines", none) ?? firsts(e), args, e)
+                if list != none { e.folds.flip(list) }
+                if e.selections[0] != none { e.show_place([util.least(e.selections[0][0], e.selections[0][2]), 0], "center-if-far") }
+            })
+        })
+        return none
+    }
+    on("editor.unfold", "Unfold", proc(f, lines, args, e) {
+        alloc levels := acting.arg(args, "levels", 1)
+        return acting.arg(args, "direction", "") == "up" ? up(f, lines, false, levels) : down(f, lines, false, levels)
+    })
+    on("editor.fold", "Fold", proc(f, lines, args, e) {
+        alloc levels := acting.arg(args, "levels", 0)
+        alloc way := acting.arg(args, "direction", "")
+        if levels == 0 and way == "" {
+            # the innermost one that is open yet
+            alloc out := []
+            for l in lines {
+                alloc open := [b for b in f.around(l) if not b.closed]
+                if length(open) > 0 { append(out, open[0]) }
+            }
+            return out
+        }
+        return way == "up" ? up(f, lines, true, util.most(1, levels)) : down(f, lines, true, util.most(1, levels))
+    })
+    on("editor.toggleFold", "Toggle Fold", proc(f, lines, args, e) { return [b for b in [f.at(l) for l in lines] if b != none] })
+    on("editor.toggleFoldRecursively", "Toggle Fold Recursively", proc(f, lines, args, e) {
+        alloc out := []
+        for l in lines {
+            alloc b := f.at(l)
+            if b != none { out := [*out, b, *[i[0] for i in f.inside(b) if i[0].closed == b.closed]] }
+        }
+        return out
+    })
+    on("editor.foldRecursively", "Fold Recursively", proc(f, lines, args, e) { return down(f, firsts(e), true, 1 << 30) })
+    on("editor.unfoldRecursively", "Unfold Recursively", proc(f, lines, args, e) { return down(f, firsts(e), false, 1 << 30) })
+    on("editor.foldAll", "Fold All", proc(f, lines, args, e) { return [b for b in f.list if not b.closed] })
+    on("editor.unfoldAll", "Unfold All", proc(f, lines, args, e) { return f.closed() })
+    # the language's own word for a kind of block, or the lines that begin with its sign
+    proc of_kind(f, e, kind: String, sign, closed: Bool): [Dict] {
+        for b in f.list { if b.kind != "" { return [b2 for b2 in f.list if b2.kind == kind and b2.closed != closed] } }
+        return sign == none ? [] : [b3 for b3 in f.list if b3.closed != closed and sign(e.model.line_text(b3.from))]
+    }
+    proc marks(e) {
+        alloc p := rules.of(wb, e.model.language).folding.start
+        return p == none ? none : proc(text) { return patterns.test(p, text) }
+    }
+    on("editor.foldAllBlockComments", "Fold All Block Comments", proc(f, lines, args, e) {
+        alloc open := rules.of(wb, e.model.language).comments.open
+        return of_kind(f, e, "comment", open == "" ? none : proc(text) {
+            alloc i := 0
+            loop i < length(text) and (text[i] == " " or text[i] == "\t") { i += 1 }
+            return length(text) >= i + length(open) and text[i:i + length(open)] == open
+        }, true)
+    })
+    on("editor.foldAllMarkerRegions", "Fold All Regions", proc(f, lines, args, e) { return of_kind(f, e, "region", marks(e), true) })
+    on("editor.unfoldAllMarkerRegions", "Unfold All Regions", proc(f, lines, args, e) { return of_kind(f, e, "region", marks(e), false) })
+    proc others(f, e, closed: Bool): [Dict] {
+        alloc mine := [b for b in [f.at(l) for l in firsts(e)] if b != none]
+        alloc out := []
+        for b2 in f.list {
+            alloc beside := b2.closed != closed
+            for c in mine { if c.from <= b2.from and c.to >= b2.to or b2.from <= c.from and b2.to >= c.to { beside := false } }
+            if beside { append(out, b2) }
+        }
+        return out
+    }
+    on("editor.foldAllExcept", "Fold All Except Selected", proc(f, lines, args, e) { return others(f, e, true) })
+    on("editor.unfoldAllExcept", "Unfold All Except Selected", proc(f, lines, args, e) { return others(f, e, false) })
+    for level in 1..8 { on(f"editor.foldLevel{level}", f"Fold Level {level}", at_level(level)) }
+    on("editor.toggleImportFold", "Toggle Import Fold", proc(f, lines, args, e) { return [b for b in f.list if b.kind == "imports"] })
+
+    # --- going from one to another ---
+
+    proc go(id, title, fn) {
+        return on(id, title, proc(f, lines, args, e) {
+            alloc l := fn(f, firsts(e)[0])
+            if l >= 0 { acting.put_selections(e, [[l, 0, l, 0]], false) }
+            return none
+        })
+    }
+    go("editor.gotoParentFold", "Go to Parent Fold", proc(f, line) {
+        alloc list := f.around(line)
+        for b in list { if b.from < line { return b.from } }
+        return -1
+    })
+    go("editor.gotoPreviousFold", "Go to Previous Folding Range", proc(f, line) { return beside(f, line, -1) })
+    go("editor.gotoNextFold", "Go to Next Folding Range", proc(f, line) { return beside(f, line, 1) })
+
+    # --- by hand ---
+
+    on("editor.createFoldingRangeFromSelection", "Create Folding Range from Selection", proc(f, lines, args, e) {
+        alloc made := []
+        for s in e.selections {
+            alloc r := e.ordered(s)
+            alloc to := r[3] == 0 ? r[2] - 1 : r[2]
+            if to > r[0] { append(made, {**ranges.block(r[0], to, ""), closed: true, source: ranges.MADE}) }
+        }
+        if length(made) == 0 { return none }
+        alloc last := made[length(made) - 1].from
+        acting.put_selections(e, [[last, 0, last, 0]], false)
+        made := ranges.by_line(made)
+        f.put(ranges.merge(f.list, made, e.model.line_count(), proc(first, last2) { return false }))
+        return none
+    })
+    on("editor.removeManualFoldingRanges", "Remove Manual Folding Ranges", proc(f, lines, args, e) {
+        alloc all := false
+        alloc gone := {}
+        for s in e.selections {
+            if s[0] == s[2] and s[1] == s[3] {
+                alloc hand := [b for b in f.around(s[0]) if b.source != ranges.FOUND]
+                if length(hand) == 0 { all := true } else { gone[hand[0].from] := true }
+            } else {
+                alloc r := e.ordered(s)
+                for b2 in f.list { if b2.source != ranges.FOUND and b2.from <= r[2] and b2.to >= r[0] { gone[b2.from] := true } }
+            }
+        }
+        f.put([b3 for b3 in f.list if b3.source == ranges.FOUND or not all and not has_key(gone, b3.from)])
+        e.folding.look(true)
+        return none
+    })
+    return none
+}
+proc at_level(level: Int): Proc {
+    return proc(f, lines, args, e) {
+        alloc out := []
+        for i in f.inside(none) {
+            alloc [b, deep] := i
+            if deep != level or b.closed { continue }
+            alloc here := false
+            for l in firsts(e) { if b.from <= l and l <= b.to { here := true } }
+            if not here { append(out, b) }
+        }
+        return out
+    }
+}
+proc firsts(e): [Int] { return [util.least(s[0], s[2]) for s in e.selections] }
+# The block at each line, and those in it, as deep as `levels`.
+proc down(f, lines: [Int], closed: Bool, levels: Int): [Dict] {
+    alloc out := []
+    for l in lines {
+        alloc b := f.at(l)
+        if b == none { continue }
+        if b.closed != closed { append(out, b) }
+        if levels > 1 { out := [*out, *[i[0] for i in f.inside(b) if i[0].closed != closed and i[1] < levels]] }
+    }
+    return out
+}
+# The block at each line and those around it.
+proc up(f, lines: [Int], closed: Bool, levels: Int): [Dict] {
+    alloc out := []
+    for l in lines { for i, b in f.around(l) { if i < levels and b.closed != closed { append(out, b) } } }
+    return out
+}
+# The next block (by: 1) or the one before (-1): beside the one that begins on this line, or else the nearest to it. -1: none
+proc beside(f, line: Int, by: Int): Int {
+    alloc here := f.starts(line)
+    if here == none {
+        alloc at := -1
+        for b in f.list { if by > 0 ? b.from > line : b.from < line { at := b.from  if by > 0 { break } } }
+        return at
+    }
+    alloc parents := f.around(line)
+    alloc parent := length(parents) > 1 ? parents[1] : none
+    alloc best := -1
+    for b2 in f.list {
+        alloc over := f.around(b2.from)
+        if (length(over) > 1 ? over[1].from : -1) != (parent == none ? -1 : parent.from) { continue }
+        if by > 0 and b2.from > line { return b2.from }
+        if by < 0 and b2.from < line { best := b2.from }
+    }
+    return best
+}

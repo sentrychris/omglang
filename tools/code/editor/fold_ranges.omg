@@ -1,0 +1,234 @@
+;;;omg
+
+# tools/code/editor/fold_ranges.omg
+#
+# Which lines of a text can be folded: what VS Code finds by indentation and by the marks of a language (`#region`), what it takes of the
+# answers of a language server, and how the blocks that were folded or made by hand go together with new ones.
+#
+#     alloc i := ranges.Indents(model, {tab: 4, offside: false, start: pattern, end: pattern, most: 5000})
+#     loop not i.step(4) {}                                    # 4 ms at a time, for long texts
+#     i.result()                                               # [{from, to, kind: "", closed: false, source: FOUND}, ...]
+#     ranges.of_answers([[{from, to, kind}, ...], ...], n, 5000)
+#     ranges.merge(new ones, old ones, n, proc(first, last) { return is a caret in these lines? })
+
+import "../base/util.omg" as util
+import "guides.omg" as guides
+import "patterns.omg" as patterns
+
+# Where a block comes from: somebody found it in the text, the user made it, or it was folded and is not found any more.
+alloc FOUND := 0
+alloc MADE := 1
+alloc KEPT := 2
+
+proc block(from: Int, to: Int, kind: String): Dict { return {"from": from, to: to, kind: kind, closed: false, source: FOUND} }
+
+class Indents {
+    alloc over := false
+    proc init(model, how: Dict) {
+        self.model := model
+        self.how := how
+        self.at := model.line_count() - 1
+        self.found := []                                       # from the last one to the first
+        self.counts := {}                                      # how far they are moved in -> how many
+        # [indentation (-2: the end of a region), the first line that is not of it any more, its own line]
+        self.open := [[-1, self.at + 1, self.at + 1]]
+    }
+    # Go on for so many ms. True when all lines are done.
+    proc step(ms: Int): Bool {
+        alloc end := clock_ms() + ms
+        loop self.at >= 0 {
+            for i in 0..util.least(200, self.at + 1) {
+                self.line(self.at)
+                self.at -= 1
+            }
+            if clock_ms() > end { break }
+        }
+        self.over := self.at < 0
+        return self.over
+    }
+    proc put(from: Int, to: Int, indent: Int) {
+        append(self.found, [from, to, indent])
+        if indent < 1000 { self.counts[indent] := (self.counts[indent] ?? 0) + 1 }
+        return none
+    }
+    proc line(l: Int) {
+        alloc b := self.model.line(l)
+        alloc indent := guides.indent_of(b, self.how.tab)
+        alloc open := self.open
+        alloc last := open[length(open) - 1]
+        if indent < 0 {
+            # empty lines belong to the block before them where blocks end with their indentation
+            if self.how.offside { last[1] := l }
+            return none
+        }
+        if self.how.start != none or self.how.end != none {
+            alloc text := bytes_to_string(b)
+            if patterns.test(self.how.start, text) {
+                alloc i := length(open) - 1
+                loop i > 0 and open[i][0] != -2 { i -= 1 }
+                if i > 0 {
+                    # all that is between goes, and the end belongs to it
+                    self.open := open[:i + 1]
+                    last := open[i]
+                    self.put(l, last[2], indent)
+                    last[2] := l
+                    last[0] := indent
+                    last[1] := l
+                    return none
+                }
+            } elif patterns.test(self.how.end, text) {
+                append(open, [-2, l, l])
+                return none
+            }
+        }
+        if last[0] > indent {
+            loop last[0] > indent {
+                list_pop(open, length(open) - 1)
+                last := open[length(open) - 1]
+            }
+            if last[1] - 1 - l >= 1 { self.put(l, last[1] - 1, indent) }
+        }
+        if last[0] == indent { last[1] := l } else { append(open, [indent, l, l]) }
+        return none
+    }
+    # At most how.most of them, the outer ones first.
+    proc result(): [Dict] {
+        alloc most := self.how.most
+        alloc list := self.found[::-1]
+        if length(list) > most {
+            alloc [deepest, room] := deepest_of(self.counts, most)
+            alloc out := []
+            for f in list {
+                if f[2] == deepest {
+                    room -= 1
+                    if room >= 0 { append(out, f) }
+                } elif f[2] < deepest { append(out, f) }
+            }
+            list := out
+        }
+        return [block(f[0], f[1], "") for f in list]
+    }
+}
+# [the deepest level of which only some have room, how many]
+proc deepest_of(counts: Dict, most: Int): [Int] {
+    alloc levels := ordered([int(k) for k in dict_keys(counts)])
+    alloc n := 0
+    for l in levels {
+        if n + counts[l] > most { return [l, most - n] }
+        n += counts[l]
+    }
+    return [length(levels) == 0 ? 0 : levels[length(levels) - 1] + 1, most - n]
+}
+proc ordered(list: [Int]): [Int] {
+    for i in 1..length(list) {
+        alloc v := list[i]
+        alloc k := i - 1
+        loop k >= 0 and list[k] > v {
+            list[k + 1] := list[k]
+            k -= 1
+        }
+        list[k + 1] := v
+    }
+    return list
+}
+
+# What language servers and the like have said, one list for each. Blocks that begin on the same line or that cross others are left out.
+proc of_answers(answers: List, n: Int, most: Int): [Dict] {
+    alloc all := []
+    for a in answers { for r in a { if r.from >= 0 and r.to > r.from and r.to < n { append(all, r) } } }
+    all := by_line(all)
+    alloc out := []
+    alloc levels := []
+    alloc counts := {}
+    alloc top := none
+    alloc above := []
+    for r in all {
+        if top == none { top := r } elif r.from > top.from {
+            if r.to <= top.to {
+                append(above, top)
+                top := r
+            } elif r.from > top.to {
+                loop top != none and r.from > top.to { top := length(above) > 0 ? list_pop(above, length(above) - 1) : none }
+                if top != none { append(above, top) }
+                top := r
+            }
+        } else { continue }
+        alloc level := length(above)
+        append(out, block(r.from, r.to, r.kind ?? ""))
+        append(levels, level)
+        if level < 30 { counts[level] := (counts[level] ?? 0) + 1 }
+    }
+    if length(out) <= most { return out }
+    alloc [deepest, room] := deepest_of(counts, most)
+    alloc some := []
+    for i, b in out {
+        if levels[i] == deepest {
+            room -= 1
+            if room >= 0 { append(some, b) }
+        } elif levels[i] < deepest { append(some, b) }
+    }
+    return some
+}
+# In the order of their first lines; those with the same one stay as they came.
+proc by_line(list: List): List {
+    alloc fine := true
+    for i in 1..length(list) { if list[i].from < list[i - 1].from { fine := false } }
+    if fine { return list }
+    alloc m := length(list) // 2
+    alloc [a, b] := [by_line(list[:m]), by_line(list[m:])]
+    alloc out := []
+    alloc [i2, k] := [0, 0]
+    loop i2 < length(a) or k < length(b) {
+        if k == length(b) or i2 < length(a) and a[i2].from <= b[k].from {
+            append(out, a[i2])
+            i2 += 1
+        } else {
+            append(out, b[k])
+            k += 1
+        }
+    }
+    return out
+}
+
+# Put together what was found now and what was closed or made by hand before, both in the order of their lines. What the user has made wins over
+# what crosses it; what was closed stays closed, unless a caret is in lines that have come to it.
+proc merge(new: [Dict], old: [Dict], n: Int, inside: Proc): [Dict] {
+    alloc out := []
+    alloc [i, k] := [0, 0]
+    alloc above := []
+    alloc top := none
+    alloc before := -1
+    loop i < length(new) or k < length(old) {
+        alloc a := i < length(new) ? new[i] : none
+        alloc b := k < length(old) ? old[k] : none
+        alloc use := none
+        if b != none and (a == none or a.from >= b.from) {
+            if a != none and a.from == b.from {
+                if b.source == MADE { use := b } else {
+                    use := {**a, closed: b.closed and (a.to == b.to or not inside(a.from + 1, a.to + 1)), source: FOUND}
+                }
+                i += 1
+            } else { use := b.closed and b.source == FOUND ? {**b, source: KEPT} : b }
+            k += 1
+        } else {
+            use := a
+            for j in k..length(old) {
+                if old[j].from > a.to { break }
+                if old[j].source == MADE and old[j].to > a.to {
+                    use := none
+                    break
+                }
+            }
+            i += 1
+        }
+        if use == none { continue }
+        loop top != none and top.to < use.from { top := length(above) > 0 ? list_pop(above, length(above) - 1) : none }
+        if use.to > use.from and use.from > before and use.to < n and (top == none or top.to >= use.to) {
+            append(out, use)
+            before := use.from
+            if top != none { append(above, top) }
+            top := use
+        }
+    }
+    return out
+}

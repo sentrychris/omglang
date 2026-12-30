@@ -15,6 +15,9 @@ needs VS Code to run the test. This is how they are made anew, and how many more
 `edit_languages.json` has what the extensions of VS Code 1.151.1 say about 18 languages (brackets, comments, indentation, `onEnterRules`), taken
 out of the running program. Those files are part of VS Code: Copyright (c) Microsoft Corporation, MIT licence.
 
+`fold_cases.mjs` (SEED COUNT), `fold.js`, `fold_test` and `fold_pick.mjs` do the same for folding: what can be folded by indentation, by marks and
+by what a language server says, all commands for it, and what becomes of closed blocks when the text changes. 2,600 cases, 4 differ.
+
 ## What differs, on purpose or not
 
 - A command that changes nothing leaves a step for Undo in VS Code. Ours leaves none; both sides of the comparison pass over them.
@@ -23,3 +26,4 @@ out of the running program. Those files are part of VS Code: Copyright (c) Micro
 - `editor.action.removeBrackets` with several carets: after the first change on a line the test does not know any more what is a string.
 - `deleteAllLeft` with several carets in one line with characters outside ASCII: VS Code is off by the difference between bytes and characters.
 - How wide emoji and Chinese are in lines that are broken at a column is not compared: that is a question of the font.
+- "Go to Next Folding Range" from the last block in the first one: VS Code goes to line 1, ours stays.

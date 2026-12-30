@@ -7,32 +7,61 @@
 #     e.folds.set([{from: 4, to: 9, kind: "comment"}, ...])      # lines; what was closed stays closed. The first line of a block stays in sight
 #     e.folds.toggle(4)    close(4)    open(4)    is_closed(4)
 #     e.folds.change([4, 20], true)                              # several at once: close them
-#     e.folds.list                                               # [{from, to, kind, closed}, ...] in the order of the text, outer ones first
+#     e.folds.flip([block, ...])                                 # those of `list` that are closed open, and the other way round
+#     e.folds.press(4, core.ALT, false)                          # a click on the arrow
+#     e.folds.list                                               # [{from, to, kind, closed, source}, ...] in the order of the text, outer ones first
 #     e.folds.at(7)                                              # the innermost one that line 7 is in, or none; around(7): all of them, inner ones first
 #     e.folds.closed()                                           # those that are closed
 #     e.folds.on_change
 #     e.hidden("diff", [[20, 90]])                               # other lines that are not to be seen, for each owner
 #
-# They move with the text until who made them makes them again. A caret that comes into a closed block opens it.
+# They move with the text until who made them makes them again (actions_fold.omg). A caret that comes into a closed block opens it.
 
+import "../../ui/core.omg" as core
 import "../base/event.omg" as event
+import "../base/util.omg" as util
+import "../text/buffer.omg" as buffer
+import "fold_ranges.omg" as ranges
 
 class Folds {
     alloc list := []
     alloc others := {}                 # owner -> [[from, to], ...]
-    alloc by_line := {}                # first line -> the outermost block that begins there
+    alloc by_line := {}                # first line -> the block that begins there
+    alloc rests := []                  # closed ones of which the text has gone: what is found at their line next is closed, too
+    alloc hidden := none               # the lines that the editor does not show because of these
     proc init(editor) {
         self.editor := editor
         self.on_change := event.Event()
     }
 
-    proc set(ranges: [Dict]) {
-        alloc shut := {}
-        for f in self.list { if f.closed { shut[f.from] := true } }
-        alloc n := self.editor.model == none ? 0 : self.editor.model.line_count()
-        alloc out := []
-        for r in ranges { if r.to > r.from and r.from >= 0 and r.to < n { append(out, {**r, kind: r.kind ?? "", closed: r.closed ?? has_key(shut, r.from)}) } }
-        self.list := sorted(out)
+    # Another text: nothing is known about it.
+    proc clear() {
+        self.list := []
+        self.rests := []
+        self.others := {}
+        self.by_line := {}
+        self.hidden := []
+        return none
+    }
+    proc lines(): Int { return self.editor.model == none ? 0 : self.editor.model.line_count() }
+    proc set(found: [Dict]) {
+        return self.update(sorted([{**r, kind: r.kind ?? "", closed: r.closed ?? false, source: r.source ?? ranges.FOUND} for r in found]))
+    }
+    # What was found in the text, in the order of the first lines. What was closed or made by hand goes with it.
+    proc update(found: [Dict]) {
+        alloc starts := {}
+        for s in self.editor.selections { starts[util.least(s[0], s[2])] := true }
+        proc inside(first: Int, last: Int): Bool {
+            for l in starts { if int(l) >= first and int(l) <= last { return true } }
+            return false
+        }
+        alloc old := []
+        for f in ranges.by_line([*self.list, *self.rests]) { if f.closed or f.source != ranges.FOUND { append(old, f.closed and inside(f.from + 1, f.to) ? {**f, closed: false} : f) } }
+        return self.put(ranges.merge(found, old, self.lines(), inside))
+    }
+    proc put(list: [Dict]) {
+        self.list := list
+        self.rests := []
         self.index()
         return self.apply()
     }
@@ -61,6 +90,25 @@ class Folds {
         alloc l := self.around(line)
         return length(l) == 0 ? none : l[0]
     }
+    # The blocks in this one (none: all), as [[block, how deep it lies: 1 for the outermost], ...].
+    proc inside(block): List {
+        alloc out := []
+        alloc open := []
+        alloc on := block == none
+        for f in self.list {
+            if block != none {
+                if not on {
+                    if f.from == block.from { on := true }
+                    continue
+                }
+                if f.from >= block.to { break }
+            }
+            loop length(open) > 0 and open[length(open) - 1] < f.to { list_pop(open, length(open) - 1) }
+            append(open, f.to)
+            append(out, [f, length(open)])
+        }
+        return out
+    }
     # What a line shows beside its number: "" for nothing, "open" or "closed".
     proc look(line: Int): String {
         alloc f := self.by_line[line] ?? none
@@ -69,30 +117,38 @@ class Folds {
     proc close(line: Int) { return self.change([line], true) }
     proc open(line: Int) { return self.change([line], false) }
     proc toggle(line: Int) { return self.change([line], not self.is_closed(line)) }
-    proc change(lines: [Int], closed: Bool) {
-        alloc any := false
-        for line in lines {
-            alloc f := self.by_line[line] ?? none
-            if f != none and f.closed != closed {
-                f.closed := closed
-                any := true
-            }
+    proc change(lines: [Int], closed: Bool) { return self.flip([f for f in [self.by_line[line] ?? none for line in lines] if f != none and f.closed != closed]) }
+    proc flip(blocks: [Dict]): Bool {
+        if length(blocks) == 0 { return false }
+        alloc done := {}
+        for f in blocks {
+            if has_key(done, f.from) { continue }
+            done[f.from] := true
+            f.closed := not f.closed
         }
-        if any { self.apply() }
-        return any
+        self.apply()
+        return true
+    }
+    # A click on the arrow of a line. With Shift or the middle button the blocks in it: all of them, and this one when they are closed already;
+    # with Alt all others that do not lie around it.
+    proc press(line: Int, held: Int, middle: Bool): Bool {
+        alloc f := self.by_line[line] ?? none
+        if f == none { return false }
+        if (held & core.ALT) != 0 {
+            alloc beside := [o for o in self.list if not (o.from <= f.from and o.to >= f.to) and not (f.from <= o.from and f.to >= o.to)]
+            alloc shut := [o for o in beside if o.closed]
+            return self.flip(length(shut) > 0 ? shut : beside)
+        }
+        alloc all := middle or (held & core.SHIFT) != 0
+        alloc list := all ? [i[0] for i in self.inside(f) if i[0].closed == f.closed] : []
+        return self.flip(f.closed or length(list) == 0 ? [*list, f] : list)
     }
     # Open all that hides a line. True when there was something.
-    proc show(line: Int): Bool {
-        alloc any := false
-        for f in self.list {
-            if f.from >= line { break }
-            if f.closed and f.to >= line {
-                f.closed := false
-                any := true
-            }
-        }
-        if any { self.apply() }
-        return any
+    proc show(line: Int): Bool { return self.show_all([line]) }
+    proc show_all(lines: [Int]): Bool {
+        alloc out := []
+        for l in lines { for f in self.around(l) { if f.closed and f.from < l { append(out, f) } } }
+        return self.flip(out)
     }
     proc hide(owner: String, ranges: [[Int]]) {
         if length(ranges) == 0 and not has_key(self.others, owner) { return none }
@@ -100,39 +156,106 @@ class Folds {
         return self.apply()
     }
     proc ranges(): [[Int]] {
-        alloc out := [[f.from + 1, f.to] for f in self.list if f.closed]
+        alloc out := []
+        alloc last := -1
+        for f in self.list { if f.closed and f.to > last {
+            append(out, [f.from + 1, f.to])
+            last := f.to
+        } }
         for owner, l in self.others { out := [*out, *l] }
         return out
     }
     proc apply() {
-        self.editor.hide_lines(self.ranges())
+        alloc list := self.ranges()
+        if self.hidden != list {
+            self.hidden := list
+            self.editor.hide_lines(list)
+        }
         self.on_change.fire(self)
         return none
     }
 
-    # The text has changed: [[first line, last line, how many are there instead], ...], from the end of the text to its beginning.
-    proc moved(changes: [[Int]]): Bool {
-        if length(self.list) == 0 and length(self.others) == 0 { return false }
+    # The text has changed (Model.on_change): from the end of the text to its beginning. True when lines have moved.
+    proc moved(changes: [Dict]): Bool {
+        if length(self.list) == 0 and length(self.others) == 0 and length(self.rests) == 0 { return false }
         alloc any := false
-        for [a, z, now] in changes {
-            alloc by := now - (z - a + 1)
+        for c in changes {
+            alloc [a, z] := [c.range[0], c.range[2]]
+            alloc by := c.lines - (z - a)
             if by == 0 { continue }
             any := true
-            for f in self.list {
-                if f.from >= z and (f.from > z or a < z) { f.from += by } elif f.from > a { f.from := -1 }
-                if f.to >= z { f.to += by } elif f.to > a { f.to := a }
+            alloc end := Ends(self.editor.model, c)
+            for f in [*self.list, *self.rests] {
+                # what is closed or made by hand takes in what is written at its ends
+                alloc grows := f.closed or f.source != ranges.FOUND
+                if f.from > z { f.from += by } elif f.from >= a { f.from := end.of(f.from, grows) }
+                if f.to > z { f.to += by } elif f.to >= a { f.to := end.of(f.to, not grows) }
             }
             for owner, l in self.others { self.others[owner] := [[r[0] > z ? r[0] + by : (r[0] > a ? a : r[0]), r[1] >= z ? r[1] + by : (r[1] > a ? a : r[1])] for r in l] }
         }
         if any {
-            self.list := [f for f in self.list if f.from >= 0 and f.to > f.from]
+            self.rests := [r2 for r2 in [*self.rests, *self.list] if r2.to == r2.from and (r2.closed or r2.source != ranges.FOUND)]
+            self.list := [f for f in self.list if f.to > f.from]
+            self.hidden := none
             for owner2, l2 in self.others { self.others[owner2] := [r for r in l2 if r[1] >= r[0]] }
             self.index()
         }
         return any
     }
-    # For restore(): the first lines of those that are closed.
-    proc state(): [Int] { return [f.from for f in self.list if f.closed] }
+    # For restore(): what is closed or made by hand, and what its lines were, because the file can be another one then.
+    proc state(): [Dict] {
+        alloc n := self.lines()
+        return [{"from": f.from, to: f.to, closed: f.closed, source: f.source, sum: self.sum_of(f)} for f in self.list if (f.closed or f.source != ranges.FOUND) and f.to < n]
+    }
+    proc restore(list: List) {
+        alloc n := self.lines()
+        alloc old := []
+        for f in list { if type_of(f) == 6 and f.to < n and f.from >= 0 and f.from < f.to and self.sum_of(f) == (f.sum ?? -1) { append(old, {**ranges.block(f.from, f.to, ""), closed: f.closed, source: f.source}) } }
+        if length(old) == 0 { return none }
+        return self.put(ranges.merge(self.list, old, n, proc(first, last) { return false }))
+    }
+    proc sum_of(f: Dict): Int {
+        alloc v := 7
+        for l in [f.from + 1, f.to] { for c in self.editor.model.line(l) { v := (v * 31 + c) % 1000003 } }
+        return v
+    }
+}
+
+# Where the ends of lines that a change has touched are now. The end of a block is a place behind the last sign of a line, and goes with the text like
+# the ends of what is marked in VS Code.
+class Ends {
+    proc init(m, c: Dict) {
+        self.c := c
+        self.old := c.old
+        self.new := c.text
+        self.at := c.range[0]
+        # what is behind the change on its last line has not changed
+        self.behind := c.at[2] < m.line_count() ? m.line_length(c.at[2]) - c.at[3] : 0
+    }
+    proc of(line: Int, stays: Bool): Int {
+        alloc c := self.c
+        alloc cut := length(self.old)
+        alloc put := length(self.new)
+        # how far behind the beginning of the change the end of this line was
+        alloc p := line == c.range[2] ? cut + self.behind : line_end(self.old, line - self.at)
+        proc before(at: Int, force: String): Bool { return p != at ? p < at : (force == "stay" or stays) }
+        if before(0, cut > 0 ? "stay" : "") { return self.at }
+        alloc same := util.least(cut, put)
+        if same > 0 and before(same, cut > put ? "stay" : "") { return self.at + buffer.newlines(self.new, 0, p) }
+        return self.at + c.lines
+    }
+}
+# Where line k of a text ends.
+proc line_end(b: Bytes, k: Int): Int {
+    alloc at := 0
+    loop at < length(b) {
+        if b[at] == 10 {
+            if k == 0 { return at }
+            k -= 1
+        }
+        at += 1
+    }
+    return at
 }
 
 proc sorted(list: [Dict]): [Dict] {
