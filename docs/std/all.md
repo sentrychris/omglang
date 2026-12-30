@@ -769,7 +769,7 @@ A web server: pages, files and services for other programs. [More](http.md)
 - [`http.error_page(status: Int, detail: String := ""): Dict`](http.md#error_page): The small page that the server itself sends for an error.
 - [`http.send_file(req: Dict, path: String, options: Dict := {}): Dict`](http.md#send_file): A file from the disk, with all that `app.files` does for one: its type, 304, parts of it.
 - [`http.pending(): Dict`](http.md#pending): "The answer comes later." Keep the request, and give the answer to `app.respond`.
-- [`http.stream(status: Int, headers: Dict := {}): Dict`](http.md#stream): An answer in pieces: the head goes out now, `app.send` sends a piece, and `app.finish` ends it.
+- [`http.stream(status: Int, headers: Dict := {}, work: Proc? := none): Dict`](http.md#stream): An answer in pieces, for what is too large for the memory or comes bit by bit.
 - [`http.header(req: Dict, name: String): String`](http.md#header): A header by its name in any case, or `""` when it was not sent.
 - [`http.body_text(req: Dict): String`](http.md#body_text): The body as text.
 - [`http.body_json(req: Dict)`](http.md#body_json): The value that was sent as JSON.
@@ -829,6 +829,7 @@ Connections over which both sides send messages at any time, as web pages have t
 - [`close(code: Int := 1000, reason: String := "")`](websocket.md#socketclose): Ends it.
 - [`websocket.connect(address: String, options: Dict := {}): Socket`](websocket.md#connect): Opens a WebSocket at an address that begins with ws:// or wss://, which is the one over TLS.
 - [`websocket.handshake(request: Dict, options: Dict := {}): Dict`](websocket.md#handshake): Says whether a request may become a WebSocket, and what to answer: the server's side of the beginning without a connection, for servers that read requests themselves.
+- [`websocket.answer(req: Dict, work: Proc, options: Dict := {}): Dict`](websocket.md#answer): The answer of a server on [std/http](http.md) to a request for a WebSocket.
 - [`websocket.accept(c, request: Dict? := none, options: Dict := {}): Socket`](websocket.md#accept): The server's side: makes a WebSocket of a connection that came.
 
 ## std/tls
@@ -846,6 +847,7 @@ Connections that nobody on the way can read or change (TLS 1.3 and 1.2). [More](
 - [`tls.connect(host: String, port: Int, options: Dict := {}): Connection`](tls.md#connect): A connection to a port of a host, once it is secure.
 - [`tls.Server(options: Dict)`](tls.md#server): What a server needs for all its connections, with the files read.
 - [`engine(): servers.Server`](tls.md#serverengine): The engine for one client, for programs that move the bytes themselves.
+- [`over(c, engine): Connection`](tls.md#serverover): The connection for an engine whose handshake is done, on top of the one that its bytes came from.
 - [`start(c): Connection`](tls.md#serverstart): The secure connection to a client that came.
 - [`tls.server(options: Dict): Server`](tls.md#server-1): The settings of a server.
 - [`tls.self_signed(names: [String] := ["localhost", "127.0.0.1", "::1"], days: Int := 365): Dict`](tls.md#self_signed): A certificate for these names and addresses, and its key, to try things out with.

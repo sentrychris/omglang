@@ -5,7 +5,8 @@
 # server's old place, tools/lib/http.omg. Here are the odd ones. The first three programs hold
 # the server and its clients in one: what a request in exactly these bytes gets
 # (requests.omg), what is answered (answers.omg), and how connections begin, wait and end
-# (running.omg), with two engines that stand in for TLS (engines.omg). Then Go's net/http is
+# (running.omg), with two engines that stand in for TLS (engines.omg). In waiting.omg the server
+# runs beside its visitors in tasks, as with listen(). Then Go's net/http is
 # asked the same some thousand odd requests, a hundred thousand damaged ones are sent, and
 # clients that others have written ask for things.
 #
@@ -53,6 +54,20 @@ if [ -z "$OMG_WINDOWS" ]; then
     sv_same "the same, interpreted" tests/server/answers.expected "$OMG_NATIVE" --vm tests/server/answers.omg "$(sv_folder answers-vm)"
 else
     echo "  (skipped: it makes links, and files whose names Windows does not take)"
+fi
+
+section "The web server: handlers that wait, answers in pieces, WebSockets"
+sv_same "what they do" tests/server/waiting.expected "$OMG_NATIVE" tests/server/waiting.omg
+# (without TLS, for whose handshakes the interpreter needs a minute)
+sed '/^-- the same over TLS/,/^-- a request/{/^-- a request/!d;}' tests/server/waiting.expected > "$SV_W/waiting.expected"
+sv_same "the same, interpreted" "$SV_W/waiting.expected" "$OMG_NATIVE" --vm tests/server/waiting.omg plain
+if [ "${OMG_TEST_C:-}" = full ] && [ -n "$(omg_c_compiler)" ]; then
+    # (the C compiler takes a minute for it)
+    if "$OMG_NATIVE" --emit-c tests/server/waiting.omg "$SV_W/waiting.c" >"$SV_W/c.log" 2>&1 && "$(omg_c_compiler)" -O0 -w "$SV_W/waiting.c" -o "$SV_W/waiting-c" -lm -ldl >>"$SV_W/c.log" 2>&1; then
+        sv_same "the same, through C" tests/server/waiting.expected "$SV_W/waiting-c"
+    else
+        fail "tests/server/waiting.omg builds through C" "$(tail -n 5 "$SV_W/c.log")"
+    fi
 fi
 
 section "The web server: connections, engines of TLS, stopping"

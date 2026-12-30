@@ -59,6 +59,7 @@ network, for programs that have many connections at once: `std/tls/engine.omg` s
 | [`connect`](#connect) | A connection to a port of a host, once it is secure. |
 | [`Server`](#server) | What a server needs for all its connections, with the files read. |
 | [`Server.engine`](#serverengine) | The engine for one client, for programs that move the bytes themselves. |
+| [`Server.over`](#serverover) | The connection for an engine whose handshake is done, on top of the one that its bytes came from. |
 | [`Server.start`](#serverstart) | The secure connection to a client that came. |
 | [`server`](#server-1) | The settings of a server. |
 | [`self_signed`](#self_signed) | A certificate for these names and addresses, and its key, to try things out with. |
@@ -177,6 +178,15 @@ engine(): servers.Server
 ```
 
 The engine for one client, for programs that move the bytes themselves.
+
+## Server.over
+
+```omg
+over(c, engine): Connection
+```
+
+The connection for an engine whose handshake is done, on top of the one that its bytes came from. For
+programs that moved the bytes themselves so far.
 
 ## Server.start
 

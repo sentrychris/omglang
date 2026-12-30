@@ -1,0 +1,359 @@
+;;;omg
+
+# Handlers of std/http that wait, answers in pieces, timers and WebSockets at the server's own port:
+# the server and its visitors are tasks of this one program. tests/server.sh compares what it
+# prints with waiting.expected.
+
+import "std/fetch" as fetch
+import "std/http" as http
+import "std/json" as json
+import "std/net" as net
+import "std/str" as str
+import "std/tasks" as tasks
+import "std/tls" as tls
+import "std/websocket" as websocket
+
+alloc noted := []
+proc note(line) { if line[:5] == "http:" { append(noted, line) } }
+
+# What the server had to say, without ports and tracebacks.
+proc notes() {
+    for line in noted {
+        if str.starts_with(line, "http: listening") or str_find(line, "\n") >= 0 { continue }
+        if line[:7] == "http:  " { continue }
+        emit f"    noted: {line}"
+    }
+    noted := []
+}
+
+# Runs a server and `work(app, base)` beside it, and says when it has not ended by itself after that.
+proc beside(name, options, routes, work) {
+    emit f"-- {name}"
+    alloc app := http.server({port: 0, host: "127.0.0.1", log: note, shutdown_timeout_ms: 300, **options})
+    routes(app)
+    app.start()
+    tasks.group(proc(g) {
+        alloc serving := g.start(proc() { app.listen() })
+        try { work(app, f"{has_key(options, "tls") ? "https" : "http"}://127.0.0.1:{app.port()}") } finally { app.stop() }
+        try { tasks.within(3000, proc() { return serving.result() }) } except _: TimeoutError {
+            emit "    it did not stop"
+            serving.cancel()
+        }
+    })
+    notes()
+}
+
+# All that the server says to exactly these bytes, or how that ended.
+proc say(app, text, ms := 2000) {
+    alloc c := net.connect("127.0.0.1", app.port(), {timeout_ms: ms})
+    alloc all := to_bytes([])
+    try {
+        c.write(text)
+        loop true {
+            alloc b := c.read()
+            if length(b) == 0 { break }
+            all := all + b
+        }
+    } except e: NetError { return bytes_to_string(all) + f"<{str.split(e, ":")[0]}>" } finally { c.close() }
+    return bytes_to_string(all)
+}
+proc soon(ms, most) { return ms < most ? "in time" : f"{ms} ms" }
+proc body(s) { return s[str_find(s, "\r\n\r\n") + 4:] }
+
+beside("one waits, the others go on", {}, proc(app) {
+    app.get("/wait/:ms", proc(req) {
+        sleep_ms(int(req.params.ms))
+        return http.text(200, req.params.ms)
+    })
+    app.get("/quick", proc(req) { return http.text(200, "quick") })
+    app.get("/both", proc(req) {
+        alloc base := f"http://127.0.0.1:{app.port()}"
+        return http.json(200, tasks.map(["/wait/100", "/wait/101", "/quick"], proc(path) { return fetch.get(base + path).text() }))
+    })
+}, proc(app, base) {
+    alloc order := []
+    alloc t := clock_ms()
+    tasks.map(["/wait/200", "/wait/60", "/quick"], proc(path) { append(order, fetch.get(base + path).text()) })
+    emit f"    {json.stringify(order)}"
+    emit f"    a handler that asks two others and itself: {fetch.get(base + "/both").text()}"
+    emit f"    200 of 100 ms: {length([x for x in tasks.map(list_repeat("/wait/100", 200), proc(path) { return fetch.get(base + path).text() }, 200) if x == "100"])}, {soon(clock_ms() - t, 2500)}"
+    # Several requests of one connection keep their order, also when the client has said good-bye.
+    alloc c := net.connect("127.0.0.1", app.port())
+    for path in ["/wait/50", "/quick", "/wait/1"] { c.write(f"GET {path} HTTP/1.1\r\nHost: a\r\n\r\n") }
+    c.finish()
+    alloc all := ""
+    loop true {
+        alloc b := c.read()
+        if length(b) == 0 { break }
+        all += bytes_to_string(b)
+    }
+    emit f"    behind one another: {json.stringify([str.split(x, "\r\n\r\n")[1] for x in str.split(all, "HTTP/1.1 200")[1:]])}"
+})
+
+beside("who has no time and who has gone", {handler_timeout_ms: 80}, proc(app) {
+    app.get("/long", proc(req) {
+        try { sleep_ms(1500) } except e: CancelledError {
+            emit "    the handler was told to end"
+            raise()
+        }
+        emit "    the handler went on"
+        return http.text(200, "late")
+    })
+    app.get("/gives-up", proc(req) { raise("CancelledError", "I do not want to") })
+    app.get("/later", proc(req) {
+        app.timer(20, proc() { app.respond(req, http.text(200, "from a timer")) })
+        return http.pending()
+    })
+    app.get("/first", proc(req) {
+        app.timer(20, proc() { app.respond(req, http.text(200, "somebody else was first")) })
+        sleep_ms(50)
+        return http.text(200, "too late")
+    })
+}, proc(app, base) {
+    alloc r := fetch.get(base + "/long")
+    emit f"    {r.status} {r.text()}"
+    # Who says no more may still want to hear the answer, so that ends with its time as well.
+    alloc c := net.connect("127.0.0.1", app.port())
+    c.write("GET /long HTTP/1.1\r\nHost: a\r\n\r\n")
+    sleep_ms(20)
+    c.close()
+    sleep_ms(100)
+    emit f"    after the visitor has gone: {app.stats().connections - 1} connections"
+    emit f"    {fetch.get(base + "/gives-up").status}"
+    emit f"    {fetch.get(base + "/later").text()}, {fetch.get(base + "/first").text()}"
+    sleep_ms(50)
+})
+
+beside("hooks, the log and what goes wrong", {log: proc(line) {
+    sleep_ms(1)
+    note(line)
+}}, proc(app) {
+    app.before(proc(req) {
+        sleep_ms(2)
+        if req.path == "/closed" { return http.text(401, "who are you?") }
+        return none
+    })
+    app.after(proc(req, res) {
+        sleep_ms(2)
+        res.headers["X-After"] := "yes"
+        return none
+    })
+    app.on_error(proc(req, e) {
+        sleep_ms(2)
+        return http.text(500, f"sorry: {e}")
+    })
+    app.get("/", proc(req) { return http.text(200, "open") })
+    app.get("/closed", proc(req) { return http.text(200, "never") })
+    app.get("/wrong", proc(req) {
+        sleep_ms(1)
+        return req.nothing
+    })
+}, proc(app, base) {
+    for path in ["/", "/closed", "/wrong"] {
+        alloc r := fetch.get(base + path)
+        emit f"    {r.status} {r.text()} {r.headers["x-after"]}"
+    }
+})
+
+alloc piece := str.repeat("0123456789", 1000)
+alloc written := 0
+proc pieces(app) {
+    app.get("/five", proc(req) {
+        return http.stream(200, {"Content-Type": "text/plain"}, proc(out) {
+            for i in 0..5 {
+                out.write(f"{i},")
+                sleep_ms(2)
+            }
+            out.write("")
+            out.write(string_bytes("end"))
+        })
+    })
+    app.get("/much", proc(req) {
+        return http.stream(200, {}, proc(out) {
+            written := 0
+            try {
+                for _ in 0..2000 {
+                    out.write(piece)
+                    written += 1
+                }
+            } except e: CancelledError | NetError {
+                emit f"    its work ends with a {str.split(e, ":")[0]}"
+                raise()
+            }
+        })
+    })
+    app.get("/breaks", proc(req) {
+        return http.stream(200, {}, proc(out) {
+            out.write("some")
+            sleep_ms(5)
+            raise("ValueError", "no more")
+        })
+    })
+    app.get("/nothing", proc(req) { return http.stream(200, {}, proc(out) { }) })
+}
+beside("answers in pieces", {}, pieces, proc(app, base) {
+    emit f"    {fetch.get(base + "/five").text()}"
+    emit f"    packed: {json.stringify([fetch.get(base + "/five", {headers: {"accept-encoding": name}}).text() for name in ["gzip", "zstd"]])}"
+    emit f"    of HTTP/1.0: {json.stringify(body(say(app, "GET /five HTTP/1.0\r\n\r\n")))}"
+    emit f"    only the head: {json.stringify(body(say(app, "HEAD /five HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")))}"
+    emit f"    none at all: {json.stringify(body(say(app, "GET /nothing HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")))}"
+    emit f"    without its end: {json.stringify(body(say(app, "GET /breaks HTTP/1.1\r\nHost: a\r\n\r\n")))}"
+    emit f"    20 MB: {length(fetch.get(base + "/much").bytes())}"
+    # Nobody reads: the work waits, and has not written all of it into the memory.
+    alloc c := net.connect("127.0.0.1", app.port())
+    c.write("GET /much HTTP/1.1\r\nHost: a\r\n\r\n")
+    sleep_ms(150)
+    alloc before := written
+    sleep_ms(100)
+    emit f"    who does not read: waits {written == before and written < 2000}, others go on: {length(fetch.get(base + "/five").text())}"
+    c.close()
+    sleep_ms(50)
+    emit f"    {app.stats().connections <= 2 ? "gone" : "still there"}"
+})
+
+beside("timers that wait", {}, proc(app) { }, proc(app, base) {
+    alloc n := 0
+    alloc at_once := 0
+    alloc most := 0
+    alloc again := app.every(10, proc() {
+        at_once += 1
+        if at_once > most { most := at_once }
+        sleep_ms(35)
+        at_once -= 1
+        n += 1
+    })
+    app.timer(5, proc() { raise("ValueError", "one that fails") })
+    sleep_ms(250)
+    app.cancel(again)
+    emit f"    again and again: {n >= 3 and n <= 8 ? "some" : n}, at once: {most}"
+})
+
+alloc all := []
+proc sockets(app) {
+    app.before(proc(req) { return req.path == "/secret" ? http.text(401, "not you") : none })
+    app.get("/hi", proc(req) { return http.text(200, "hi") })
+    app.get("/chat", proc(req) {
+        return websocket.answer(req, proc(w) {
+            append(all, w)
+            defer all := [x for x in all if x != w]
+            loop true {
+                alloc m := w.receive()
+                if m == none { break }
+                for x in all { x.send(type_of(m) == 4 ? f"{w.protocol == none ? "-" : w.protocol}: {m}" : m) }
+            }
+        }, {protocols: ["b", "a"], most: 200_000})
+    })
+    app.get("/secret", proc(req) { return websocket.answer(req, proc(w) { w.send("secret") }) })
+    app.get("/breaks", proc(req) {
+        return websocket.answer(req, proc(w) {
+            w.receive()
+            raise("ValueError", "no more")
+        })
+    })
+    app.get("/news", proc(req) {
+        return websocket.answer(req, proc(w) {
+            try {
+                for i in 0..1000 {
+                    w.send(f"{i}")
+                    sleep_ms(2)
+                }
+            } except e: NetError {
+                emit f"    news for nobody: {str.split(e, ":")[0]}, {w.code}"
+                raise()
+            }
+        })
+    })
+}
+proc visit(app, base) {
+    alloc ws := str.replace(base, "http", "ws")
+    alloc more := str.starts_with(base, "https") ? {tls: {trust: me.fingerprint}} : {}
+    alloc a := websocket.connect(ws + "/chat", {protocols: ["a"], **more})
+    alloc b := websocket.connect(ws + "/chat", more)
+    a.send("hello")
+    emit f"    {json.stringify([a.receive(), b.receive()])}"
+    b.send(str.repeat("x", 150_000))
+    emit f"    {json.stringify([length(a.receive()), length(b.receive())])}"
+    b.send([1, 2, 3])
+    emit f"    {json.stringify([a.receive(), b.receive()])}, {fetch.get(base + "/hi", more).text()}"
+    a.close(4000, "enough")
+    sleep_ms(20)
+    emit f"    left: {length(all)}, {a.code}"
+    b.send(str.repeat("x", 250_000))
+    emit f"    too much: {b.receive()} {b.code}"
+    alloc c := websocket.connect(ws + "/breaks", more)
+    c.send("x")
+    emit f"    an error: {c.receive()} {c.code}"
+    alloc d := websocket.connect(ws + "/news", more)
+    emit f"    {json.stringify([d.receive(), d.receive(), d.receive()])}"
+    d.close()
+    sleep_ms(20)
+    for path in ["/secret", "/hi", "/nowhere"] { try { websocket.connect(ws + path, more) } except e: NetError { emit f"    {path}: {e[str_find(e, "no WebSocket"):]}" } }
+    try { websocket.connect(ws + "/chat", {headers: {origin: "https://evil.example"}, **more}) } except e: NetError { emit f"    from another page: {e[str_find(e, "no WebSocket"):]}" }
+    alloc r := fetch.get(base + "/chat", more)
+    emit f"    a page: {r.status} {r.headers.upgrade} {str.trim(r.text())}"
+    alloc last := websocket.connect(ws + "/chat", more)
+    app.stop()
+    emit f"    the server stops: {last.receive()} {last.code}"
+}
+alloc me := tls.self_signed(["127.0.0.1"])
+alloc mine := {cert: me.cert, key: me.key}
+beside("WebSockets at the same port", {}, sockets, visit)
+if length(args) < 2 or args[1] != "plain" { beside("the same over TLS", {tls: tls.server(mine)}, sockets, visit) }
+
+beside("a request, the wish for a WebSocket and its first message in one go", {}, sockets, proc(app, base) {
+    alloc c := net.connect("127.0.0.1", app.port(), {timeout_ms: 1000})
+    alloc ask := "GET /chat HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    # "Hi", with a mask of zeros
+    c.write(string_bytes("GET /hi HTTP/1.1\r\nHost: a\r\n\r\n" + ask) + to_bytes([0x81, 0x82, 0, 0, 0, 0, 72, 105]))
+    alloc got := ""
+    loop str_find(got, "-: Hi") < 0 { got += bytes_to_string(c.read()) }
+    emit f"    {json.stringify([str.starts_with(got, "HTTP/1.1 200"), str_find(got, "HTTP/1.1 101") > 0, str_find(got, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") > 0])}"
+    c.write([0x88, 0x82, 0, 0, 0, 0, 3, 232])
+    emit f"    {json.stringify(c.read())} {length(c.read())}"
+    c.close()
+})
+
+emit "-- stopping"
+proc stopping(name, options, ms, work) {
+    alloc app := http.server({port: 0, host: "127.0.0.1", log: note, shutdown_timeout_ms: 300, **options})
+    alloc ended := "never"
+    app.get("/long", proc(req) {
+        try { sleep_ms(ms) } except e: CancelledError {
+            ended := "cut off"
+            raise()
+        }
+        ended := "finished"
+        return http.text(200, "done")
+    })
+    app.start()
+    alloc t := clock_ms()
+    tasks.group(proc(g) {
+        alloc serving := g.start(proc() { app.listen() })
+        alloc asking := g.start(proc() { return say(app, "GET /long HTTP/1.1\r\nHost: a\r\n\r\n") })
+        sleep_ms(30)
+        work(app, serving)
+        alloc said := asking.result()
+        emit f"    {name}: '{said == "" ? "" : body(said)}', the handler: {ended}, {soon(clock_ms() - t, ms < 1000 ? ms + 250 : 900)}"
+    })
+    noted := []
+}
+stopping("in time", {}, 100, proc(app, serving) { app.stop() })
+stopping("too long", {}, 5000, proc(app, serving) { app.stop() })
+stopping("at once", {}, 5001, proc(app, serving) {
+    app.stop()
+    app.stop()
+})
+stopping("its task is cancelled", {}, 5002, proc(app, serving) { serving.cancel() })
+
+emit "-- without tasks"
+alloc plain := http.server({port: 0, host: "127.0.0.1", log: note})
+sockets(plain)
+pieces(plain)
+plain.start()
+alloc visitor := net.connect("127.0.0.1", plain.port())
+visitor.write("GET /five HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+for _ in 0..20 { plain.poll(2) }
+emit f"    {bytes_to_string(visitor.read())[:12]}"
+plain.stop()
+plain.poll(0)
+notes()

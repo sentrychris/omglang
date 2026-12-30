@@ -2,8 +2,8 @@
 
 [`std/http`](std/http.md) is an HTTP/1.1 server written in OMG. A program imports it, says which
 proc answers for which path, and calls `listen()`. It is one process with one loop: a client that is
-slow holds up nobody else, and a thousand open connections take a few megabytes. The same code runs on
-Linux, macOS and Windows, interpreted or built.
+slow holds up nobody else, a handler that waits for something neither, and a thousand open
+connections take a few megabytes. The same code runs on Linux, macOS and Windows, interpreted or built.
 
 This page goes through it once. [Its reference](std/http.md) has every call and every option.
 A first program that uses it, step by step, is in [the guide](guide/README.md).
@@ -13,7 +13,10 @@ A first program that uses it, step by step, is in [the guide](guide/README.md).
 - [When something is wrong](#when-something-is-wrong)
 - [Forms and what is sent with them](#forms-and-what-is-sent-with-them)
 - [Files](#files)
-- [Answering later, and in pieces](#answering-later-and-in-pieces)
+- [Handlers that wait](#handlers-that-wait)
+- [Answers in pieces](#answers-in-pieces)
+- [WebSockets](#websockets)
+- [Answering later](#answering-later)
 - [Before and after the routes](#before-and-after-the-routes)
 - [HTTPS](#https)
 - [Packed answers](#packed-answers)
@@ -22,6 +25,7 @@ A first program that uses it, step by step, is in [the guide](guide/README.md).
 - [The log](#the-log)
 - [What it does with the protocol](#what-it-does-with-the-protocol)
 - [How fast it is](#how-fast-it-is)
+- [Several processors](#several-processors)
 - [The builtins underneath](#the-builtins-underneath)
 - [What it does not do](#what-it-does-not-do)
 
@@ -73,9 +77,9 @@ there, decoded. Routes are tried in the order in which they were added.
 `127.0.0.1` is this computer, and nobody else can reach the server. The option
 `host: "0.0.0.0"` lets others in, and `"::"` those with IPv6 as well.
 
-Handlers run one after the other. That makes a server simple to write, because no two of them ever
-change a variable at the same time. It also means that one that computes for a second holds up
-everybody for that second, and one that has to wait should [answer later](#answering-later-and-in-pieces).
+Handlers change places only where one of them [waits](#handlers-that-wait). That makes a server simple
+to write, because no two of them ever change a variable at the same time. It also means that one
+that computes for a second holds up everybody for that second.
 
 ## Requests and answers
 
@@ -248,11 +252,140 @@ path: do not put into it what a stranger has sent.
 Without writing a program, `omg tools/site/http_server.omg FOLDER PORT` in this repository serves a
 folder.
 
-## Answering later, and in pieces
+## Handlers that wait
 
-A handler that has nothing to say yet returns `http.pending()`, and whoever has the answer later
-gives it to `app.respond(req, answer)`. An answer in pieces begins with `http.stream`; `app.send`
-sends a piece, and `app.finish` ends it. Timers do something later (`app.timer(ms, work)`) or
+A handler may wait: for another server, for a program, for the time. The others go on meanwhile.
+
+<!-- file: weather.omg -->
+<!-- omg: not on a page -->
+```omg
+;;;omg
+import "std/fetch" as fetch
+import "std/http" as http
+import "std/tasks" as tasks
+
+alloc app := http.server({port: 8080})
+app.get("/temperature/:town", proc(req) {
+    sleep_ms(200)                    # the thermometer is slow
+    return http.text(200, f"{length(req.params.town)}")
+})
+app.get("/warmest", proc(req) {
+    alloc towns := ["Rome", "Reykjavik", "Lima"]
+    alloc all := tasks.map(towns, proc(town) { return int(fetch.get(f"http://127.0.0.1:8080/temperature/{town}").text()) })
+    return http.json(200, {warmest: towns[1], degrees: all})
+})
+app.listen()
+```
+
+<!-- omg: goes on -->
+```console
+$ omg weather.omg
+http: listening on http://127.0.0.1:8080
+```
+
+```console
+$ curl -s http://127.0.0.1:8080/warmest
+{"warmest":"Reykjavik","degrees":[4,9,4]}
+```
+
+That takes 200 milliseconds and not 600: `tasks.map` asks for all three at once, and this server answers
+three requests of its own while the handler of `/warmest` waits for them.
+
+`listen()` makes a task of [`std/tasks`](std/tasks.md) of each request. What waits is `sleep_ms`, connections
+([`std/net`](std/net.md), [`std/fetch`](std/fetch.md) and all that is built on them), programs that are
+started, `tasks.Channel` and `tasks.Lock`. Computing, files and SQLite do not wait: they hold up everybody for as long as they take, which for a
+query that finds its row by a key is some microseconds.
+
+- **What two handlers share** can change while one of them waits, and at no other time. Between
+  reading a counter and writing it back there must be no waiting, or a `tasks.Lock` around both.
+- **The time is up** after `handler_timeout_ms` (a minute): the visitor gets a 503, and the handler ends
+  where it waits, with a `CancelledError`, so its `finally` and `defer` still run.
+- **A visitor who has gone** ends the handler as well, once the connection is known to be broken. Who has only
+  said that nothing more will come still gets the answer.
+- **An error** in a handler ends that request, and no other.
+
+## Answers in pieces
+
+What is too large for the memory, or comes bit by bit, goes out while it is made:
+
+<!-- file: countdown.omg -->
+<!-- omg: not on a page -->
+```omg
+;;;omg
+import "std/http" as http
+
+alloc app := http.server({port: 8080})
+app.get("/countdown", proc(req) {
+    return http.stream(200, {"Content-Type": "text/plain"}, proc(out) {
+        for n in [3, 2, 1] {
+            out.write(f"{n}\n")
+            sleep_ms(100)
+        }
+    })
+})
+app.listen()
+```
+
+<!-- omg: goes on -->
+```console
+$ omg countdown.omg
+http: listening on http://127.0.0.1:8080
+```
+
+```console
+$ curl -sN http://127.0.0.1:8080/countdown
+3
+2
+1
+```
+
+`out.write` takes a text or bytes. It waits when the visitor reads more slowly than you write, so an
+answer of many gigabytes needs no more memory than a small one. When the visitor has gone it is a
+`NetError.Closed`, which you need not catch. If something else goes wrong in the middle, the answer has begun and no 500 can
+follow: the connection is closed without the end of the answer, so that the client sees that something is
+missing.
+
+## WebSockets
+
+A [WebSocket](std/websocket.md) begins as a request, so it has a path, goes through `before`, and has the
+port of the server, also with HTTPS:
+
+<!-- file: echo.omg -->
+<!-- omg: not on a page -->
+```omg
+;;;omg
+import "std/http" as http
+import "std/websocket" as websocket
+
+alloc everybody := []
+alloc app := http.server({port: 8080})
+app.get("/", proc(req) { return http.html(200, "<!doctype html><title>Chat</title> ...") })
+app.get("/chat", proc(req) {
+    return websocket.answer(req, proc(w) {
+        append(everybody, w)
+        defer everybody := [x for x in everybody if x != w]
+        loop true {
+            alloc message := w.receive()
+            if message == none { break }           # the visitor has closed it
+            for x in everybody { x.send(message) }
+        }
+    })
+})
+app.listen()
+```
+
+The proc has the connection for as long as it runs, and when it returns the WebSocket is closed. It
+is at home in a task of its own, so `receive` waits and holds up nobody. A web page of another site
+may not open one (403), unless the option `origins` says so. [`examples/chat.omg`](../examples/chat.omg)
+is the whole chat, with its page.
+
+For a proc that only sends, `send` notices as well when the visitor has closed.
+
+## Answering later
+
+`http.pending()` says that the answer comes from somewhere else in the program, which gives it to
+`app.respond(req, answer)`. In the same way `http.stream` without a proc begins an answer whose
+pieces come from `app.send`, until `app.finish`. Timers do something later (`app.timer(ms, work)`) or
 again and again (`app.every(ms, work)`), until `app.cancel(id)`.
 
 <!-- file: later.omg -->
@@ -261,44 +394,26 @@ again and again (`app.every(ms, work)`), until `app.cancel(id)`.
 ;;;omg
 import "std/http" as http
 
+alloc waiting := []
 alloc app := http.server({port: 8080})
-app.get("/slow", proc(req) {
-    app.timer(200, proc() { app.respond(req, http.text(200, "worth the wait\n")) })
+app.get("/news", proc(req) {
+    append(waiting, req)
     return http.pending()
 })
-app.get("/countdown", proc(req) {
-    alloc n := 3
-    alloc id := 0
-    id := app.every(100, proc() {
-        app.send(req, f"{n}\n")
-        n -= 1
-        if n == 0 { app.cancel(id) app.finish(req) }
-    })
-    return http.stream(200, {"Content-Type": "text/plain"})
+app.post("/news", proc(req) {
+    for one in waiting { app.respond(one, http.text(200, http.body_text(req))) }
+    waiting := []
+    return http.empty(204)
 })
 app.listen()
-```
-
-<!-- omg: goes on -->
-```console
-$ omg later.omg
-http: listening on http://127.0.0.1:8080
-```
-
-```console
-$ curl -s http://127.0.0.1:8080/slow
-worth the wait
-$ curl -sN http://127.0.0.1:8080/countdown
-3
-2
-1
 ```
 
 `respond`, `send` and `finish` return `false` when nobody waits any more: the client has gone, or it
 waited for longer than `handler_timeout_ms` and got a 503. Who sends faster than the client reads
 fills the memory; `app.backlog(req)` says how many bytes are still waiting.
 
-A program that has something else to do between requests drives the loop itself:
+A program that has something else to do between requests drives the loop itself. There are no tasks
+then, and a handler that waits holds up everybody:
 
 <!-- omg: part -->
 ```omg
@@ -438,7 +553,9 @@ that is 512 MiB, if as many addresses as it takes send bodies at the same time.
 
 Ctrl-C, SIGTERM or `app.stop()` end a server in good order: nobody new comes in, connections
 without a request are closed, and requests that have come in, also those that nobody has looked at
-yet, have 10 seconds (`shutdown_timeout_ms`, or `app.stop(ms)`) to be answered. Then `app.listen()` returns, so that the program can save what it has to.
+yet, have 10 seconds (`shutdown_timeout_ms`, or `app.stop(ms)`) to be answered. The other side of a
+WebSocket is told that the server goes away. Handlers that are still waiting after that time end there, with a
+CancelledError. Then `app.listen()` returns, so that the program can save what it has to.
 A second Ctrl-C, or a second `stop()`, ends it at once. A handler that calls `app.stop()` still gets
 its own answer out.
 
@@ -485,6 +602,20 @@ processor time that it took for one request:
 More than half of that is the system's: reading, writing, and waiting for the next one.
 `omg app.omg` runs machine code too, so it is as fast as the built server.
 `tools/dev/http-bench.omg` measures any server: `bench -c 50 -n 20000 http://127.0.0.1:8080/`.
+
+## Several processors
+
+One server uses one processor. This runs it once for each, and the system shares the connections out:
+
+<!-- omg: part -->
+```omg
+app.start()
+workers.copies(proc(i) { app.listen() })
+```
+
+The copies ([`std/workers`](std/workers.md)) have nothing in common but the port. What a handler keeps in a variable, only
+its own copy knows: sessions, counters and the like belong into a database then. When a copy
+crashes, another one takes its place. On Windows there is one copy.
 
 ## The builtins underneath
 
@@ -665,7 +796,5 @@ builtins work under Node, and the `tcp_*` and `udp_*` ones and
 ## What it does not do
 
 - **HTTP/2 and HTTP/3.** A proxy in front (nginx, Caddy) can speak them for it.
-- **WebSockets on the same port.** `std/websocket` has a server of its own.
 - **More than 4,000 connections at once.** A program can have 4,096 connections, pipes and terminals open.
-- **More than one core.** It is one loop. To use more, run several on different ports behind a proxy.
 - **Files that come in pieces.** A body is read whole, in forms too, up to `max_body_bytes`.

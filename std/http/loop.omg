@@ -33,6 +33,7 @@ alloc QUICK_TURN := 1_048_576  # and after so many bytes it is somebody else's t
 alloc SLOW_TURN := 65_536      # or after so many that had to be packed or sealed. Either takes about a millisecond
 alloc LINGER_MS := 500
 alloc LINGER_BYTES := 1_048_576
+alloc AT_ONCE := 16       # so many requests are read before their handlers run
 alloc MOST_WAITING := 262_144  # who writes an answer in pieces waits when so many bytes are still to go
 alloc FIRST_MS := 500          # for a first request, once the server is about to stop
 
@@ -152,6 +153,20 @@ class Connection {
     }
 }
 
+# A task that runs handlers.
+class Hand {
+    proc init() {
+        self.task := none
+        self.over := false
+    }
+
+    # Ends the work that it is at, and takes on no other.
+    proc cancel() {
+        self.over := true
+        return self.task.cancel()
+    }
+}
+
 # What the `work` of an answer in pieces writes to.
 class Pieces {
     proc init(loop_, c: Connection) {
@@ -202,7 +217,8 @@ class Loop {
         self.log_fails := false         # could the last line of the log not be written?
         # With tasks, that is while serve() runs:
         self.group := none              # what the tasks of the handlers belong to
-        self.begun := false             # has one been started that did not have its turn yet?
+        self.jobs := []                 # what is waiting for a task: [connection, request], or [none, timer]
+        self.jobs_at := 0
         self.bell := none               # two sockets: what is written to one wakes the loop at the other
         self.asleep := false            # does the loop wait for sockets?
     }
@@ -526,19 +542,23 @@ class Loop {
 
     # --- answers -----------------------------------------------------------------------------
 
-    # The first line of an answer and its headers, each `[name, value]`, as they go out.
-    proc _head(c: Connection, status: Int, fields: [List], chunked: Bool, close: Bool): String {
+    # The first line of an answer and its headers as they go out. `fields` has a name, its value, the next
+    # name, and so on, all of them good.
+    proc _head(c: Connection, status: Int, fields: [String], chunked: Bool, close: Bool): String {
         alloc server := self.o.server_name == "" ? "" : f"Server: {self.o.server_name}\r\n"
-        alloc lines := [f"HTTP/1.1 {status} {answers.reason(status)}\r\n{server}Date: {self.date_http}\r\n"]
-        for field in fields { append(lines, answers.header_lines(field[0], field[1])) }
-        if chunked { append(lines, "Transfer-Encoding: chunked\r\n") }
-        if close {
-            append(lines, "Connection: close\r\n")
-        } elif c.req.version == "1.0" {
-            append(lines, "Connection: keep-alive\r\n")
+        alloc head := f"HTTP/1.1 {status} {answers.reason(status)}\r\n{server}Date: {self.date_http}\r\n"
+        alloc i := 0
+        loop i < length(fields) {
+            head += f"{fields[i]}: {fields[i + 1]}\r\n"
+            i += 2
         }
-        append(lines, "\r\n")
-        return list_join(lines, "")
+        if chunked { head += "Transfer-Encoding: chunked\r\n" }
+        if close {
+            head += "Connection: close\r\n"
+        } elif c.req.version == "1.0" {
+            head += "Connection: keep-alive\r\n"
+        }
+        return head + "\r\n"
     }
 
     # Writes the answer `res` to the request the connection is on. May raise (a file that
@@ -563,7 +583,7 @@ class Loop {
         alloc vary := ""
         alloc ranges := false
         alloc plain := not has_key(res, "compress") or res.compress != false
-        alloc fields := []
+        alloc fields: [String] := []
         if has_key(res, "headers") {
             for name, value in res.headers {
                 alloc key := text.lower(name)
@@ -582,13 +602,13 @@ class Loop {
                 } elif key == "accept-ranges" {
                     ranges := true
                 } else {
-                    append(fields, [name, value])
+                    answers.add_header(fields, name, value)
                 }
             }
         }
         if kind == none and not bodyless and (size > 0 or is_stream) {
             kind := textual ? "text/plain; charset=utf-8" : "application/octet-stream"
-            append(fields, ["Content-Type", kind])
+            fields := [*fields, "Content-Type", kind]
         }
 
         # Smaller, if that is wanted and does something.
@@ -602,10 +622,10 @@ class Loop {
         # HTTP/1.0 has no chunks, and nobody knows how long this gets.
         if in_pieces and packed != "" and req.version == "1.0" { packed := "" }
         if packed != "" and etag != none and etag[:2] != "W/" { etag := "W/" + etag }
-        if etag != none { append(fields, ["ETag", etag]) }
-        if vary != "" { append(fields, ["Vary", vary]) }
-        if ranges and packed == "" { append(fields, ["Accept-Ranges", "bytes"]) }
-        if packed != "" and not bodyless { append(fields, ["Content-Encoding", packed]) }
+        if etag != none { answers.add_header(fields, "ETag", etag) }
+        if vary != "" { answers.add_header(fields, "Vary", vary) }
+        if ranges and packed == "" { fields := [*fields, "Accept-Ranges", "bytes"] }
+        if packed != "" and not bodyless { fields := [*fields, "Content-Encoding", packed] }
 
         alloc chunked := false
         if is_stream or in_pieces and packed != "" {
@@ -621,7 +641,7 @@ class Loop {
                 size := length(body)
                 textual := false
             }
-            append(fields, ["Content-Length", size])
+            fields := [*fields, "Content-Length", f"{size}"]
         }
         alloc head := self._head(c, status, fields, chunked, close)
 
@@ -735,25 +755,67 @@ class Loop {
         return false
     }
 
-    # The request has been read in full: run its handler, in a task of its own if there are tasks.
+    # The request has been read in full: run its handler, in a task if there are tasks.
     proc _dispatch(c: Connection) {
         alloc req := c.req
         c.state := WAITING
         c.deadline := self.now + self.o.handler_timeout_ms
         c.want_read := not c.eof and length(c.inbuf) < self.o.max_header_bytes
         if self.group == none { return self._work(c, req) }
-        self.begun := true
-        c.task := self.group.start(proc() {
-            try { self._work(c, req) } except e: CancelledError {
-                # Usually it was us, because the visitor has gone or the time is up. If the handler has made
-                # this error itself, the visitor still waits.
-                if c.task != none and c.serial == req.serial {
-                    self.trouble(f"{req.method} {req.path} failed: {e}", traceback())
-                    self.close(c)
-                }
+        append(self.jobs, [c, req])
+    }
+
+    # Whether there is work for one more task. One does all that is there, one after the other,
+    # until somebody in it has to wait: the rest gets another one then. So handlers that never wait
+    # do not cost a task each, and those that do hold up nobody.
+    proc _start_hand(): Bool {
+        if self.jobs_at == length(self.jobs) {
+            if self.jobs_at > 0 { self.jobs := [] }
+            self.jobs_at := 0
+            return false
+        }
+        alloc hand := Hand()
+        hand.task := self.group.start(proc() {
+            loop self.running and not hand.over and self.jobs_at < length(self.jobs) {
+                alloc [c, what] := self.jobs[self.jobs_at]
+                self.jobs[self.jobs_at] := none
+                self.jobs_at += 1
+                if c == none { self._work_timer(what) } else { self._work_for(hand, c, what) }
             }
             self._ring()
         })
+        return true
+    }
+
+    # The handlers go until they wait or have ended, which most have after this. false: the server has
+    # stopped meanwhile.
+    proc _work_off(): Bool {
+        loop self._start_hand() {
+            tasks.pause()
+            if not self.running { return false }
+        }
+        return true
+    }
+
+    proc _work_for(hand: Hand, c: Connection, req: Dict) {
+        # The visitor may have gone meanwhile.
+        if c.state != WAITING or c.serial != req.serial { return none }
+        c.task := hand
+        try { self._work(c, req) } except e: CancelledError {
+            # Usually it was us, because the visitor has gone or the time is up. If the handler has made
+            # this error itself, the visitor still waits.
+            if c.task == hand and c.serial == req.serial and not hand.over and self.running {
+                self.trouble(f"{req.method} {req.path} failed: {e}", traceback())
+                c.task := none
+                if c.state == WAITING { self._respond(c, answers.error_page(500)) } else { self.close(c) }
+            }
+        }
+    }
+
+    # A timer can wait as well. What comes again leaves out a time at which it is still at work.
+    proc _work_timer(t: List) {
+        alloc work := t[1]
+        try { work() } except e { self.trouble(f"a timer failed: {e}", traceback()) } finally { t[3] := false }
     }
 
     # Run the handler, and answer with what it returns.
@@ -781,6 +843,10 @@ class Loop {
         # The handler may have answered already through respond(), or the connection may be gone.
         if c.state != WAITING or c.serial != req.serial { return none }
         if type_of(res) == 6 and has_key(res, "take") { return self._give_away(c, req, res) }
+        if self.group == none and type_of(res) == 6 and has_key(res, "work") {
+            self.trouble(f"{req.method} {req.path}: an answer that is written in pieces would hold up everybody else here: run the server with listen()")
+            return self._respond(c, answers.error_page(500))
+        }
         alloc task := c.task
         c.task := none
         if type_of(res) == 6 and has_key(res, "pending") { return none }
@@ -1250,14 +1316,9 @@ class Loop {
                 try { work() } except e { self.trouble(f"a timer failed: {e}", traceback()) }
                 continue
             }
-            # It can wait as well. What comes again leaves out a time at which it is still at work.
             if t[3] { continue }
             t[3] := true
-            self.begun := true
-            self.group.start(proc() {
-                try { work() } except e { self.trouble(f"a timer failed: {e}", traceback()) } finally { t[3] := false }
-                self._ring()
-            })
+            append(self.jobs, [none, t])
         }
     }
 
@@ -1285,11 +1346,8 @@ class Loop {
             return false
         }
 
-        # Those that have begun go until they wait or have ended, which most have after this.
-        if self.begun {
-            self.begun := false
-            tasks.pause()
-            if not self.running { return false }
+        if length(self.jobs) > 0 {
+            if not self._work_off() { return false }
             now := self.clock()
         }
 
@@ -1334,6 +1392,8 @@ class Loop {
             } else {
                 alloc c := self._at(h)
                 if c != none { self._readable(c) }
+                # (not all that have come first: what was just read is still near the processor)
+                if length(self.jobs) >= AT_ONCE and not self._work_off() { return false }
             }
         }
         for h in got[1] {
@@ -1385,7 +1445,10 @@ class Loop {
         if fine { c.task := task }
         loop fine and self.backlog(req) > MOST_WAITING {
             c.own := true
-            try { tcp_poll([], [c.h], 1000) } finally { c.own := false }
+            try { tcp_poll([], [c.h], 1000) } except e: CancelledError {
+                # The loop has seen first that the visitor has gone. It is the same error as when we do.
+                if c.state != CLOSED or not self.running { raise() }
+            } finally { c.own := false }
             fine := self.of(req) != none and c.state == STREAM
             if not fine { break }
             self.clock()

@@ -36,9 +36,10 @@ A handler is a proc that takes a request and gives an answer. The request is a d
 The answer is a dict as well, `{status: 200, headers: {...}, body: ...}` with a text or a byte
 list as its body, and `text`, `html`, `json`, `send_file` and the others here make one.
 
-The server is one loop. Clients that are slow or say nothing hold up nobody, but handlers
-run one after the other: one that computes for a second holds up everybody for a
-second. One that has to wait for something returns `pending()` and answers later.
+A handler may wait, for another server, a program or the time: the others go on meanwhile, because
+each request is a task of `std/tasks`. What two handlers share can change while one of them waits, and
+at no other time. One that computes for a second, or asks a database in a file, does not
+wait: it holds up everybody for that second. `workers.copies` runs the server once for each processor.
 
 `docs/09-http-server.md` tells it from the beginning.
 
@@ -54,7 +55,7 @@ second. One that has to wait for something returns `pending()` and answers later
 | [`error_page`](#error_page) | The small page that the server itself sends for an error. |
 | [`send_file`](#send_file) | A file from the disk, with all that `app.files` does for one: its type, 304, parts of it. |
 | [`pending`](#pending) | "The answer comes later." Keep the request, and give the answer to `app.respond`. |
-| [`stream`](#stream) | An answer in pieces: the head goes out now, `app.send` sends a piece, and `app.finish` ends it. |
+| [`stream`](#stream) | An answer in pieces, for what is too large for the memory or comes bit by bit. |
 | [`header`](#header) | A header by its name in any case, or `""` when it was not sent. |
 | [`body_text`](#body_text) | The body as text. |
 | [`body_json`](#body_json) | The value that was sent as JSON. |
@@ -243,10 +244,27 @@ app.get("/slow", proc(req) {
 ## stream
 
 ```omg
-http.stream(status: Int, headers: Dict := {}): Dict
+http.stream(status: Int, headers: Dict := {}, work: Proc? := none): Dict
 ```
 
-An answer in pieces: the head goes out now, `app.send` sends a piece, and `app.finish` ends it.
+An answer in pieces, for what is too large for the memory or comes bit by bit. The head goes out
+first, and then `work` runs and writes the pieces, each a text or bytes:
+
+```omg
+app.get("/numbers", proc(req) {
+    return http.stream(200, {"Content-Type": "text/csv"}, proc(out) {
+        for row in db.query("SELECT * FROM numbers") { out.write(f"{row.id},{row.n}\n") }
+    })
+})
+```
+
+`out.write` waits while the visitor has not taken what came before, so a slow one costs no memory.
+When the visitor has gone, `out.write` is a NetError.Closed, and if `work` waits for something else at
+that time, that is a CancelledError; you need not catch either. Any other error in `work` is written to
+the log and ends the connection, so that the client sees that something is missing. `work`
+needs a server that runs with `app.listen()`.
+
+Without `work`, `app.send` sends the pieces, from wherever you like, and `app.finish` ends the answer:
 
 ```omg
 app.get("/clock", proc(req) {
@@ -521,7 +539,7 @@ not is a ValueError.
 | `header_timeout_ms` | `10000` | From the first byte of a request to the end of its headers, or it is a 408. |
 | `body_timeout_ms` | `30000` | To the end of its body, or it is a 408. |
 | `write_timeout_ms` | `30000` | For a client that does not take its answer. |
-| `handler_timeout_ms` | `60000` | For a `pending()` that nobody answers. It is a 503 then. |
+| `handler_timeout_ms` | `60000` | For a handler that waits, or a `pending()` that nobody answers. It is a 503 then, and the handler ends where it waits, with a CancelledError. |
 | `shutdown_timeout_ms` | `10000` | How long a stop waits for requests that are being answered. |
 | `handle_signals` | `true` | Stop in good order on Ctrl-C and SIGTERM. |
 | `server_name` | `"omg-http"` | The header `Server`; `""`: none. |
@@ -675,7 +693,16 @@ or to the error output, with the lines of the program that it went through; a
 listen(): Bool
 ```
 
-Serves until the server is stopped: by `stop`, by Ctrl-C or by SIGTERM.
+Serves until the server is stopped: by `stop`, by Ctrl-C or by SIGTERM. Each request has a task, so
+its handler, the hooks and the proc for the log may wait. With several processors, one
+copy of the server for each:
+
+```omg
+app.start()
+workers.copies(proc(i) { app.listen() })
+```
+
+They share the port and nothing else: what a handler keeps in a variable, only its copy knows.
 
 ## Server.start
 
@@ -684,7 +711,9 @@ start(): Bool
 ```
 
 For programs that do something else as well: `start()` begins to listen, and each
-`poll(ms)` serves for up to so long. It is false once the server has stopped.
+`poll(ms)` serves for up to so long. It is false once the server has stopped. Without tasks:
+handlers run one after the other, and while one waits nobody is served. So a `stream` with
+`work` and `websocket.answer` are a 500 here.
 
 ```omg
 app.start()
@@ -765,7 +794,7 @@ wait until this has gone down.
 timer(ms: Int, work: Proc): Int
 ```
 
-Calls `work()` once, in `ms`. Gives a number for `cancel`.
+Calls `work()` once, in `ms`. Gives a number for `cancel`. With `listen` it may wait.
 
 ## Server.every
 
@@ -773,7 +802,7 @@ Calls `work()` once, in `ms`. Gives a number for `cancel`.
 every(ms: Int, work: Proc): Int
 ```
 
-Calls `work()` every `ms`.
+Calls `work()` every `ms`. If it is still at work when it is time again, that time is left out.
 
 ## Server.cancel
 

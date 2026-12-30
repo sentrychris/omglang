@@ -18,7 +18,8 @@ w.close()
 ```
 
 A text arrives as a String and bytes as Bytes, each whole and in order. The other side of a chat
-or a game is [accept](#accept).
+or a game is [answer](#answer) in a server on [std/http](http.md), or [accept](#accept) for a
+connection of your own.
 
 The usual end is `none` from `receive`. What goes wrong is a `NetError` with the address:
 `NetError.Closed` when the connection is lost, `NetError.Http` when the other side does not
@@ -45,6 +46,7 @@ there.
 | [`Socket.close`](#socketclose) | Ends it. |
 | [`connect`](#connect) | Opens a WebSocket at an address that begins with ws:// or wss://, which is the one over TLS. |
 | [`handshake`](#handshake) | Says whether a request may become a WebSocket, and what to answer: the server's side of the beginning without a connection, for servers that read requests themselves. |
+| [`answer`](#answer) | The answer of a server on [std/http](http.md) to a request for a WebSocket. |
 | [`accept`](#accept) | The server's side: makes a WebSocket of a connection that came. |
 
 ## Engine
@@ -204,6 +206,36 @@ several times joined with ", ". When it has a `version` as well, that must be "1
 has the fields `ok`, `status`, `reply` (the bytes that have to be sent either way), `why` (a text
 when it is not `ok`), `protocol`, and `engine`, an [Engine](#engine) for all that comes behind
 the request. The options are those of [accept](#accept).
+
+## answer
+
+```omg
+websocket.answer(req: Dict, work: Proc, options: Dict := {}): Dict
+```
+
+The answer of a server on [std/http](http.md) to a request for a WebSocket. When all is well, the
+connection becomes one, and `work` gets the [Socket](#socket); when `work` ends, it is closed.
+
+```omg
+app.get("/live", proc(req) {
+    return websocket.answer(req, proc(w) {
+        loop true {
+            alloc message := w.receive()
+            if message == none { break }
+            w.send("You said: " + message)
+        }
+    })
+})
+```
+
+Each has a task of its own, so `work` may wait as long as it likes, and send to others. Hooks of
+`before` run first, as for each request. A request that is none for a WebSocket, or
+from a page of another site, gets the answer that says so, and `work` does not run. A visitor who
+has gone is a NetError.Closed in `work`; you need not catch it. When the server stops, the
+other side gets the code 1001, and `work` ends where it waits, with a CancelledError. The options
+are those of [accept](#accept).
+
+The server has to run with `app.listen()`.
 
 ## accept
 
