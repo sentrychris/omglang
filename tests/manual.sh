@@ -38,8 +38,10 @@ manual_check() {
 pages_are_made() { manual_doc --is-made docs/std --contents tools/doc/std.toml $manual_std; }
 examples_native() { manual_doc --test $manual_here; }
 examples_vm() { manual_doc --with "$OMG_NATIVE --vm" --test $manual_others; }
-pages_native() { manual_doc --test $manual_pages; }
-pages_vm() { manual_doc --with "$OMG_NATIVE --vm" --test $manual_pages; }
+# Each with a person of its own: what a program keeps for the next time (docs/guide/07) is on a Mac
+# where no variable but HOME can lead it.
+pages_native() { mkdir "$MANUAL_W/one"; HOME="$MANUAL_W/one" manual_doc --test $manual_pages; }
+pages_vm() { mkdir "$MANUAL_W/two"; HOME="$MANUAL_W/two" manual_doc --with "$OMG_NATIVE --vm" --test $manual_pages; }
 
 # Every name in the compiler's list has a line in the page.
 builtins_are_told() {
