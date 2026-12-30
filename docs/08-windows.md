@@ -80,6 +80,10 @@ what it `emit`s is gone. An error that ends it comes in a box with the traceback
 `process_start` and a stream of their own get no terminal either; others still open one. On Linux and
 macOS `--window` changes nothing, so the line can stay the same.
 
+`--icon game.png` gives it a picture, for Explorer, the taskbar and its own window: a square PNG of 256 x 256
+pixels (512 or 1024 are made smaller), or an `.ico`, which goes in as it is. A program for the terminal can have one too.
+From a PNG `omg` makes the sizes that Windows asks for, from 16 to 256 pixels.
+
 ## Rebuilding the toolchain
 
 After changing anything in `src\`:

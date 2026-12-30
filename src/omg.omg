@@ -17,7 +17,7 @@
 #   omg --check <file.omg>             Static-check without running
 #   omg --build <in.omg> [<out>]       Build a native executable
 #       [--target linux-x64 | linux-arm64 | macos-arm64 | macos-x64 | windows-x64 | windows-arm64 | c]
-#       [--debug | --steps] [--window | --raw]
+#       [--debug | --steps] [--window | --raw] [--icon <picture>]
 #   omg --build --many <list> <out>    Several programs in one executable
 #   omg --emit-c [--raw] <in> <out.c>  Write the program as C source
 #   omg --emit-js <in> <out.js>        Write the program as JavaScript
@@ -58,6 +58,9 @@ import "typing.omg" as typing
 import "backends/raw-c.omg" as rawc
 import "backends/native-js.omg" as njs
 import "backends/native-x64.omg" as nx
+import "backends/macho.omg" as macho
+import "backends/icons.omg" as icons
+import "backends/app.omg" as app
 
 # Human-facing version string, printed by --version and the REPL
 # banner. (The frozen Rust runtime has its own copy in rust/Cargo.toml,
@@ -872,19 +875,101 @@ proc machine_runtime(target: String): List {
     return bc.from_compiler(compile_guarded(step, name, text))
 }
 
+# The file of --icon, and what is in it.
+alloc icon := ""
+alloc icon_bytes := []
+
+# What icons.omg makes of the picture for --icon.
+proc with_icon(make: Proc) {
+    try { return make() } except err {
+        exit_with_error(f"omg --build --icon: '{icon}': {err[length("ValueError: "):]}")
+    }
+}
+
 # --build for MACHINES: bytecode straight to machine code and from there to an
-# ELF or PE file, all in this process.
+# ELF, PE or Mach-O file, all in this process.
 proc build_native(in_path: String, out_path: String, target: String, debug: Bool) {
+    if starts_with(target, "macos-") {
+        loop ends_with(out_path, ".app/") { out_path := out_path[:length(out_path) - 1] }
+        if ends_with(out_path, ".app") { return build_app(in_path, out_path, target, debug) }
+    }
+    if length(icon) > 0 and starts_with(target, "windows-") == false {
+        exit_with_error("omg --build --icon: a picture belongs into a program for Windows, or into NAME.app for macOS, not into '" + out_path + "'")
+    }
     if starts_with(target, "windows-") and ends_with(out_path, ".exe") == false and ends_with(out_path, ".EXE") == false {
         out_path := out_path + ".exe"
     }
+    alloc image := native_image(in_path, target, debug)
+    proc step() { return icons.into_exe(image, icon_bytes) }
+    if length(icon) > 0 { image := with_icon(step) }
+    write_program(out_path, image)
+    emit "built: " + out_path
+}
+
+proc native_image(in_path: String, target: String, debug: Bool): [Int] {
     alloc parsed := ordinary_bytecode_for("--build", in_path, debug)
     alloc runtime := machine_runtime(target)
     if has_key(LINKERS, target) and nx.uses_libraries(parsed) {
         nx.set_linker(dynamic_linker(target) ?? LINKERS[target][0])
     }
-    alloc image := nx.generate(parsed, runtime, target, in_path)
-    write_program(out_path, image)
+    return nx.generate(parsed, runtime, target, in_path)
+}
+
+# The files in the folder `dir` and those below it, but for what a signature leaves out: [path
+# from Contents on, what is in it].
+proc files_below(dir: String, path: String): List {
+    alloc out := []
+    for name in read_dir(dir) {
+        alloc file := dir + "/" + name
+        alloc kind := (file_info(file) ?? {kind: "none"}).kind
+        if kind == "dir" {
+            out += files_below(file, path + "/" + name)
+        } elif kind != "file" {
+            exit_with_error(f"omg --build: '{file}' is neither a file nor a folder, and only those can be signed")
+        } elif app.left_out(path + "/" + name) == false {
+            append(out, [path + "/" + name, file_bytes(file)])
+        }
+    }
+    return out
+}
+
+# --build for macOS into NAME.app: the folder that the Finder starts, with a signature for all
+# of it. What is in its Resources already belongs to the program and is signed too, and an
+# Info.plist that somebody has changed stays as it is.
+proc build_app(in_path: String, out_path: String, target: String, debug: Bool) {
+    alloc name := out_path[:length(out_path) - 4]
+    for i in 0..length(name) { if name[length(name) - 1 - i] == "/" or on_windows() and name[length(name) - 1 - i] == "\\" {
+        name := name[length(name) - i:]
+        break
+    } }
+    if name == "" { exit_with_error("omg --build: '" + out_path + "' needs a name before .app") }
+    proc picture() { return icons.for_macos(icon_bytes) }
+    alloc has_icon := length(icon) > 0
+    alloc shown := has_icon ? with_icon(picture) : []
+
+    alloc inside := out_path + "/Contents"
+    alloc arm := target == "macos-arm64"
+    alloc plist := app.info(name, has_icon, arm)
+    if file_exists(inside + "/Info.plist") {
+        alloc there := source_text(inside + "/Info.plist")
+        if (there in [app.info(name, has_icon == false, arm), app.info(name, has_icon, arm == false), app.info(name, has_icon == false, arm == false)]) == false { plist := there }
+    }
+    proc folders() { for part in ["MacOS", "Resources", "_CodeSignature"] { make_dir(inside + "/" + part) } }
+    or_say("make", inside, folders)
+    if has_icon { write_out(inside + "/Resources/icon.icns", "wb", shown) }
+    alloc resources := app.resources(files_below(inside + "/Resources", "Resources"))
+    alloc hashes := []
+    for text in [plist, resources] {
+        alloc hash := to_bytes([])
+        alloc bytes := string_bytes(text)
+        macho.sha256(hash, bytes, 0, length(bytes))
+        append(hashes, hash)
+    }
+    macho.seal(app.said(plist, "CFBundleIdentifier") ?? name, hashes[0], hashes[1])
+    alloc image := native_image(in_path, target, debug)
+    write_program(inside + "/MacOS/" + name, image)
+    write_out(inside + "/Info.plist", "wb", string_bytes(plist))
+    write_out(inside + "/_CodeSignature/CodeResources", "wb", string_bytes(resources))
     emit "built: " + out_path
 }
 
@@ -2036,6 +2121,9 @@ proc usage() {
     emit "                                      be seen at every line: for omg-debug"
     emit "      [--window]                      a program that lives in its window:"
     emit "                                      Windows opens no terminal beside it"
+    emit "      [--icon <picture>]              what Windows and macOS show for it: a PNG"
+    emit "                                      of 256 x 256, .ico or .icns. For macOS"
+    emit "                                      <out> is <name>.app then, a folder"
     emit "      [--raw]                         a raw-mode program for Linux, with no"
     emit "                                      runtime in it; with --target c for the"
     emit "                                      processor of this computer"
@@ -2186,6 +2274,12 @@ if cmd == "-h" or cmd == "--help" {
         } elif args[ai] == "--window" {
             window := true
             ai := ai + 1
+        } elif args[ai] == "--icon" {
+            if ai + 1 >= length(args) {
+                exit_with_error("omg --build: --icon needs a file with a picture (.png, .ico or .icns)")
+            }
+            icon := args[ai + 1]
+            ai := ai + 2
         } elif args[ai] == "--many" {
             several := true
             ai := ai + 1
@@ -2201,7 +2295,7 @@ if cmd == "-h" or cmd == "--help" {
         }
     }
     if length(paths) < 1 or length(paths) > 2 {
-        exit_with_error("usage: omg --build <in.omg> [<out>] [--target " + list_join(MACHINES, " | ") + " | c] [--debug | --steps] [--window | --raw]")
+        exit_with_error("usage: omg --build <in.omg> [<out>] [--target " + list_join(MACHINES, " | ") + " | c] [--debug | --steps] [--window | --raw] [--icon <picture>]")
     }
     alloc in_path := paths[0]
     alloc out_path := strip_omg(in_path)
@@ -2209,11 +2303,12 @@ if cmd == "-h" or cmd == "--help" {
         out_path := paths[1]
     }
     if several and (raw or length(paths) < 2) {
-        exit_with_error("usage: omg --build --many <list> <out> [--target " + list_join(MACHINES, " | ") + " | c] [--debug | --steps] [--window]")
+        exit_with_error("usage: omg --build --many <list> <out> [--target " + list_join(MACHINES, " | ") + " | c] [--debug | --steps] [--window] [--icon <picture>]")
     }
     if length(paths) == 2 { not_over_source("--build", in_path, out_path) }
     if raw {
         if window { exit_with_error("omg --build: --raw and --window do not go together") }
+        if length(icon) > 0 { exit_with_error("omg --build: --raw and --icon do not go together") }
         if target == "c" {
             if debug { exit_with_error("omg --build --raw --debug: only linux-x64 and linux-arm64 are supported, not c") }
             build_raw_c(in_path, out_path)
@@ -2232,6 +2327,10 @@ if cmd == "-h" or cmd == "--help" {
         is_debug_there(debug, target)
         if window and target == "c" {
             exit_with_error("omg --build --window: windows are for machine code, not for --target c")
+        }
+        if length(icon) > 0 {
+            if target == "c" { exit_with_error("omg --build --icon: pictures are for machine code, not for --target c") }
+            icon_bytes := file_bytes(icon)
         }
         nx.debug_wanted(debug, current_dir)
         nx.window_wanted(window and starts_with(target, "windows-"))

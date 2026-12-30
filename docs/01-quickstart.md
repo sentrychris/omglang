@@ -299,6 +299,19 @@ it builds is signed as Apple's linker signs a program, without a name, and
 runs on any such Mac. A Mac with an Apple processor also runs what was built
 for Intel's, through Rosetta.
 
+A program with a window becomes one for the Finder and the Dock, with a picture of its own, when its name ends in `.app`:
+
+```sh
+omg --build --window --icon game.png game.omg Game.app       # elsewhere with --target macos-arm64
+```
+
+`Game.app` is a folder that macOS shows as one thing. The picture is a square PNG of 256, 512 or 1024 pixels, or an
+`.icns`. Files that the program needs go into `Game.app/Contents/Resources` *before* it is built, because the signature covers
+them; it finds them there from `executable_path()`, which is `Game.app/Contents/MacOS/Game`, and not in the
+folder it starts in, which is `/`. `Contents/Info.plist` has its version and what else the system wants to
+know: change what you like and build again, and `omg` leaves it as it is. When you make it on Windows for a Mac, pack
+it with a program that keeps the right to run a file (`tar` in WSL does, a `.zip` from Explorer does not).
+
 macOS stops a program without a name that a *browser* has downloaded, `omg`
 from a release as well (not what the line at the top of this page installs). This tells it
 that you want this one:
@@ -306,6 +319,9 @@ that you want this one:
 ```sh
 xattr -d com.apple.quarantine bin/omg
 ```
+
+It is the same for an `.app` that you give to others (`xattr -dr com.apple.quarantine Game.app`, or *Open Anyway* in the
+settings under *Privacy & Security* after the first try). Only a maker who has an account with Apple can do away with that.
 
 ## Other systems
 

@@ -1,6 +1,6 @@
 # 128. Programs with windows, as people know them
 
-2026-12-30. Proposed. Part of L67, after [ADR 82](0082-the-same-omg-on-every-system.md): where systems differ, the runtime makes up
+2026-12-30. Accepted; built and tested. Part of L67, after [ADR 82](0082-the-same-omg-on-every-system.md): where systems differ, the runtime makes up
 for it.
 
 ## Context
@@ -52,8 +52,9 @@ So a program that wants to be sharp draws that many times larger:
     omg --build --window --icon game.png game.omg game.exe
 
 puts a picture into a program for Windows, where Explorer, the taskbar and the window itself show it, and into the
-`.app` of one for macOS. It is a square PNG of 256 x 256, or a file that has several sizes: `.ico` for Windows, `.icns`
-for macOS. The system makes smaller ones from it. On Linux, where a picture belongs to the file that puts
+`.app` of one for macOS. It is a square PNG of 256, 512 or 1024 pixels, or a file that has several sizes: `.ico` for Windows, `.icns`
+for macOS. macOS makes smaller ones from it. Windows does so badly, from one line in sixteen, so `omg` puts the sizes
+that it asks for into the program: 16, 20, 24, 32, 40, 48, 64 and 256. A program for the terminal can have a picture too. On Linux, where a picture belongs to the file that puts
 a program into the menu and not to the program, it is an error that says so.
 
 ### `.app` for macOS
@@ -62,7 +63,8 @@ a program into the menu and not to the program, it is an error that says so.
 
 A name that ends in `.app` makes the folder: `Contents/MacOS/Game` is the program, `Contents/Info.plist` describes
 it, and `Contents/Resources` has the picture. It is signed as a whole, without a name, as `codesign -s -` does, and can be made on every
-system. The program starts with the folder `/`, as every program that is started from the Finder: it finds what belongs
+system. What lies in `Contents/Resources` when it is built belongs to the program and is signed with it, and an `Info.plist` that
+somebody has changed (a version, a name that no other program has) stays as it is. The program starts with the folder `/`, as every program that is started from the Finder: it finds what belongs
 to it beside `executable_path()`.
 
 ## Why not something else
@@ -85,5 +87,6 @@ to it beside `executable_path()`.
   only to windows that asked for it, so no program that is written already can meet it.
 - Who draws sharp draws more: at 200 % a picture has four times as many pixels.
 - `omg` writes a section with resources into programs for Windows, only for those with a picture. The others stay as they are, byte for byte.
+- `omg` can read PNGs now, for this alone (`src/backends/icons.omg`): 0.03 s for one of 256 x 256.
 - The signature of an `.app` covers its files. Who changes one has to build it again. A person who gets one from the internet is
   warned by macOS, as with every program whose maker has not paid Apple; the manual says what to do.
