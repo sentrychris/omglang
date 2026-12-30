@@ -140,7 +140,9 @@ each class.
 - `win.restyle(scale, theme)` changes the scale and the theme of the
   whole program at once. `ui.use_wishes()` takes them from `OMG_SCALE` and
   `OMG_THEME` before the window is made, and on OMG's desktop from the
-  settings while the program runs.
+  settings while the program runs. Elsewhere the scale is that of the screen
+  (`window_scale()`), also when it changes, until the program or
+  `OMG_SCALE` says another. `OMG_SCREEN_SCALE` stands for the screen in tests.
 - `win.copy(text)` and `win.paste()` are the clipboard.
 - `win.mouse_held` says which of `core.SHIFT` and its like were down when a button of the mouse was pressed or let go or
   the mouse moved, and `win.wheel_held` when its wheel was turned.
