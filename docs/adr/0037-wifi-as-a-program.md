@@ -117,6 +117,10 @@ How strongly such a card may send, so close to a person, only the maker of the c
 and has written it into the tables of the firmware. The service of the battery, `omg-power`,
 reads those tables already, so `omg-wifi` asks it and does not read them itself.
 
+More of these cards followed on 29 December 2026, and with them fifteen more files of Intel, 18 MB.
+All of them come with the system, although nearly every computer needs one or none: whoever has no
+network yet cannot fetch the one that is missing.
+
 ## Later: two programs
 
 Since 29 December 2026 what reads the frames of strangers is a program of its own that has no

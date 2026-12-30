@@ -11,7 +11,8 @@ has tried, and what comes next.
 - Unmodified and with the same output as on Linux, by hand: Python, git, Perl, Ruby, PHP, gcc,
   clang, Go, Rust, gdb, strace, tmux, ffmpeg, Redis, nginx, PostgreSQL, Node.js 22, OpenJDK 21,
   tcpdump, nmap. Those files are too large, or GPL, so no suite has them. The Open POSIX test suite
-  (1,640 programs) differs in one: access times stay as with `noatime`.
+  (1,640 programs) differed in one, about access times. They are kept since then, and nobody has
+  run that suite again.
 - **One real PC runs this**, [a laptop](disks-and-devices.md#the-first-laptop). All else was seen in
   QEMU, some in Bochs. In particular nobody has tried on real machines: whether the protection
   against Meltdown, Spectre 2 and MDS holds (`apart.omg`, `guesses.omg`; no emulator can show that
@@ -71,6 +72,38 @@ Memory
   `word` of `Pte` (ARM has another form).
 - The pages 0x812 and 0x813 stay empty with UEFI: newer firmware reads them after a restart
   (`firm_claim` in `pmm.omg`).
+
+Files and descriptors (K52)
+- `fd_ptr` says 0 for a descriptor that only names a file (`O_PATH`), so a call that does not think
+  of them says EBADF, as on Linux. Those that take one ask `fd_any`.
+- A file without a name (`O_TMPFILE`) is in the tree among those that are to be removed. It leaves
+  that list only after the commit with its name was good (`Ent.nameless`).
+- The way that `openat2` allows is in `P_WAYS` during the call. `fs_walk_names` keeps to it on
+  disks, `ways_link` and `ways_allow` for `/dev`, `/proc` and `/sys`: a new place that follows a
+  link has to ask, too.
+- The fields of FAT volumes (`FV_*`) begin where those of all volumes (`V_*`) end. A new one of these
+  moves them.
+
+Programs that shut themselves in (Landlock, `land.omg`)
+- `P_LAND` of a thread leads to its newest set of rules, and `before` from there to the older ones.
+  A set that somebody is under does not change any more; `landlock_restrict_self` makes a copy.
+- What is asked is how a file was reached. `fs_found_in` is the directory in which the last
+  search found the name; read it before the lock of the filesystem is given back. An open file
+  keeps it in `FD_BY`, and `fd_by` says it for one that is opened again by `/proc/N/fd`.
+- **A new way to open, make, move or remove a file has to ask**: `land_open` with the descriptor,
+  `land_open_made` for what is on no disk, `land_make`, `land_move`, `land_may`. The same goes for
+  mounting (`land_may_mount`), for ports of TCP (`land_port`, for the port in the kernel's own copy:
+  another thread can change the program's) and for looking into others (`look_allowed` does it).
+- Rules name a file by its node. Whoever removes a volume calls `land_volume`, and a filesystem that
+  forgets files and numbers them afresh keeps those of `land_next_on`.
+- `P_PID` comes again, `P_BORN` never does: what remembers a program over time compares that.
+
+Pieces that begin again (`rseq.omg`)
+- `P_RSEQ_SEEN` is how often others had their turn when the kernel wrote there last. Who wants a
+  thread to leave its piece makes it -1 and has its processor interrupted.
+- What is missing of the program's memory is brought by a fault at address 0: `P_RSEQ_BACK` is where
+  it really was. `proc_on_return` and `proc_on_fault` put that back before anything else looks at
+  the frame.
 
 What programs have used, and `/proc` (K52)
 - `usage.omg` counts for each thread; a program that ends gives its numbers to its parent when that
@@ -153,15 +186,18 @@ Files of the kernel
 
 - No checks are known to fail. On a very busy computer a check of time still can. Before
   repeating a run, read what it waited for.
-- Not there: io_uring, landlock, extended attributes, SCHED_DEADLINE, seccomp filters that ask
+- Not there: io_uring, SCHED_DEADLINE, seccomp filters that ask
   another program, hardware watchdogs, `reboot` as a call
-  (programs write to `/proc/sysrq-trigger`), access times.
+  (programs write to `/proc/sysrq-trigger`).
 - `fallocate` sets no blocks aside (ZFS answers the same way), so a disk can still become full while
   a program writes where it has asked for room.
 - The third number of `/proc/N/statm` (`SHR` in `top`) is 0, `/proc/diskstats` has the counts of
   partitions as 0, and `F_GETFL` does not show `O_LARGEFILE`, which Linux adds by itself.
 - Spectre 1 is open everywhere. AMD's processors before Zen 4 are not protected against Spectre 2
   inside the kernel; that needs help from the compiler.
+- A directory that was removed while somebody has it open has no extended attributes any more and
+  gets none (`ENOENT`); on Linux it keeps them until the last one closes it. All attributes of one
+  file have room for 512 KiB together (`ATTR_ALL_MOST`); ext4 has 4 KiB.
 - The installer flushes the disk 501 times, once for each write to `/dev/sdX`.
 - A program that an OMG program starts inherits its large stack limit. That is the language's.
 - On ARM: no clock without a system call, no USB; see [its page](handheld.md).
@@ -224,12 +260,18 @@ Files of the kernel
 
 1. On [the first laptop](disks-and-devices.md#the-first-laptop), which runs it: the last words and
    sleep.
-2. fio and pgbench beside Linux. stress-ng is done (K51).
-3. Calls that are missing (K52). Next: extended attributes, the time of the last access, 303 and
-   304 (`name_to_handle_at`), `rseq`, landlock, io_uring. Then `clone` with `CLONE_VM` alone, and
+2. fio and pgbench beside Linux. stress-ng is done (K51). fio 3.36 runs on OMG OS and all ten jobs
+   that were tried end without an error (reading and writing in order and at random, `fsync`, `mmap`,
+   four at once, `posixaio`). Nothing has been compared with Linux yet.
+3. Calls that are missing (K52). Next: io_uring, filters that ask another program
+   (`SECCOMP_RET_USER_NOTIF`). Landlock is there as on Linux 6.8 (version 4), without what newer ones
+   have: `ioctl` for devices, signals and sockets with abstract names, and a log of what was refused.
+   No program of OMG OS uses it yet; those that read what strangers made could. Then `clone` with `CLONE_VM` alone, and
    `/proc/N/pagemap`. Hardly anybody asks for 153 to 156, 163, 167, 168, 171, 216, 236 to 239, 308
-   and 451. Known small differences: `KCMP_EPOLL_TFD`, `syslog` 6 to 8, and `openat2` say that they
-   are not there.
+   and 451. Known small differences: `KCMP_EPOLL_TFD` and `syslog` 6 to 8 say that they are not
+   there, `RENAME_WHITEOUT` is refused, disks that programs look after (FUSE), FAT and exFAT have no
+   `O_TMPFILE`, no `RENAME_EXCHANGE` and no numbers for `open_by_handle_at`, and a pipe or a socket
+   without a name cannot be had by its link in `/proc/N/fd` with `O_PATH`.
 4. `(deleted)` in `/proc/N/exe` and `cwd`; a core file for those who set `ulimit -c` while
    `omg-crash` is the reader; a help page for `omg-crash`.
 5. K48: what [the first laptop](disks-and-devices.md#the-first-laptop) says about the deeper idle

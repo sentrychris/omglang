@@ -1,9 +1,10 @@
-<!-- Translated from English page b3a687d9. -->
+<!-- Translated from English page fea30589. -->
 
 # Filmy
 
 Odtwarza filmy z dźwiękiem i napisami: pliki, których nazwy kończą się na `.mp4`, `.mov`, `.mkv` albo
 `.webm`.
+Także nagrania z telewizji i z kamer: `.ts`, `.mts` i `.m2ts`.
 
 Otwórz film dwoma kliknięciami w [Plikach](files.md), upuść go na okno albo naciśnij `Ctrl+O`. Gdy
 otwierasz film ponownie, zaczyna się tam, gdzie skończyło się oglądanie.
@@ -38,5 +39,5 @@ przechodzi do następnego, `PageUp` do poprzedniego, a w menu są wszystkie z na
 - `Home`: początek
 - `Q`: zamyka okno
 
-Zna obraz w H.264, VP8, VP9 i AV1 oraz dźwięk w AAC, AC-3, MP3, Opus, Vorbis i FLAC. Do piosenek służy
+Zna obraz w H.264, MPEG-2, VP8, VP9 i AV1 oraz dźwięk w AAC, AC-3, MP3, MP2, Opus, Vorbis i FLAC. Do piosenek służy
 [Muzyka](music.md).

@@ -116,8 +116,8 @@ assert_eq "IMAP with one that cannot remove single mails" "41 right, 0 wrong" "$
 assert_eq "SMTP" "21 right, 0 wrong" "$(cat "$W/smtp-tls.out")"
 assert_eq "SMTP that begins without TLS, and the older way to log in" "21 right, 0 wrong" "$(cat "$W/smtp-start.out")"
 for mood in "${MOODS[@]}" strip; do assert_eq "a server that is not as it should be: $mood" "$mood: right" "$(cat "$W/mood-$mood.out")"; done
-assert_eq "the postman fetches, sends, and does without a network" "59 right, 0 wrong" "$(cat "$W/postman.out")"
-assert_eq "somebody at the window" "145 right, 0 wrong" "$(cat "$W/window.out")"
+assert_eq "the postman fetches, sends, and does without a network" "60 right, 0 wrong" "$(cat "$W/postman.out")"
+assert_eq "somebody at the window" "146 right, 0 wrong" "$(cat "$W/window.out")"
 assert_eq "mails of other programs, and the command mail" "27 right, 0 wrong" "$(cat "$W/hand.out")"
 assert_contains "certificates and ciphers of S/MIME, both ways with openssl" "right, 0 wrong" "$(cat "$W/smime.out")"
 if [ "$KINDS" = smime ]; then echo "  - OpenPGP against GnuPG is skipped (gpg is not installed)"; else
@@ -126,6 +126,6 @@ fi
 assert_eq "the samples of RFC 9580" "8 right, 0 wrong" "$("$W/bin/samples" tests/mail/rfc9580 2>&1)"
 assert_contains "signed and encrypted mails, and 400 damaged ones" "right, 0 wrong" "$(cat "$W/sealed.out")"
 assert_eq "somebody signs and encrypts" "120 right, 0 wrong" "$(cat "$W/sealing.out")"
-assert_eq "the same with a server that can do less" "59 right, 0 wrong" "$(cat "$W/postman-less.out")"
+assert_eq "the same with a server that can do less" "60 right, 0 wrong" "$(cat "$W/postman-less.out")"
 
 end_suite

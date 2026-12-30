@@ -108,6 +108,22 @@ The options for each compiler are those for a release, in the table
 `LANGUAGES` of `languages.omg`. Another language is one more line
 there, a file for each program and one for what they share (`bench.*`).
 
+## On every system
+
+[`systems/system.omg`](systems/system.omg) measures what a program asks the
+system for: small files, large ones, folders, output, programs that it starts,
+connections, the clock and short sleeps. `system.py` does the same in Python,
+so that a slow computer is told from a slow runtime.
+
+```sh
+bin/omg --build benchmarks/systems/system.omg system
+./system                                          # nanoseconds for one of each
+python3 benchmarks/systems/system.py . ./system
+```
+
+What it said on Linux, Windows and macOS on 2026-12-29 is in
+[a note](../docs/engineering/2026-12-29-the-same-programs-everywhere.md).
+
 ## What `run.omg` measures
 
 **compile**: one `omg` command on the toolchain's own source (about
@@ -126,6 +142,7 @@ program spends its time on:
 | `matmul` | nested lists of Floats |
 | `nbody` | Float arithmetic on dict fields |
 | `dicts` | string keys: insert, look up, delete |
+| `words` | counting and grouping with `??`, defaults for options |
 | `strings` | building, joining, splitting, scanning text |
 | `sort` | calling a closure (`std/list`) |
 | `objects` | class instances and virtual calls |

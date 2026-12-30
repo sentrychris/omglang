@@ -1,9 +1,10 @@
-# Handoff: the language server and the debugger
+# Handoff: the language server, the debugger and the code editor
 
 State of 2026-12-29. The code is `tools/lsp` (`omg-lsp`) and `tools/debugger` (`omg-debug`,
 and `omg-trace` in raw mode). What they can do, how they work and what they cannot is in
 [`tools/lsp/README.md`](../../tools/lsp/README.md) and
 [`tools/debugger/README.md`](../../tools/debugger/README.md). Both are programs of OMG OS.
+The editor that uses them is `tools/apps/code` ([README](../../tools/apps/code/README.md)).
 
 ## What there is
 
@@ -19,7 +20,9 @@ and `omg-trace` in raw mode). What they can do, how they work and what they cann
 - `vscode/`: the extension for VS Code. It carries `omg-lsp`, compiled to JavaScript, and starts
   `omg-debug` ([ADR 91](../adr/0091-one-language-server.md)). Nothing about the language is in it but
   the colours.
-- Suites: `lsp`, `debugger`, and `os-develop` for both on OMG OS in QEMU.
+- `omg-code` (G66): the text editor with a project, both of the above, `git`, terminals and `omg-pkg`
+  around it. Whole since 2026-12-29; nobody has worked with it for days yet.
+- Suites: `lsp`, `debugger`, `code`, and `os-develop` for both on OMG OS in QEMU.
 
 ## Rules that others rely on
 
@@ -55,6 +58,12 @@ and `omg-trace` in raw mode). What they can do, how they work and what they cann
   `PATH`. Without it every `import "std/..."` is an error.
 - Only root can take hold of a program that somebody else has started, on OMG OS as on Ubuntu
   (`ptrace_scope` 1). A program that `omg-debug` starts itself is no trouble.
+- A proc that ends with a call leaves its frame to the other one, and the way back moves on the
+  stack. Whatever the debugger keeps about a frame has to follow (`lift_from` in `session.omg`).
+  `programs.omg` makes such calls at random: run `random_test` over some hundred programs after a
+  change of the steps.
+- A program that ran before the debugger came must run on without it, at any moment: whatever the
+  debugger writes into it, `raw/trace.omg` has to know how to undo.
 - In a container that allows no ptrace the suite `debugger` says so and tests only the interpreter's engine.
 - A step that differs between the engines: `random_test` with `--vm` and without says at which stop. Where they
   differ the interpreter was right more often than not.

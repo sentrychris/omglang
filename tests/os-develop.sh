@@ -53,6 +53,22 @@ osd_while_it_talks() {
     wait "$pid"
 }
 
+# osd_repository TO: what the tests of the language server read, where it is in the repository, and
+# all that is imported there, as std/ui does with tools/ui and that with others.
+osd_repository() {
+    local here=(std examples benchmarks src tools/lsp tools/dev tests/conformance tests/lsp tests/types tests/places) files
+    mkdir -p "$1" && cp -r --parents "${here[@]}" "$1" || return 1
+    files=$(find "${here[@]}" -name '*.omg')
+    while [ -n "$files" ]; do
+        # FOLDER/NAME.omg:import "../OTHER.omg" as FOLDER/../OTHER.omg, those that are there and not in TO yet.
+        files=$(grep -H '^ *import "[^"]*\.omg"' $files | sed 's,/[^/:]*: *import "\([^"]*\)".*,/\1,' \
+            | xargs -r realpath -m --relative-to=. | sort -u | while read -r file; do
+                if [ -f "$file" ] && [ ! -e "$1/$file" ]; then echo "$file"; fi
+            done)
+        if [ -n "$files" ]; then cp --parents $files "$1" || return 1; fi
+    done
+}
+
 osd_disk() {
     local name add=()
     for name in cases session random dap inside; do
@@ -60,10 +76,8 @@ osd_disk() {
         add+=(--add "$OSD_W/${name}_test=check/${name}_test")
     done
     "$OMG_NATIVE" --build tests/lsp/lsp_test.omg "$OSD_W/lsp_test" || return 1
-    # What the tests of the language server read is where it is in the repository.
-    for name in std examples src tools/lsp tools/dev tests/conformance tests/lsp; do
-        add+=(--add "$name=check/repo/$name")
-    done
+    osd_repository "$OSD_W/repo" || return 1
+    add+=(--add "$OSD_W/repo=check/repo")
     "$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" --list tests/os-develop/system.toml --size 256 \
         --add tests/os-develop/inside.sh=check/inside.sh --add tests/os-unix/check.toml=etc/services/check.toml \
         --add "$OSD_W/lsp_test=check/lsp_test" --add tests/debugger/cases=check/cases --add tests/debugger/cases=check/tests/debugger/cases \

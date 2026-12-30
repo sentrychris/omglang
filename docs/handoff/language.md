@@ -97,9 +97,26 @@ omg became 327 kB smaller (4.6 %) and as fast as before.
 L61. [Decision 75](../adr/0075-types-for-whole-programs.md) is built in steps; the first is `type NAME := TYPE`,
 `proc(Int): Int` as a type, and types of names in patterns, `for` and comprehensions. The compiler puts what a name
 means into the bytecode (`cc_opened`), and an `EXPECT` tests it, so no runtime knows of names. `cc_file_types` has the types of
-each file from the start, and of a file that is imported before it is compiled, because files may import each other.
+each file from the start, and of a file that is imported before it is compiled, because its types may be used above the import.
 A node of a type holds `[kinds, names, items, values, text, line, proc, file]`. `src/types.omg` and `src/flow.omg` keep the words
 that were written (`must be Pet`) beside what they mean. A comprehension says what is in it only where it stands.
+
+The second step is types of fields. The compiler makes no new instruction for them: `cc_emit_field_types` stores a frozen dict
+`__types__` (`__static_types__` for the class's own) with name -> `[[kinds, classes, "Dog.legs must be Int"], ...]`,
+those of the class above first. The runtimes look there: a class with such a dict is marked, an object that gets
+such a class is too (`TYPED` in `core.omg`, `OMG_TYPED` in `omg_rt.h`, `__omg_types` in `omg_rt.js`), and only a store into a dict with a mark
+looks further. In machine code a place that stores notes the shape of the object and a mask of tags that fit (`rt_types_note`), and
+compares those the next time. A class that is made later in the same block puts itself into the lists that wait for it (`cc_ahead`).
+In `src/flow.omg` what is read out of a field with a type is cut down to that type (`fit_field`), also of an object that anybody may have changed.
+
+The third is interfaces, and types behind `is`. For the runtimes an interface is a list of names: where the list of classes of
+`_omg_fits(value, kinds, classes)` has a class, it can have a list of texts, and a dict fits when it has them all, itself or as methods.
+The compiler makes those lists once, when the program begins (`cc_make_interfaces`), and loads them like variables. `x is TYPE` is the same call; `1024` in
+the kinds stands for `x is y`, where `y` has to be a class. In machine code `rt_fits_one` notes the answer for the shape of the object and what
+was asked in 256 rows. Whatever can change such an answer without another shape (a method that is stored in a class, `__parent__`) has to call `rt_fits_changed`.
+`src/types.omg` compares what is said about members (`misfit`), and `src/flow.omg` what is there for certain (`surely_fits`) and
+what may be (`may_have`): `--check` speaks up only where a name is missing for certain or a promise is broken for certain. An interface that speaks of itself makes
+such questions go round in circles, so they stop at what they are asking already.
 
 `tools/lib` has them too, for what 35 suites give its procs. Where a list of bytes is asked for, the
 type is `[Int]`, because plain lists of numbers work as well. Loops that are worth it take `Bytes`
@@ -119,7 +136,8 @@ hands on what another proc gives.
 
 1. Of the 1,800 `except` blocks in the repository nearly all take every error. Where one means a
    missing key or a missing file, say so.
-2. Fields of classes cannot have types ([ADR 13](../adr/0013-optional-types.md)).
+2. Interfaces and type parameters ([ADR 75](../adr/0075-types-for-whole-programs.md)); tasks and generators, which are made
+   of the coroutines that every back end has now ([ADR 76](../adr/0076-tasks.md)).
 3. Compression, TLS and HTTP are in `tools/lib`, not in `std/`.
 4. Speed: `rt_index` with a dict and a text, `length(self.x)`, `list_pop` and `has_key` in place,
    growing in place for variables that closures share and for fields. Kernels for ARM
@@ -132,6 +150,16 @@ Smaller things that are known and not repaired:
 - JavaScript says `Infinity` where the others say `inf` in the text of an error.
 - `omg FILE` does not give back a text or a byte list of 256 KiB and more that only the program's end
   frees.
+- An object that holds its own coroutine is never given back once that has begun and not ended: about 6 KB for each in
+  machine code. The search for values that hold each other does not look into a stack that stands still.
+- A chain of files that import the next one in both branches of an `if` doubles the program with each file: 126 MB of
+  bytecode for 18 of them (`cc_put_module`, since ADR 108).
+- `omg --test --only TEXT` that fits no test ends with 0. `omg --build a.omg a.omg` writes over the source, `omg --build` to a
+  device sets its mode, and through a link it cannot replace a program that is running.
+- 1,000 comprehensions in one proc take machine code 20 s, 4,000 `defer` in blocks of one proc the compiler 5 s.
+- `co_fail(c, "")` goes on in the interpreter as `co_run` does, and is an error elsewhere.
+- `install.ps1`: an update that is refused when `bin` has moved already leaves no omg; running it again puts it there.
+  `fish_add_path` stays when omg is uninstalled.
 - `pty_write` to a closed terminal raises in machine code and returns -1 through C.
 - `--check` says of `alloc f := b[name]` and `f()` that an Int cannot be called, where `b: {Int}` is an object
   that has such a method.
@@ -151,7 +179,7 @@ Smaller things that are known and not repaired:
   Windows has no Python, so its test is skipped there. Not tried in a debugger from Microsoft
   (it is DWARF, not PDB).
 - Machine code for macOS and for Linux on ARM runs on GitHub's machines and in emulators, nowhere
-  else. There are no windows and no sound on macOS.
+  else. Windows, sound and lldb on macOS were seen on GitHub's Macs with Intel processors, not on one with ARM.
 - Windows itself is GitHub's Windows Server and Wine. No desktop version was tried by a test.
 
 ## How mistakes were found

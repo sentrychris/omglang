@@ -43,6 +43,9 @@ import "csp.omg" as csp
 import "faces.omg" as faces
 import "images.omg" as images
 import "others.omg" as others
+import "near.omg" as near
+import "link.omg" as link
+import "moved.omg" as moved
 import "lists.omg" as lists
 import "attrs.omg" as attrs
 import "children.omg" as children
@@ -524,7 +527,7 @@ proc host_delete(h, o, k) {
         return true
     }
     if o[0] == C_FAR {
-        others.blocked("")
+        return others.drop(o[3], k)
     }
     if o[0] == C_LIST and X["index_of_key"](k) >= 0 {
         return lists.at(o[3], X["index_of_key"](k)) == MISS
@@ -704,6 +707,39 @@ proc wrap(node) {
     H[h][3] := id
     WRAP[id] := h
     return h
+}
+
+# The object for a node that has come from another page: `h` when scripts here have had one for it already.
+proc object_for(node, h) {
+    if h == 0 or WRAP[node.nid] != 0 { return wrap(node) }
+    H[h] := [32, proto_of(node), {}, node.nid, 0, false]
+    WRAP[node.nid] := h
+    return h
+}
+
+# The node of h is in another page now, and h stands for that one.
+proc give_up_object(h) {
+    if H[h][0] != 32 { return none }
+    alloc id := H[h][3]
+    WRAP[id] := 0
+    LIS[id] := false
+}
+
+# [[name, [function, for the way down, once, still there, passive]], ...]
+proc listeners_of(h) {
+    alloc all := LIS[H[h][3]]
+    alloc out := []
+    for name, list in all == false ? {} : all { for l in list { if l[3] { append(out, [name, l]) } } }
+    return out
+}
+
+proc listen_too(h, name, l) {
+    alloc id := H[h][3]
+    if l[0] == 0 { l[0] := -1 } elif not X["is_obj"](l[0]) { return none }
+    if LIS[id] == false { LIS[id] := {} }
+    if not has_key(LIS[id], name) { LIS[id][name] := [] }
+    place_handler(id, name, has_handler(id, name))
+    append(LIS[id][name], l)
 }
 
 proc is_node(v) {
@@ -1870,10 +1906,22 @@ proc frame_changes(what, node, name) {
     }
 }
 
+proc g_inner_document(h, node) { return others.document_in(has_key(node, "inner") ? node.inner : none) }
 proc inner_window(h, node) { return others.window_of(has_key(node, "inner") ? node.inner : none) }
-proc no_document(h, node) { return 0 }
 
 # --- attributes -----------------------------------------------------------------------------
+
+# What an <input> has been given stays its value when it becomes another kind of field, as far as that has one of its own: a
+# button or a box to tick has only the attribute.
+proc keeps_value(kind) { return not (kind in ["hidden", "submit", "image", "reset", "button", "checkbox", "radio", "file"]) }
+proc is_another(node, was) {
+    alloc now := type_of_input(node)
+    if keeps_value(was) == keeps_value(now) and (was == "file") == (now == "file") or not has_key(node, "value") { return none }
+    alloc value := node.value
+    dict_delete(node, "value")
+    if keeps_value(was) and now != "file" and value != "" and value != (has_key(node.attrs, "value") ? node.attrs["value"] : "") { set_attr(node, "value", value) }
+    return none
+}
 
 proc set_attr(node, name, value) {
     if watch.is_asked() {
@@ -1891,7 +1939,9 @@ proc set_attr(node, name, value) {
     }
     alloc before := (HAS_CUSTOM or HAS_SHADOW) and has_key(node.attrs, name) ? node.attrs[name] : 0
     alloc was_in := HAS_SHADOW and name == "slot" ? wished_slot(node) : false
+    alloc kind_was := name == "type" and node.tag == "input" ? type_of_input(node) : ""
     node.attrs[name] := value
+    if kind_was != "" { is_another(node, kind_was) }
     if HAS_SHADOW and (name == "slot" or name == "name") {
         slot_attribute(node, name, was_in, before == 0 ? "" : before)
     }
@@ -3993,6 +4043,11 @@ proc is_apart(node) {
 
 # What browser.omg asks and says, see images.omg.
 proc picture_due(node) { return images.due(node) }
+proc tell_now(node, name) {
+    X["begins"]()
+    fire(node.nid, name, false, false, {}, "Event")
+}
+proc later(act) { append(TASKS, [14, act]) }
 proc tell_later(node, name) { append(TASKS, [3, node, name]) }
 proc picture_came(node, one, how) { return images.came(node, one, how) }
 proc page_is_shown() {
@@ -4632,6 +4687,9 @@ proc for_ranges() {
         focus: proc(node) { return focusable(node) ? move_focus(node) : false },
         later: tell_soon,
         touch: proc() { DIRTY := true },
+        # and what writing.omg takes besides
+        new_text: new_text, new_element: new_element, set_attr: set_attr, remove_attr: remove_attr, style_of: style_of, computed: computed_value, fire: fire_node,
+        parse: proc(text, node) { return fragment_nodes(text, node, "dead") },
         iface_with: proc(name, fn, nargs) { return iface_with(name, I[1], fn == none ? n_illegal_ctor : fn, nargs, name) }
     }
 }
@@ -4876,6 +4934,8 @@ proc delegate(root) {
 # A script moves the focus (to nothing, with false): the page is
 # told here, and the browser only shows it.
 proc move_focus(node) {
+    alloc is_asked := IS_ASKED
+    IS_ASKED := false
     alloc old := FOCUS
     if old == false and node == false {
         return false
@@ -4883,10 +4943,21 @@ proc move_focus(node) {
     if old != false and node != false and old.nid == node.nid {
         return false
     }
+    if node != false and has_key(HOST, "claim") { HOST["claim"](node) }
+    if FOCUS == false ? old != false : old == false or FOCUS.nid != old.nid {
+        # (the page has lost the keyboard and got it again: what had it before is out of it)
+        old := FOCUS
+    }
     FOCUS := false
-    if old != false {
-        fire(old.nid, "blur", false, false, {relatedTarget: wrap(node)}, "FocusEvent")
-        fire(old.nid, "focusout", true, false, {relatedTarget: wrap(node)}, "FocusEvent")
+    # A frame that has the focus because its page has the keyboard hears nothing of it, and to all others the focus is nowhere then.
+    alloc is_frame := node != false and node.tag in ["iframe", "frame"]
+    alloc is_from_frame := old != false and old.tag in ["iframe", "frame"] and not OUTRIGHT
+    alloc is_to_frame := is_frame and not is_asked
+    OUTRIGHT := false
+    if old != false and not is_from_frame {
+        alloc to := is_to_frame ? 0 : wrap(node)
+        fire(old.nid, "blur", false, false, {relatedTarget: to}, "FocusEvent")
+        fire(old.nid, "focusout", true, false, {relatedTarget: to}, "FocusEvent")
         if FOCUS != false {
             # who listened to that has put it elsewhere
             return true
@@ -4894,17 +4965,27 @@ proc move_focus(node) {
     }
     if node != false and is_connected(node) {
         FOCUS := node
-        fire(node.nid, "focus", false, false, {relatedTarget: wrap(old)}, "FocusEvent")
-        fire(node.nid, "focusin", true, false, {relatedTarget: wrap(old)}, "FocusEvent")
+        if is_frame and has_key(HOST, "focus") {
+            HOST["focus"](FOCUS)             # (its page hears it first)
+            OUTRIGHT := is_asked and FOCUS != false and FOCUS.nid == node.nid
+        }
+        if not is_to_frame {
+            alloc from := is_from_frame ? 0 : wrap(old)
+            fire(node.nid, "focus", false, false, {relatedTarget: from}, "FocusEvent")
+            fire(node.nid, "focusin", true, false, {relatedTarget: from}, "FocusEvent")
+        }
     }
-    if has_key(HOST, "focus") {
+    if not is_frame and has_key(HOST, "focus") {
         HOST["focus"](FOCUS)
     }
     return true
 }
+alloc IS_ASKED := false              # a script calls focus() of the element itself
+alloc OUTRIGHT := false              # that was so for the frame that has the focus
 
 proc n_focus(this, args) {
     alloc node := focus_for(node_of(this, "focus"))
+    IS_ASKED := node != false
     if node != false and move_focus(node) {
         alloc how := arg(args, 0)
         if not (type_of(how) == 2 and how != 0 and to_bool(get(how, "preventScroll"))) {
@@ -5013,7 +5094,8 @@ proc act(node, was, trusted, by) {
         }
         return click_on(ctl, trusted, by)
     }
-    if has_key(HOST, "activate") {
+    # (a link that one writes on leads nowhere)
+    if has_key(HOST, "activate") and not (node.tag == "a" and g_is_editable(0, node)) {
         HOST["activate"](node, trusted)
     }
     return true
@@ -5530,7 +5612,13 @@ proc n_doc_open(this, args) {
     return wrap(DOC)
 }
 
+# (it stands then where the document is whose script has done that)
 proc open_anew() {
+    alloc at := near.address_of_asker()
+    if at != "" {
+        ADDRESS := at
+        HOST["stands"](at)
+    }
     forget_listeners(DOC)
     LIS[0] := false
     for key in ON_NAMES {
@@ -5586,8 +5674,27 @@ proc go_on_written() {
         OPENED := false
         page_is_read(proc() { return false })
         finish_load()
+        if has_key(HOST, "again") { HOST["again"]() }
     }
 }
+
+# A "javascript:" address that another page has led this one to. True when it says what is shown here now.
+proc run_address(code) {
+    if STILL or not HOST["far"].allows(code) { return false }
+    alloc r := js.run_for_value(string_bytes(code), ADDRESS)
+    if r[0] == false { promise.report(r[1]) }
+    if r[0] == false or type_of(r[1]) != 4 { return false }
+    alloc at := ADDRESS
+    open_anew()
+    ADDRESS := at
+    HOST["stands"](at)
+    FROM_NOWHERE := true
+    write_text([r[1]], "")
+    n_doc_close(0, [])
+    return true
+}
+
+alloc STILL := false           # scripts of the page itself do not run, only those of others that reach into it
 
 # What customs.omg asks for.
 proc for_customs() {
@@ -5684,6 +5791,10 @@ proc for_shadows() {
 alloc DECLARES := false        # may the text that is read now have shadow trees in it?
 
 proc n_import_node(this, args) {
+    alloc twin := near.twin(arg(args, 0), to_bool(arg(args, 1)))
+    if twin != 0 { return made_by(this, NODES[H[twin][3]]) }
+    alloc far := near.outline(arg(args, 0), false)
+    if far != none { dom_error("NotSupportedError", f"Failed to execute 'importNode' on 'Document': The node provided is a {far.t == 9 ? "document" : "shadow root"}, which may not be imported.") }
     alloc node := arg_node(args, 0, "importNode", "Document")
     if node.t == 9 {
         dom_error("NotSupportedError", "Failed to execute 'importNode' on 'Document': The node provided is a document, which may not be imported.")
@@ -5700,6 +5811,13 @@ proc n_import_node(this, args) {
 }
 
 proc n_adopt_node(this, args) {
+    alloc far := near.outline(arg(args, 0), false)
+    if far != none and far.t == 9 {
+        dom_error("NotSupportedError", "Failed to execute 'adoptNode' on 'Document': The node provided is of type '#document', which may not be adopted.")
+    }
+    if not near.take(arg(args, 0)) and far != none {
+        dom_error("HierarchyRequestError", "Failed to execute 'adoptNode' on 'Document': The node provided is a shadow root, which may not be adopted.")
+    }
     alloc node := arg_node(args, 0, "adoptNode", "Document")
     if node.t == 9 {
         dom_error("NotSupportedError", "Failed to execute 'adoptNode' on 'Document': The node provided is of type '#document', which may not be adopted.")
@@ -5779,6 +5897,11 @@ proc template_content(node) {
 # shadow tree and 2 for a slot in one]. The target is what a listener there is told of
 # when it is another one than on the stations before: outside of a shadow tree nobody
 # hears what is in it, but only of the host. DOM standard, "Dispatching events".
+# What an input is about to change; the browser empties the list when the event is over.
+proc n_target_ranges(this, args) {
+    alloc props := happen.of_event(this)[13]
+    return new_array([ranges.still(one) for one in has_key(props, "@ranges") ? props["@ranges"] : []])
+}
 proc n_composed_path(this, args) {
     alloc x := happen.of_event(this)
     if x[5] == 0 or not x[9] {
@@ -6085,7 +6208,7 @@ proc on_handler(id, name) {
         }
         alloc fn := 0
         try {
-            if csp.may_run("handler", node.attrs[key], node) {
+            if not STILL and csp.may_run("handler", node.attrs[key], node) {
                 # the names in it are first those of the element, then of
                 # its form, then of the document
                 alloc around := []
@@ -6319,9 +6442,39 @@ proc dispatch(id, ev) {
 
 proc in_shadow(h) { return is_node(h) and shadow_around(NODES[H[h][3]]) != false }
 
+# An event that comes from another page of this site: `said` and `more` are objects with what its constructor takes and with what scripts have
+# added to it. 0 when it makes no sense.
+proc new_event(kind, said, more) {
+    if not has_key(P, kind) { return 0 }
+    alloc made := get(P[kind], "constructor")
+    alloc h := X["is_callable"](made) ? X["construct"](made, [get(said, "type"), said], made) : 0
+    if type_of(h) != 2 or h == 0 or H[h][0] != C_EVENT { return 0 }
+    for k in X["own_keys"](more, true) { put(h, k, get(more, k)) }
+    return h
+}
+
+# What such an event says, for the page that asks (`pack` makes it fit to go): see near.take_event()
+proc event_parts(h, pack) {
+    if type_of(h) != 2 or h == 0 or H[h][0] != C_EVENT { return none }
+    alloc out := {}
+    alloc at := H[h][1]
+    alloc kind := ""
+    loop at != 0 and at != I[1] {
+        for name, proto in P { if proto == at and kind == "" { kind := name } }
+        for k, _ in H[at][2] {
+            if k[:2] == "@@" or k in ["constructor", "view", "sourceCapabilities", "target", "currentTarget", "srcElement", "relatedTarget"] or has_key(out, k) { continue }
+            alloc v := get(h, k)
+            if type_of(v) != 0 and not X["is_callable"](v) { out[k] := pack(v) }
+        }
+        at := H[at][1]
+    }
+    return [kind, out, {k: pack(get(h, k)) for k in X["own_keys"](h, true) if k != "isTrusted"}]
+}
+
 proc n_dispatch_event(this, args) {
     attrs.need(args, 1, "dispatchEvent' on 'EventTarget")
     alloc ev := arg(args, 0)
+    near.take_event(ev)
     if type_of(ev) != 2 or ev == 0 or H[ev][0] != C_EVENT {
         throw_type("Failed to execute 'dispatchEvent' on 'EventTarget': parameter 1 is not of type 'Event'.")
     }
@@ -6402,8 +6555,9 @@ proc s_cookie(h, node, v) {
     }
 }
 
+alloc FROM_NOWHERE := false    # the document is what a "javascript:" address gave
 proc g_referrer(h, node) {
-    return has_key(HOST, "referrer") ? HOST["referrer"]() : ""
+    return has_key(HOST, "referrer") and not FROM_NOWHERE ? HOST["referrer"]() : ""
 }
 
 proc g_ready_state(h, node) {
@@ -6818,6 +6972,7 @@ proc n_loc_to_string(this, args) {
 
 alloc HIST := []         # the entries pushState made: [address, state]
 alloc HIST_AT := 0
+alloc HIST_MOST := 50    # that a window remembers, as in Chromium
 
 proc g_hist_length(h, x) {
     if has_key(HOST, "history_length") {
@@ -6864,6 +7019,7 @@ proc push_state(args, replace) {
     } else {
         list_truncate(HIST, HIST_AT + 1)
         append(HIST, [target, state])
+        if length(HIST) > HIST_MOST { list_pop(HIST, 0) }
         HIST_AT := length(HIST) - 1
     }
     move_to(target)
@@ -6883,6 +7039,9 @@ proc n_replace_state(this, args) {
 
 proc n_hist_go(this, args) {
     alloc d := int(to_integer(arg(args, 0)))
+    if d == 0 {
+        return n_loc_reload(this, [])
+    }
     if has_key(HOST, "history") {
         HOST["history"](d)
     }
@@ -6923,6 +7082,10 @@ proc need_args(args, n, what) {
 # What `new FormData(form, by)` begins with.
 proc pairs_of_form(form, by) {
     alloc where := "Failed to construct 'FormData'"
+    if near.is_far(form) {
+        alloc maker := near.beside(form, "FormData")
+        return [[X["own_copy"](v) for v in X["iter_list"](one)] for one in X["iter_list"](X["construct"](maker, [form, by], maker))]
+    }
     if not is_node(form) or NODES[H[form][3]].t != 1 or NODES[H[form][3]].tag != "form" {
         throw_type(f"{where}: parameter 1 is not of type 'HTMLFormElement'.")
     }
@@ -7017,7 +7180,12 @@ proc n_prompt(this, args) {
 }
 
 proc n_get_computed_style(this, args) {
-    alloc node := arg_node(args, 0, "getComputedStyle", "Window")
+    alloc node := false
+    if near.is_far(arg(args, 0)) {
+        alloc there := near.beside(args[0], "getComputedStyle")
+        if X["is_callable"](there) { return X["call"](there, U, args) }
+        node := new_element("div")               # (its page is gone, and it looks like nothing any more)
+    } else { node := arg_node(args, 0, "getComputedStyle", "Window") }
     alloc h := new_obj(C_COMPUTED, P["CSSStyleDeclaration"])
     H[h][3] := node.nid | part_asked(arg(args, 1)) << 40
     return h
@@ -7571,7 +7739,7 @@ proc script_kind(node) {
 # or of a kind that is not known, keeps its turn: pages change such scripts
 # (or copies of them) into real ones later.
 proc starts(node) {
-    if has_key(node, "ran") {
+    if STILL or has_key(node, "ran") {
         return false
     }
     if script_kind(node) == "" or not has_key(node.attrs, "src") and u.trim(html.text_of(node)) == "" {
@@ -7953,6 +8121,7 @@ proc run_scripts(stop) {
             }
             take_turn(node)
         }
+        near.is_done()
         if stop() {
             return false
         }
@@ -8149,6 +8318,7 @@ proc pump() {
         TASK_AT := TASK_AT + 1
         run_task(task)
         promise.run_microtasks()
+        near.is_done()
         did := true
         n := n + 1
     }
@@ -8168,6 +8338,7 @@ proc pump() {
         frames.run()
         did := true
     }
+    near.is_done()
     say_errors()
     return did
 }
@@ -8438,7 +8609,7 @@ proc gc_roots() {
             gc_node(node.nid)
         }
     }
-    alloc out := [P, LOCATION, HIST, images.gc_roots(), watch.gc_roots(), frames.gc_roots(), posts.gc_roots(), around.gc_roots(), fontset.gc_roots(), SHEET_LIST, ranges.gc_roots(), others.gc_roots()]
+    alloc out := [P, LOCATION, HIST, images.gc_roots(), watch.gc_roots(), frames.gc_roots(), posts.gc_roots(), around.gc_roots(), fontset.gc_roots(), SHEET_LIST, ranges.gc_roots(), others.gc_roots(), near.gc_roots()]
     alloc i := TASK_AT
     loop i < length(TASKS) {
         alloc task := TASKS[i]
@@ -8527,6 +8698,7 @@ proc gc_done() {
     }
     RESTYLE := stale
     ranges.gc_done()
+    near.gc_done(c.gc_marked)
     TRACED := bytes_repeat(0, 0)
     QUEUE := []
     QN := 0
@@ -8557,6 +8729,11 @@ proc revive(node) {
         revive(node.shadow)
     }
     return true
+}
+
+proc settle_promises() {
+    promise.run_microtasks()
+    say_errors()
 }
 
 # Between two pieces of work: free what scripts no longer reach, when
@@ -8664,6 +8841,7 @@ proc fire_window(name, props, kind) {
 
 proc set_focus(node) {
     revive(node)
+    if node == false or FOCUS == false or node.nid != FOCUS.nid { OUTRIGHT := false }
     FOCUS := node
     return true
 }
@@ -8717,7 +8895,7 @@ proc wants_engine(node) {
                         return true
                     }
                 }
-                if u.starts_with(u.lower(u.trim(attr_or(k, "href", ""))), "javascript:") {
+                if u.starts_with(u.lower(u.trim(attr_or(k, k.tag == "iframe" ? "src" : "href", ""))), "javascript:") {
                     return true
                 }
                 if wants_engine(k) or has_key(k, "shadow") and wants_engine(k.shadow) {
@@ -8941,7 +9119,7 @@ proc fill_faces() {
         text: g_text, origin: g_origin, protocol: g_protocol, username: g_username, password: g_password, host: g_host,
         hostname: g_hostname, port: g_port, pathname: g_pathname, search: g_search, hash: g_hash,
         # pictures, sound and films
-        currentSrc: g_current_source, width: g_width, height: g_height, naturalWidth: g_natural_width, contentWindow: inner_window, contentDocument: no_document,
+        currentSrc: g_current_source, width: g_width, height: g_height, naturalWidth: g_natural_width, contentWindow: inner_window, contentDocument: g_inner_document,
         naturalHeight: g_natural_height, complete: g_complete, x: g_place_x, y: g_place_y, muted: g_muted, paused: g_true,
         ended: g_false, seeking: g_false, networkState: g_zero, readyState: g_zero, error: g_null,
         duration: g_unknown_time, currentTime: g_time, volume: g_volume, playbackRate: g_rate,
@@ -9144,7 +9322,8 @@ proc setup() {
             [walk.n_iterator, 1], createProcessingInstruction: [n_create_instruction, 2], createRange:
             [ranges.n_range_ctor, 0], createTextNode: [n_create_text_node, 1], createTreeWalker: [walk.n_walker, 1],
             elementFromPoint: [n_element_from_point, 2], execCommand: [ranges.n_exec_command, 1], queryCommandSupported: [ranges.n_query_command_supported, 1],
-            queryCommandEnabled: [ranges.n_query_command_supported, 1], caretRangeFromPoint: [ranges.n_caret_range_from_point, 0],
+            queryCommandEnabled: [ranges.n_query_command_enabled, 1], queryCommandState: [ranges.n_query_command_state, 1],
+            queryCommandIndeterm: [ranges.n_query_command_indeterm, 1], queryCommandValue: [ranges.n_query_command_value, 1], caretRangeFromPoint: [ranges.n_caret_range_from_point, 0],
             caretPositionFromPoint: [ranges.n_caret_position_from_point, 2], getAnimations:
             [n_empty_array, 0], getElementById: [n_get_element_by_id, 1], getElementsByClassName:
             [n_get_elements_by_class_name, 1], getElementsByName: [n_get_elements_by_name, 1],
@@ -9343,6 +9522,7 @@ proc setup() {
                   promise: proc(v) { return call(get(get(I[0], "Promise"), "resolve"), get(I[0], "Promise"), [v]) }})
     happen.set_up(object_proto, iface_with, constant, open_accessor)
     def(P["Event"], "composedPath", n_composed_path, 0)
+    def(P["InputEvent"], "getTargetRanges", n_target_ranges, 0)
     GETS[C_EVENT - 32] := happen.getters()
     SETS[C_EVENT - 32] := happen.setters()
 
@@ -9574,6 +9754,25 @@ proc setup() {
     }
     others.begin({number: C_FAR, error: dom_error, origin: own_origin, post: post_message, resolve: proc(where) { return url.resolve_in(BASE, where, CHARSET) },
                   focus: move_focus, host: has_key(HOST, "far") ? HOST["far"] : none})
+    if has_key(HOST, "far") {
+        near.begin({far: C_FAR, window: others.window_of, place: others.place_of, frame: others.frame_here, begin: HOST["far"].begin, end: HOST["far"].end, shift: HOST["far"].shift, sync: HOST["far"].sync,
+            blank: HOST["far"].blank, element: proc(no) {
+                alloc node := HOST["far"].node(no)
+                return node == false ? 0 : wrap(node)
+            },
+            node: node_or_false, detach: detach, pack_nodes: moved.packed, make_nodes: moved.made, own: object_for, forget: give_up_object, listeners: listeners_of, listen: listen_too, run: run_address, event: event_parts, new_event: new_event, goes: proc(h) { return type_of(h) == 2 and h != 0 and (H[h][0] == 32 or H[h][0] == C_EVENT) },
+            picture: sketch.packed_picture,
+            copy: proc(h, what) { return posts.pack(posts.send(h, [], 0, what)[0], {}, what) },
+            read: proc(bytes) {
+                if not link.is_a(bytes, "x") { return 0 }
+                try { return posts.unpack(bytes, []) } except e {
+                    X["caught"](e)
+                    return 0
+                }
+            }})
+        moved.begin({node: node_at, object: proc(node) { return WRAP[node.nid] }, register: proc(node) { return register(node, -1) },
+                     parent: proc(node, up) { PARENT[node.nid] := up.nid }, shadow: shadows.attach})
+    }
     GET_ANY[C_FAR - 32] := others.read
     SET_ANY[C_FAR - 32] := others.write
     KEYS_OF[C_FAR - 32] := others.names
@@ -9581,7 +9780,7 @@ proc setup() {
     define_hidden(g, "top", others.top())
     define_hidden(g, "parent", others.parent())
     define_hidden(g, "document", wrap(DOC))
-    alloc win_getters := {event: g_event_now, innerWidth: g_inner_width, innerHeight: g_inner_height,
+    alloc win_getters := {event: g_event_now, innerWidth: g_inner_width, innerHeight: g_inner_height, frameElement: proc(this, args) { return others.element_around() },
                           outerWidth: g_inner_width, outerHeight: g_inner_height,
                           scrollX: g_scroll_x, scrollY: g_scroll_y, pageXOffset: g_scroll_x,
                           pageYOffset: g_scroll_y, origin: g_win_origin, length: proc(this, args) { return float(others.count()) }}
@@ -9609,7 +9808,7 @@ proc setup() {
     X["def_getter"](g, "name", n_window_name)
     X["def_setter"](g, "name", n_name_window)
     alloc statics := {devicePixelRatio: 1.0, closed: false, opener: 0,
-                      frameElement: 0, isSecureContext: is_secure(), status: "", screenX: 0.0, screenY: 0.0,
+                      isSecureContext: is_secure(), status: "", screenX: 0.0, screenY: 0.0,
                       screenLeft: 0.0, screenTop: 0.0, onload: 0, onerror: 0,
                       onunhandledrejection: 0, onresize: 0, onscroll: 0, onhashchange: 0,
                       onpopstate: 0, onmessage: 0, onbeforeunload: 0, onunload: 0, onpageshow: 0,
@@ -9734,6 +9933,7 @@ proc setup() {
 # from, and `host` what the browser does for the page (see the top).
 proc attach(doc, address, base, host) {
     js.start()
+    STILL := has_key(host, "still") and host["still"]
     promise.set_reporter(tell_error)
     X["set_watch"](has_key(host, "watch") ? host["watch"] : false)
     c.set_import_hook(import_later)

@@ -1,4 +1,4 @@
-<!-- Translated from English page f7b4ce4e. -->
+<!-- Translated from English page 7a98ea17. -->
 
 # كتابة البرامج
 
@@ -53,6 +53,9 @@
 - `omg` وحده يتيح لك تجربة الأشياء سطرًا سطرًا
 - `omg --profile hello.omg` يقول أين يذهب الوقت
 - `omg --test tests` يشغّل الاختبارات: انظر [omg](../commands/omg.md)
+
+للبرامج المكونة من عدة ملفات يوجد [OMG Code](../programs/code.md). يقول ما الخطأ وأنت تكتب،
+ويتتبّع البرنامج سطرًا سطرًا.
 
 ## برنامج لسطح المكتب
 

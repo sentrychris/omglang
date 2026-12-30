@@ -46,7 +46,8 @@ mkdir -p "$TMPDIR_TEST"
 # in Windows, and is passed through unchanged.
 if [ -n "$OMG_WINDOWS" ] && command -v cygpath >/dev/null 2>&1; then
     REPO_ROOT=$(cygpath -m "$REPO_ROOT")
-    TMPDIR_TEST=$(cygpath -m "$TMPDIR_TEST")
+    # GitHub's is under "RUNNER~1", which programs print as "runneradmin".
+    TMPDIR_TEST=$(cygpath -m -l "$TMPDIR_TEST")
     case "$OMG_NATIVE" in /*) OMG_NATIVE=$(cygpath -m "$OMG_NATIVE") ;; esac
 fi
 
@@ -66,8 +67,8 @@ corpus_place() {
 }
 
 # What `omg --build` writes when no --target is given: linux-x64,
-# linux-arm64, windows-x64, macos-arm64 or macos-x64 where omg writes machine code
-# itself, c where it goes through a C compiler (other systems, and any omg
+# linux-arm64, windows-x64, windows-arm64, macos-arm64 or macos-x64 where omg writes
+# machine code itself, c where it goes through a C compiler (other systems, and any omg
 # that was itself built through C). Its help text says which.
 omg_default_target() {
     "$OMG_NATIVE" --help 2>/dev/null | sed -n 's/.*(default here: \(.*\)).*/\1/p' | tr -d '\r'
@@ -191,6 +192,10 @@ kernel_mistakes() {
     ! grep -aq "BUG:" "$1" || fail "the kernel finds no mistake of its own" "$(grep -a -A 1 "BUG:" "$1" | head -n 8)"
 }
 
+# whole_lines <file>: the lines of a log that are finished. What a machine writes at this moment
+# is left out: a line of which only the first half is there would be taken for all of it.
+whole_lines() { { cat "$1"; echo .; } | sed '$d'; }
+
 # `assert_contains <name> <substring> <haystack>` — pass if substring is in haystack.
 assert_contains() {
     local name="$1" needle="$2" haystack="$3"
@@ -241,7 +246,7 @@ assert_combined() {
 # skipped (the display of whoever runs the tests is left alone).
 with_display() {
     case "$(omg_default_target)" in
-        windows-x64)
+        windows-*)
             "$1"
             return
             ;;
@@ -466,15 +471,19 @@ test_jobs() {
 # and their counts are added to ours. The items must not need each other
 # or write to the same files. A call that ends without reporting its
 # counts (one that exits, a shell that crashes) is a failed test, and so
-# is one that takes longer than OMG_TEST_LIMIT seconds: it is ended, and
-# what it had printed and was doing is shown. A suite that has nothing
-# more to do says `end_suite`.
+# is one that takes longer than OMG_TEST_LIMIT seconds, or in which no check
+# got done for OMG_TEST_STILL seconds: it is ended, and what it had printed
+# and was doing is shown. A suite that has nothing more to do says `end_suite`.
 SIDE_PIDS=""
 SIDE_TIMES=""                          # a line for each item: seconds, name
 SIDE_REPORT="${SIDE_REPORT:-}"         # suites read this file again
 side_by_side() {
     local call="$1" jobs dir worker i item counts tests passed failed
-    local limit="${OMG_TEST_LIMIT:-1500}"
+    local limit="${OMG_TEST_LIMIT:-1500}" still="${OMG_TEST_STILL:-900}" outer="$SIDE_REPORT"
+    local look=$SECONDS told=$SECONDS
+    local -a said moved
+    # Below another one, this one has to notice first: it knows better what stands still.
+    [ -z "$outer" ] || still=$((still * 9 / 10))
     shift
     jobs=$(test_jobs)
     dir=$(mktemp -d "$TMPDIR_TEST/side.XXXXXX")
@@ -492,10 +501,7 @@ side_by_side() {
         # A worker that was killed leaves its item unfinished for good.
         until [ -e "$dir/$i/done" ]; do
             kill -0 $SIDE_PIDS 2>/dev/null || break
-            if [ -s "$dir/$i/pid" ] && [ ! -e "$dir/$i/late" ] &&
-                [ $((SECONDS - $(cat "$dir/$i/started"))) -ge "$limit" ]; then
-                end_tree "$(cat "$dir/$i/pid")" > "$dir/$i/late"
-            fi
+            [ $((SECONDS - look)) -lt 1 ] || side_watch "$@"
             sleep 0.1
         done
         cat "$dir/$i/out" 2>/dev/null
@@ -508,7 +514,7 @@ side_by_side() {
             FAIL_COUNT=$((FAIL_COUNT+failed))
             FAILED_TESTS="$FAILED_TESTS$(cat "$dir/$i/failed")"
         elif [ -e "$dir/$i/late" ]; then
-            fail "$(basename "$item") was ended after $limit seconds" "$(cat "$dir/$i/late")"
+            fail "$(basename "$item") was ended after $(cat "$dir/$i/why")" "$(cat "$dir/$i/late")"
         else
             fail "$(basename "$item") stopped before its end"
         fi
@@ -516,6 +522,36 @@ side_by_side() {
     wait $SIDE_PIDS
     SIDE_PIDS="" CHECK_AT=$SECONDS
     rm -rf "$dir"
+}
+
+# side_watch <item>...: looks at all that are at work, for the `side_by_side` that calls it, and
+# ends one that has taken too long or stands still. What a suite prints is shown only when it is done, so
+# every five minutes this says which ones are at work: when the whole run is stopped from outside, that is all
+# that is left of it.
+side_watch() {
+    local n=0 item size began why names=""
+    # Each look starts a few programs, which is slow on Windows.
+    look=$((SECONDS + (still < 60 || limit < 60 ? 0 : 14)))
+    for item in "$@"; do
+        n=$((n+1))
+        { [ -s "$dir/$n/pid" ] && [ ! -e "$dir/$n/done" ] && [ ! -e "$dir/$n/late" ]; } || continue
+        names="$names, $(basename "$item")"
+        read -r began < "$dir/$n/started"
+        size=$(cat "$dir/$n/out" "$dir/$n/alive" 2>/dev/null | wc -c)
+        if [ "$size" != "${said[n]:-}" ]; then
+            said[n]=$size moved[n]=$SECONDS
+            [ -z "$outer" ] || echo >> "$outer/alive"
+        fi
+        if [ $((SECONDS - began)) -ge "$limit" ]; then why="$limit seconds"
+        elif [ $((SECONDS - moved[n])) -ge "$still" ]; then why="$still seconds without a check"
+        else continue; fi
+        echo "$why" > "$dir/$n/why"
+        end_tree "$(cat "$dir/$n/pid")" > "$dir/$n/late"
+    done
+    if [ -z "$outer" ] && [ $((SECONDS - told)) -ge "${OMG_TEST_TELL:-300}" ]; then
+        told=$SECONDS
+        echo "  (at work after $((SECONDS / 60)) minutes: ${names#, })"
+    fi
 }
 
 # wait_for_one: until one of the programs in the background may have ended. The bash of
@@ -609,12 +645,23 @@ side_by_side_worker() {
         rm -rf "$dir/$i/tmp"
         echo $((SECONDS - $(cat "$dir/$i/started"))) > "$dir/$i/seconds"
         : > "$dir/$i/done"
+        [ -z "$outer" ] || echo >> "$outer/alive"
     done
 }
 
 side_report() {
     printf '%s' "$FAILED_TESTS" > "$SIDE_REPORT/failed"
     echo "$TEST_COUNT $PASS_COUNT $FAIL_COUNT" > "$SIDE_REPORT/counts"
+}
+
+# own_mistakes <suite>: a line of a suite that bash could not run tested nothing, and bash only says so and goes on:
+# "tests/types.sh: line 41: wait: -n: invalid option". Seen where `side_by_side` keeps what the suite prints.
+own_mistakes() {
+    local lines
+    [ -n "$SIDE_REPORT" ] || return 0
+    lines=$(grep -aE '^[^ ]*tests/[a-zA-Z0-9_/-]+\.sh: line [0-9]+: .*(command not found|No such file or directory|syntax error.*|invalid option|not a valid identifier|integer expression expected|unary operator expected|too many arguments|bad substitution|ambiguous redirect)$' \
+        "$SIDE_REPORT/out" | tr -d '\r' | sort | uniq -c | head -n 5)
+    [ -z "$lines" ] || fail "bash can run each line of $1" "$lines"
 }
 
 # The rest of a suite is not run: this system cannot, or a test has failed

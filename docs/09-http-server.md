@@ -411,7 +411,7 @@ of socket builtins, available on every system OMG runs on:
 | ------------------------------------ | --- |
 | `tcp_listen(host, port)`             | A listening socket. With the port 0 the system chooses one that is free, and `tcp_local` says which. |
 | `tcp_accept(listener)`               | The next connection. |
-| `tcp_connect(host, port)`, `tcp_connect(host, port, ms)` | A connection to somewhere else. With `ms`, a `ValueError` when nobody has answered in that time; without, that can take minutes. |
+| `tcp_connect(host, port)`, `tcp_connect(host, port, ms)` | A connection to somewhere else. With `ms`, `NetError.Timeout` when nobody has answered in that time; without, that can take minutes. `NetError.Refused` when nobody listens there. |
 | `tcp_pair()` | `[a, b]`, two sockets that are connected with each other: what is written to one is read from the other. For a program that calls `fork()`, which then has both twice and closes one of them on each side. Not through C on Windows |
 | `tcp_read(h, max)`                   | Up to `max` bytes, as a byte list; empty when the other side has closed. |
 | `tcp_write(h, data)`                 | Send a string, a byte list or a list of bytes. Returns the number of bytes sent. |
@@ -441,9 +441,25 @@ those are the programs of the same user (its mode is `0600` from the
 start); `chmod(path, 0o666)` lets everyone in. The path has 1 to
 107 bytes, and the port is not looked at. The file stays when the server
 has ended. The next `tcp_listen` at that path takes its place when
-nobody answers there, and raises a `ValueError` when somebody does or
+nobody answers there, and raises `NetError.Busy` when somebody does or
 when the file is not a socket. Of several programs that ask for the same
 path at the same moment, one gets it (not promised on Windows).
+
+#### Sockets that somebody hands over
+
+A program can be started with sockets that are open already. The host `"fd:3"` is the one that it has as descriptor 3: `tcp_listen("fd:3", 0)`
+for one that listens, `tcp_connect("fd:3", 0)` for one that is connected. The port is not looked at. Whoever starts it says which
+handle is to be which descriptor:
+
+<!-- omg: not on a page -->
+```omg
+alloc listener := tcp_listen("0.0.0.0", 443)          # only root may do that
+process_start(["./server"], {fds: {"3": listener}, user: {uid: 1000, gid: 1000, groups: []}})
+```
+
+`systemd` does the same for a service with a `.socket` file. Each of them can be taken once. When there is none, or when it is a
+descriptor that this program has opened itself, it is `NetError.NotFound`. On Windows it is `NetError.Unsupported`.
+[`workers.listen`](std/workers.md) does all this for servers.
 
 `tcp_read`, `tcp_write` and `tcp_poll` take more than sockets: the pipes
 of a program started with
@@ -551,7 +567,7 @@ port 0, and the system fills in its sum and its number. Linux allows that
 to the groups in `/proc/sys/net/ipv4/ping_group_range`.
 
 `tell_hops`, `errors`, `udp_error` and `icmp:` are there on Linux and on OMG
-OS. Elsewhere they raise a `ValueError`.
+OS. Elsewhere they raise `NetError.Unsupported`.
 
 ### Where they work
 

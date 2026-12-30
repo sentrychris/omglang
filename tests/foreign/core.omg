@@ -1,0 +1,208 @@
+;;;omg
+
+# tests/foreign/core.omg
+#
+# Puts Core Storage around a disk, as a Mac of 2011 to 2017 did, for tests.
+#
+#     core IMAGE NEW PASSWORD [HOW]...
+#
+# HOW is any of
+#
+#   plain        not encrypted
+#   moved        the volume was there before it was encrypted, so where it is counts from another place
+#   pieces       it is in three pieces
+#   packed       the list with the keys is compressed, and goes on in a second block
+#   later        a second group of changes gives the volume another name
+#   torn         and a third one is there only in part: the power has failed
+#   round        the ring begins again in the middle of the last group
+#   first        the first copy of the ring cannot be used, nor the first block of the disk
+#   turning      a Mac has not finished encrypting it
+#   start        a Mac starts from it: the list with the keys is elsewhere
+#   two          there is a second volume
+#   others       a part of it is on another disk
+
+import "std/bytes" as bytes
+import "std/str" as str
+import "../../tools/lib/aes.omg" as aes
+import "../../tools/lib/deflate.omg" as deflate
+import "../../tools/lib/pbkdf2.omg" as pbkdf2
+import "../../tools/lib/xts.omg" as xts
+import "../../tools/os/foreign/disk.omg" as disk
+
+alloc UNIT := 4096
+alloc BLOCK := 8192
+alloc how := args[4:]
+proc has(what) { return what in how }
+
+alloc inside := file_read(file_open(args[1], "rb"))
+alloc size := length(inside) // UNIT * UNIT
+alloc RING := 24                        # blocks
+alloc FIRST := 1 + 16 + 2 * RING * 2    # unit in which the volume can begin
+alloc gap := 40
+alloc all := (FIRST + 3 * gap + size // UNIT + 1) * UNIT
+alloc out := bytes_repeat(0, all)
+
+alloc KEY := to_bytes([i * 7 + 1 & 255 for i in 0..16])
+alloc DISK := to_bytes([i * 11 + 3 & 255 for i in 0..16])
+alloc FAMILY := to_bytes([i * 13 + 5 & 255 for i in 0..16])
+alloc SALT := to_bytes([i * 17 + 7 & 255 for i in 0..16])
+alloc MIDDLE := to_bytes([i * 19 + 9 & 255 for i in 0..16])
+alloc MAIN := to_bytes([i * 23 + 11 & 255 for i in 0..16])
+alloc TURNS := 5000
+
+proc put(b, at, n, size) { for i in 0..size { b[at + i] := (n >> (8 * i)) & 255 } }
+proc signed(b) {
+    disk.put32(b, 4, 0xFFFF_FFFF)
+    disk.put32(b, 0, disk.crc32c(0xFFFF_FFFF, b, 8, length(b) - 8))
+    return b
+}
+proc id(b) {
+    alloc h := str.to_upper(bytes.to_hex(b))
+    return f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}"
+}
+# RFC 3394
+proc wrapped(key, b) {
+    alloc w := aes.key(key, 0, length(key)).there
+    alloc r := bytes_repeat(0xA6, 8) + b
+    alloc n := length(b) // 8
+    alloc got := [0, 0, 0, 0]
+    for t in 1..=n * 6 {
+        alloc at := ((t - 1) % n + 1) * 8
+        aes.block(w, disk.u32(r, 0), disk.u32(r, 4), disk.u32(r, at), disk.u32(r, at + 4), true, got)
+        for i, to in [0, 4, at, at + 4] { disk.put32(r, to, got[i]) }
+        r[7] := r[7] ^ t
+    }
+    return r
+}
+
+# --- the ring: every block as [kind, group, number of the thing, bytes behind the first 64] ---------
+
+proc text_of(fields) { return string_bytes("<dict ID=\"0\">" + list_join([f"<key>{k}</key>{v}" for [k, v] in fields], "") + "</dict>") }
+proc data(b) { return f"<data ID=\"90\">\n{bytes.base64_encode(b)}\n</data>" }
+
+proc family_text() {
+    if has("plain") { return text_of([["com.apple.corestorage.lvf.encryption.type", "<string>None</string>"], ["com.apple.corestorage.lvf.uuid", f"<string>{id(FAMILY)}</string>"]]) }
+    alloc password := pbkdf2.derive("sha256", string_bytes(args[3]), SALT, TURNS, 16)
+    alloc user := bytes_repeat(0, 284)
+    for [at, n] in [[0, 3], [4, 16], [24, 16], [28, 24], [168, TURNS]] { disk.put32(user, at, n) }
+    bytes_copy(SALT, 0, user, 8, 16)
+    bytes_copy(wrapped(password, MIDDLE), 0, user, 32, 24)
+    alloc main := bytes_repeat(0, 256)
+    for [at, n] in [[0, 2], [4, 24]] { disk.put32(main, at, n) }
+    bytes_copy(wrapped(MIDDLE, MAIN), 0, main, 8, 24)
+    alloc context := "<dict ID=\"1\"><key>CryptoUsers</key><array ID=\"2\"><dict><key>UserType</key><integer>0x1</integer><key>PassphraseHint</key><string></string></dict>" +
+        f"<dict ID=\"3\"><key>PassphraseWrappedKEKStruct</key>{data(user)}<key>PassphraseHint</key><string>Tea &amp; cake</string><key>KeyEncryptingKeyIdent</key><string ID=\"9\">{id(SALT)}</string></dict></array>" +
+        "<key>WrappedVolumeKeys</key><array><dict><key>VolumeKeyIndex</key><integer size=\"32\" ID=\"15\">0x0</integer><key>BlockAlgorithm</key><string>None</string></dict>" +
+        f"<dict><key>VolumeKeyIndex</key><integer ID=\"5\">0x1</integer><key>KeyEncryptingKeyIdent</key><reference IDREF=\"9\"/><key>BlockAlgorithm</key><string>AES-XTS</string><key>KEKWrappedVolumeKeyStruct</key>{data(main)}</dict></array>" +
+        f"<key>ConversionInfo</key><dict><key>TargetContext</key><reference IDREF=\"5\"/><key>ConversionStatus</key><string>{has("turning") ? "Converting" : "Complete"}</string></dict></dict>"
+    return text_of([["com.apple.corestorage.lvf.encryption.context", context], ["com.apple.corestorage.lvf.uuid", f"<string>{id(FAMILY)}</string>"]])
+}
+
+proc volume(group, number, name) {
+    alloc text := text_of([["com.apple.corestorage.lv.familyUUID", f"<string>{id(FAMILY)}</string>"], ["com.apple.corestorage.lv.name", f"<string>{name}</string>"], ["com.apple.corestorage.lv.size", f"<integer size=\"64\">0x{hex(size)}</integer>"]])
+    alloc b := bytes_repeat(0, 120 + length(text))
+    put(b, 0, 10, 8)
+    put(b, 8, 8, 8)
+    put(b, 48, has("moved") ? 14 : 0, 8)
+    for i, n in [length(text), length(text), 184, length(text)] { put(b, 56 + i * 4, n, 4) }
+    bytes_copy(text, 0, b, 120, length(text))
+    return [0x1A, group, number, b]
+}
+
+# Where the volume is: [unit in it, how many, unit on the disk]
+proc places() {
+    alloc units := size // UNIT
+    if not has("pieces") { return [[0, units, FIRST + gap]] }
+    alloc third := units // 3
+    return [[0, third, FIRST + third + 2 * gap], [third, third, FIRST + gap], [2 * third, units - 2 * third, FIRST + 2 * third + 3 * gap]]
+}
+
+proc group(number, blocks) {
+    alloc head := bytes_repeat(0, 128)
+    put(head, 44, length(blocks) + 1, 4)
+    return [[0x13, number, 0, head], *blocks]
+}
+
+alloc text := family_text()
+alloc rest := []
+alloc family := bytes_repeat(0, 880)
+for i, n in [1, 1, 0, 0, 0] { put(family, i * 8, n, 8) }
+alloc packed := has("packed") ? to_bytes(deflate.zlib(text)) : text
+alloc here := has("packed") ? 100 : length(packed)
+for i, n in [length(packed), length(text), 944, here] { put(family, 40 + i * 4, n, 4) }
+if has("packed") {
+    put(family, 32, 15, 8)
+    alloc more := bytes_repeat(0, 16)
+    put(more, 8, length(packed) - here, 4)
+    append(rest, [0x24, 2, 15, more + packed[here:]])
+}
+family := family + packed[:here]
+
+alloc top := bytes_repeat(0, 16)
+put(top, 0, 2, 8)
+alloc families := bytes_repeat(0, 24)
+put(families, 0, 1, 4)
+put(families, 8, 10, 8)
+alloc list := bytes_repeat(0, 8 + 40 * 3)
+alloc from := has("moved") ? FIRST - 5 : 0
+put(list, 0, length(places()), 4)
+for i, p in places() {
+    put(list, 8 + i * 40 + 8, p[0], 8)
+    put(list, 8 + i * 40 + 16, p[1], 4)
+    put(list, 8 + i * 40 + 32, p[2] - from, 6)
+    if has("others") { put(list, 8 + i * 40 + 38, 1, 2) }
+}
+alloc base := bytes_repeat(0, 24)
+put(base, 0, 1, 4)
+put(base, 8, size // UNIT, 8)
+put(base, 16, from, 6)
+
+alloc ring := group(2, [[0x18, 2, 1, top], [0x105, 2, 2, families], [0x305, 2, 8, list], [has("start") ? 0 : 0x19, 2, 10, family], [0x505, 2, 14, base], *rest, volume(2, 11, "Größe &lt;1>")])
+if has("two") { ring := ring + group(3, [volume(3, 12, "Another")]) }
+if has("later") or has("torn") { ring := ring + group(4, [volume(4, 11, "Later")]) }
+if has("torn") { ring := ring + group(5, [volume(5, 11, "Never")]) }
+
+proc written(where, copy) {
+    alloc key := {**xts.key(KEY + DISK), sector: BLOCK}
+    alloc start := has("round") ? RING - 3 : 0
+    for i, [kind, group, number, rest] in ring {
+        if has("torn") and i == length(ring) - 1 { continue }
+        alloc nr := (start + i) % RING
+        alloc b := bytes_repeat(0, BLOCK)
+        for [at, n, wide] in [[8, 1, 2], [10, kind == 0 ? 0x19 : kind, 2], [16, group, 8], [24, number, 8], [32, nr, 8], [48, BLOCK, 4]] { put(b, at, n, wide) }
+        bytes_copy(rest, 0, b, 64, length(rest))
+        signed(b)
+        if kind == 0 { bytes_copy(string_bytes("LVFwiped"), 0, b, 0, 8) }
+        xts.seal(key, b, 0, BLOCK, nr)
+        if copy == 0 and has("first") { b[100] := b[100] ^ 1 }
+        bytes_copy(b, 0, out, where + nr * BLOCK, BLOCK)
+    }
+    return none
+}
+written(17 * UNIT, 0)
+written((17 + RING * 2) * UNIT, 1)
+
+# --- what is not encrypted -----------------------------------------------------------------------
+
+alloc label := bytes_repeat(0, BLOCK)
+for [at, n, wide] in [[8, 1, 2], [10, 0x11, 2], [16, 6, 8], [48, BLOCK, 4], [64 + 156, BLOCK, 4]] { put(label, at, n, wide) }
+bytes_copy(signed(label), 0, out, UNIT, BLOCK)
+for [at, n, wide] in [[8, RING * 2, 8], [32, 17, 6], [40, 17 + RING * 2, 6]] { put(out, UNIT + BLOCK + at, n, wide) }
+
+alloc head := bytes_repeat(0, 512)
+for [at, n, wide] in [[8, 1, 2], [10, 0x10, 2], [48, 512, 4], [64, all, 8], [90, 1, 4], [94, 4, 2], [96, UNIT, 4], [100, 16 * UNIT, 4], [104, 1, 8], [168, 16, 4], [172, 2, 4]] { put(head, at, n, wide) }
+bytes_copy(string_bytes("CS"), 0, head, 88, 2)
+bytes_copy(KEY, 0, head, 176, 16)
+bytes_copy(DISK, 0, head, 304, 16)
+signed(head)
+bytes_copy(head, 0, out, all - UNIT, 512)
+if has("first") { head[200] := 1 }
+bytes_copy(head, 0, out, 0, 512)
+
+# --- the volume ------------------------------------------------------------------------------------
+
+if not has("plain") { xts.seal(xts.key(MAIN + pbkdf2.hash("sha256", MAIN + FAMILY)[:16]), inside, 0, size, 0) }
+for p in places() { bytes_copy(inside, p[0] * UNIT, out, p[2] * UNIT, p[1] * UNIT) }
+alloc h := file_open(args[2], "wb")
+file_write(h, out)
+file_close(h)

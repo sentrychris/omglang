@@ -11,8 +11,9 @@ changes a part changes its page in the same pull request. What is finished is on
 [list of their own](#what-is-not-on-main).
 
 **State of 2026-12-29.** [0.2.0](https://github.com/sentrychris/omglang/releases/tag/v0.2.0)
-of 2026-12-26 is the first version that was published, and the only one so far.
-Since then, on `main`:
+of 2026-12-26 is the first version that was published, and
+[0.3.0](https://github.com/sentrychris/omglang/releases/tag/v0.3.0) of 2026-12-29 the second.
+Since 0.2.0:
 
 - [One laptop](handoff/disks-and-devices.md#the-first-laptop) has OMG OS on its
   disk, with its [touchpad](../tools/touchpad/README.md) and its
@@ -25,7 +26,7 @@ Since then, on `main`:
 - [Starting could damage the disk](handoff/disks-and-devices.md#a-damaged-tree-at-startup),
   rarely and mostly without a warning, and no longer does (K54).
 
-The rest is in [CHANGELOG.md](../CHANGELOG.md) under 0.3.0, which is ready to be
+The rest is in [CHANGELOG.md](../CHANGELOG.md). 0.3.1 repairs a fault that is in both, and is
 published when the maintainer says so. What to do next
 is at the top of the [backlog](../BACKLOG.md), with who does what now.
 
@@ -103,7 +104,8 @@ that comes out in QEMU.
   say when.
 - **0.2.0** was published in this way on 2026-12-26, from commit `73c28535347f`:
   [nine files](https://github.com/sentrychris/omglang/releases/tag/v0.2.0), which
-  were downloaded again afterwards and fit `SHA256SUMS`.
+  were downloaded again afterwards and fit `SHA256SUMS`. **0.3.0** followed on 2026-12-29, from
+  commit `c981283b4`, with [as many](https://github.com/sentrychris/omglang/releases/tag/v0.3.0).
 - Updates of OMG OS are signed, and nobody has a key for that yet: decide who
   makes and keeps it (I9 in the backlog) before the first update is given
   out. From 0.2.0 on, every change to the format of the disks or of packages
@@ -129,7 +131,7 @@ that comes out in QEMU.
   build ([ADR 43](adr/0043-h265-is-left-out-of-builds.md)), the licence of
   AV1's patents lies beside the decoder
   ([Patents](10-video.md#patents)), and MediaTek's file for the Wi-Fi chip
-  and Intel's for its cards come with OMG OS, because
+  and Intel's for its cards and for Bluetooth come with OMG OS, because
   [their licences allow that](../tools/wifi/firmware/README.md).
 - **The key for updates**, as above, and any later version.
 
@@ -138,6 +140,7 @@ that comes out in QEMU.
 | What | Branch | What to do with it |
 | ---- | ------ | ------------------ |
 | `Intl` for scripts in the browser, half done (T29) | `claude/project-thread-2auooj` | Go on with it: its guide says what is missing. nodejs.org and archive.org stop without it |
+| Presentations (G68): `.pptx` and `.odp` read and drawn, `.pptx` written; no window yet | `claude/project-thread-e5yw0n` | Go on with it: [its guide](https://github.com/sentrychris/omglang/blob/claude/project-thread-e5yw0n/tools/apps/slides/README.md) says how it works, how good it is and what comes next. [ADR](adr/README.md) 70 is kept free for it. Its first commits also teach printing to draw shapes and gradients, and the word processor to read files of OpenOffice.org 2 |
 | The workbench: scripts that the browser, films, commands, emulators and the kernel were compared with others by | `claude/project-thread-mxjy9a`, in [`tests/workbench/`](https://github.com/sentrychris/omglang/tree/claude/project-thread-mxjy9a/tests/workbench) | Not for `main`: made for one use on one machine. Its README says what each folder is for |
 | The same for the network, beside Linux | `claude/net-workbench-17982891247877`, in `tests/workbench/network/` | As above |
 

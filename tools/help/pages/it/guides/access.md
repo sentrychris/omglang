@@ -1,4 +1,4 @@
-<!-- Translated from English page 0f64cedc. -->
+<!-- Translated from English page ea59f828. -->
 
 # Vedere, sentire e usare le mani
 
@@ -43,6 +43,12 @@ Su un computer nuovo il lettore aiuta anche nei primi passi: prema i tasti quand
 - `Ctrl+Shift+H`: un elenco dei titoli; `Enter` va a uno di essi
 - `F7`: un cursore nella pagina, che le frecce muovono nel testo
 - `H`, `Shift+H`, `1` fino a `6`: con il cursore, al titolo seguente, a quello prima, al seguente di quel livello
+
+### Lettere su carta
+
+Con uno scanner il computer Le legge una lettera. Apra [Scansionare](../programs/scan.md),
+scansioni la pagina e ci vada con `Tab`: il lettore dello schermo dice che cosa c’è scritto. Fa
+lo stesso con i file PDF che sono solo immagini, in [Documenti](../programs/documents.md).
 
 ## Senza mouse
 

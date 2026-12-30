@@ -1,4 +1,4 @@
-<!-- Translated from English page a6ddd951. -->
+<!-- Translated from English page 4783ea64. -->
 
 # Cài đặt
 
@@ -19,6 +19,7 @@ khẩu của bạn.
 - **Đặt tên khác cho máy tính**: trang “Máy tính này”. Người khác trên mạng tìm thấy nó bằng tên đó.
 - **Làm việc ở đây từ một máy tính khác**: trang “Đăng nhập từ xa”.
 - **Người khác cần đến được một chương trình ở đây**: trang “Tường lửa”. Xem [Mạng](network.md).
+- **Bàn phím, chuột hoặc tai nghe không dây**: trang “Bluetooth” tìm và kết nối nó.
 - **Không có mạng**: xem [Khi có gì đó không ổn](trouble.md).
 - **Màn hình bị khóa** sau mười phút không nhấn phím, với người có mật khẩu. “Giao diện” chưa phải chỗ để đổi việc này: hãy viết `lock = 30` vào
   tệp dưới đây cho nửa giờ, hoặc `0` để không bao giờ khóa.

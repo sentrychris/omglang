@@ -1,10 +1,10 @@
 #!/bin/bash
-# `omg --build --debug`: what gdb, perf and the binutils find in a
-# program that was built with it. The programs and what gdb is told to do
+# `omg --build --debug`: what gdb, lldb, perf and the binutils find in a
+# program that was built with it. The programs and what the debuggers are told to do
 # are in tests/gdb/.
 #
-# For Linux and Windows; elsewhere omg says so. The parts that need gdb or
-# readelf are skipped where they are not installed. On Linux on x86-64 programs
+# The parts that need gdb, lldb or readelf are skipped where they are not installed. On a Mac
+# there is only lldb. What it reads in a program for macOS is looked at everywhere. On Linux on x86-64 programs
 # for 64-bit ARM are looked at as well, if there are qemu-aarch64 and
 # gdb-multiarch, and programs for Windows, if there are wine and the packages
 # gdb-mingw-w64 and gdb-mingw-w64-target.
@@ -32,9 +32,62 @@ debug_run() {
 
 section "Debug information (omg --build --debug)"
 
-assert_contains "--debug says which systems it is for" "only linux-x64, linux-arm64 and windows-x64 are supported" \
-    "$("$OMG_NATIVE" --build --debug tests/gdb/program.omg "$DEBUG_W/program" --target macos-arm64 2>&1)"
-if ! omg_linux && [ -z "$OMG_WINDOWS" ]; then return 0; fi
+assert_contains "--debug says which systems it is for" "only linux-x64, linux-arm64, macos-arm64, macos-x64, windows-x64 and windows-arm64 are supported" \
+    "$("$OMG_NATIVE" --build --debug tests/gdb/program.omg "$DEBUG_W/program" --target c 2>&1)"
+
+debug_lldb() { LC_ALL=C.UTF-8 debug_run lldb --no-use-colors -b -O "command script import scripts/lldb_omg.py" "$@" | sed -E 's/0x[0-9a-f]+/@/g'; }
+
+# debug_apple PROGRAM: what lldb finds in it while it runs.
+debug_apple() {
+    local out
+    out=$(debug_lldb -s tests/gdb/program.lldb "$1")
+    assert_contains "lldb stops in a proc, after its frame is made" "add(a=1, b=10) at program.omg:18" "$out"
+    assert_contains "and knows the calls that led there" "walk(n=5) at program.omg:34
+    frame #2: @ program\`<top-level> at program.omg:40
+    frame #3: @ program\`" "$out"
+    assert_contains "with scripts/lldb_omg.py, parameters and variables as in the source" "a = 1
+(value) b = 10
+(value) sum = (not set)" "$out"
+    assert_contains "globals, lists, and dicts without what was deleted" ' = 0
+(value) names = ["Ada", 3, 2.5, true, none, [1, [2]]]
+(value) ages = {ada: 36, linus: "a \"quoted\" ß"}' "$out"
+    assert_contains "byte lists, procs, and what a nested proc shares" "(value) raw = <bytes [1, 2, 255]>
+(value) half = 2.5
+(value) count = 1
+(value) step = <proc step>
+(value) last = false
+(value) x = 11" "$out"
+    assert_contains "methods and their objects" 'Dog.speak(self=Dog {legs: 4, name: "Rex"}, times=3) at program.omg:7' "$out"
+    assert_contains "the next line, with what it has done" '(value) text = "Rex says wuff"' "$out"
+    assert_contains "and the program goes on to its end" "exited with status = 0" "$out"
+}
+
+# The same files that a Mac gets, read without running them.
+if command -v lldb >/dev/null 2>&1; then
+    for target in macos-arm64 macos-x64; do
+        "$OMG_NATIVE" --build --debug tests/gdb/program.omg "$DEBUG_W/$target" --target "$target" >/dev/null 2>"$DEBUG_W/log" ||
+            fail "a program for $target builds with --debug" "$(cat "$DEBUG_W/log")"
+        out=$(debug_lldb -o "breakpoint set -s $target -n add" -o "image lookup -v -n Dog.speak" -o "image lookup -n rt_add" "$DEBUG_W/$target")
+        assert_contains "lldb finds the lines of a program for $target" "add + " "$(grep "at program.omg:18," <<< "$out")"
+        assert_contains "its variables ($target)" 'name = "text", type = "value"' "$out"
+        assert_contains "and the names of its procs and the runtime's ($target)" "rt_add" "$(grep "omg:Dog.speak\|Summary: .*rt_add" <<< "$out" | tr -d '\n')"
+    done
+fi
+if ! omg_linux && [ -z "$OMG_WINDOWS" ]; then
+    case "$(omg_default_target)" in macos-*) ;; *) return 0 ;; esac
+    command -v lldb >/dev/null 2>&1 || { echo "  (lldb is not installed: xcode-select --install brings it)"; return 0; }
+    "$OMG_NATIVE" --build --debug tests/gdb/program.omg "$DEBUG_W/program" >/dev/null 2>"$DEBUG_W/log" ||
+        fail "a program builds with --debug" "$(cat "$DEBUG_W/log")"
+    "$OMG_NATIVE" --build tests/gdb/program.omg "$DEBUG_W/plain" >/dev/null 2>&1
+    assert_eq "the program does what it does without" "$("$DEBUG_W/plain")" "$("$DEBUG_W/program")"
+    assert_eq "macOS finds its signature right" "" "$(codesign --verify --strict "$DEBUG_W/program" 2>&1)"
+    if debug_lldb -o run "$DEBUG_W/plain" | grep -q "exited with status = 0"; then
+        debug_apple "$DEBUG_W/program"
+    else
+        echo "  (lldb may not run programs here: sudo DevToolsSecurity -enable)"
+    fi
+    return 0
+fi
 
 "$OMG_NATIVE" --build --debug tests/gdb/program.omg "$DEBUG_W/program" >/dev/null 2>"$DEBUG_W/log" ||
     fail "a program builds with --debug" "$(cat "$DEBUG_W/log")"
@@ -208,6 +261,26 @@ later = 22
 0
 " "$out"
 
+    # What the compiler adds is of no line, so `step` goes over it.
+    "$OMG_NATIVE" --build --debug tests/gdb/added.omg "$DEBUG_W/added" >/dev/null 2>"$DEBUG_W/log" ||
+        fail "a program with operators of a class and a generator builds" "$(cat "$DEBUG_W/log")"
+    out=$(debug_gdb tests/gdb/added.gdb "$DEBUG_W/added" | sed -E 's/^@ in //; s/@/ADDRESS/g')
+    assert_contains "step goes from line to line, and not into what the compiler added" "14	    alloc sum := a + b
+15	    for x in up(2) {
+up (n=2) at tests/gdb/added.omg:8
+8	proc up(n) {
+both (a=Length {cm: 1}, b=Length {cm: 2}) at tests/gdb/added.omg:15
+15	    for x in up(2) {
+16	        emit x
+0
+16	        emit x
+1
+18	    alloc all := [*up(3)]" "$out"
+    assert_contains "and a breakpoint in a generator" "up () at tests/gdb/added.omg:10
+10	        yield i
+i = 2
+n = 3" "$out"
+
     # Through C the variables have a letter before their name.
     if command -v cc >/dev/null; then
         out=$("$OMG_NATIVE" --emit-c --raw tests/gdb/raw.omg "$DEBUG_W/raw.c" 2>&1 &&
@@ -219,6 +292,16 @@ later = 22
         assert_contains "and the line of the call" "raw.omg:23
 " "$(grep "p_main ()" <<< "$out")
 "
+    fi
+fi
+
+if omg_linux; then
+    if ! command -v lldb >/dev/null 2>&1; then
+        echo "  (lldb is not installed: its part is skipped)"
+    elif ! debug_lldb -o run "$DEBUG_W/plain" | grep -q "exited with status = 0"; then
+        echo "  (lldb may not run programs here: its part is skipped)"
+    else
+        debug_apple "$DEBUG_W/program"
     fi
 fi
 

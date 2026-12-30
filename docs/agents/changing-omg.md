@@ -57,14 +57,18 @@ lands in all four in one change, with a test that runs on all four.
 8. `src/backends/kinds.omg`: `BUILTINS` if it always gives the same kind,
    `READERS` if it keeps nothing of what it is given. Without either it is
    taken to do anything, which is right but slower. One that calls a proc
-   it is given must be said there, as `ffi_callback` is.
+   it is given must be said there, as `ffi_callback` is. One during which
+   other procs of the program can run belongs in `RUNS_PROCS` of
+   `backend.omg`, and never in `MG_LOOKING` of `native-x64.omg`. A `bi_*`
+   proc may not store into its parameters: the caller gives them back.
 9. The editors: an entry in `tools/lsp/words.omg`, with an example that
    runs, and the name in the builtin list of
    `vscode/syntaxes/omg.tmLanguage.json`. The `lsp` suite fails until both
    match `cc_builtins`, and until the example prints what it says.
 10. Docs: a line in [the built-in functions](../built-in-functions.md), the page that
-   people read (the `manual` suite fails until it has the name), and the exact rules in
-   [language.md](language.md).
+   people read (the `manual` suite fails until it has the name), the exact rules in
+   [language.md](language.md), and for one that calculates or changes values a rule in
+   [the specification](../spec/12-builtins.md).
 11. A test: a line in a `tests/conformance/*.omg` program and its
    `.expected` (or a new pair). Builtins that touch processes, files or
    sockets also get a check in `tests/builtins.sh`.
@@ -96,7 +100,9 @@ lands in all four in one change, with a test that runs on all four.
 ### New syntax
 
 `src/compiler.omg` only (lexer, parser, code generator), lowered to
-existing opcodes where possible. A node has the place of the token that an
+existing opcodes where possible. The syntax goes into
+[the grammar](../spec/grammar.md) and what it means into [the rules](../spec/README.md);
+the `spec` suite compares both with the toolchain. A node has the place of the token that an
 error in it would be about (`tok_place`, with a case in
 `tests/places/cases.omg`). Then the language server
 (`tools/lsp/tree.omg`, also `lexer.omg` or `analysis.omg`; the `lsp` suite
@@ -187,6 +193,9 @@ the others. A suite for a new program also goes into the list `PROGRAMS` there.
 | `repl` | the REPL |
 | `syntax` | bad programs give a SyntaxError, exit 1, no output file; what is shown of the source; line and column of each instruction |
 | `regression` | specific old bugs |
+| `kept` | programs of released versions print what they printed, but for those listed with a reason ([ADR 83](../adr/0083-what-stays.md)) |
+| `spec` | the rules of the language in `docs/spec`, every example in four ways, and the grammar against the parser |
+| `long` | a server under load does not grow, and a program gets over it when files, disk or memory run out |
 | `cycles`, `memory` | the runtime of machine code: values that hold each other are freed, nothing is used after it was freed, nothing is left at the end |
 | `tools` | the programs in `tools/`, interpreted and built |
 | `http` | the HTTP server library against real requests |
@@ -201,8 +210,10 @@ the others. A suite for a new program also goes into the list `PROGRAMS` there.
 | `os-boot`, `os-net` | OMG-OS in an emulated machine, alone and on a network (needs `qemu-system-x86_64`) |
 | `ui` | the toolkit: widgets driven by events with no window, pictures of the gallery at two scales, a random user |
 | `edit` | the text editor: files, colours, finding, drafts, running programs, a random user, its window |
+| `fmt` | the formatter: what it makes of what, programs with other spaces come out the same |
 | `lsp` | the language server: what an editor asks for, the protocol, problems compared with the compiler on broken files, random typing, the text about every builtin, no false alarm in any program of the repository |
 | `debugger` | `omg-debug` with both engines, machine code and the interpreter: written-down sessions, an editor, programs at random gone through line by line. Notices a change to the layout of values, the names of the runtime, or how `vm.omg` calls procs and handles errors |
+| `code` | the code editor with the language server, the debugger and git behind it |
 | `term` | the terminal: compared with tmux, keys, pictures, `nano.omg` in it, a random program and user, its window |
 | `settings` | the settings window: every page, the files it writes, the table of time zones |
 | `zones` | `std/time` where a computer's time zone comes from: `TZ`, damaged and made-up zone files, a computer with none; the names in the table against the system's |
@@ -211,11 +222,13 @@ the others. A suite for a new program also goes into the list `PROGRAMS` there.
 | `power` | batteries, mains, lids, buttons and sleep (`tools/power`): the machine language in a computer's tables, a made-up notebook, damaged tables |
 | `crash` | reports of crashes (`tools/crash`): what the kernel has left is kept once, old reports go; programs that a signal has ended: why, and who had called whom |
 | `wifi` | wireless networks (`tools/wifi`): ciphers, joining and staying in networks among access points that are programs, the service and its command |
+| `bluetooth` | keyboards, mice and headphones on Bluetooth (`tools/bluetooth`): 40 situations with imitated adapters and devices, damaged messages, an adapter that needs its file from Intel, the service and its command |
 | `files` | the file manager: random jobs that must lose nothing, the bin, undo, search, opening files, a random user, its window |
 | `monitor` | the system monitor and the log viewer: a made-up `/proc`, logs that change, a random user, their windows |
 | `pictures` | the picture viewer: scaling, damaged files, its helper process, a random user, its window |
 | `archives` | tar, zip, gzip, bzip2, xz and Zstandard: archives of other programs, trees at random there and back, archives made to do harm, damage at every byte |
 | `calculator` | the calculator: sums and functions against Python, its keys, a random user, sums as arguments |
+| `sheet` | the spreadsheet: formulas against LibreOffice and mpmath, what people do with a book and its undo, files there and back, damaged ones, every entry of its menus, a random user |
 | `keep` | `tools/lib/keep.omg`: a store cut off, damaged, and shared by several programs at once |
 | `web` | the browser bundles, loaded as the site loads them (needs node) |
 | `macos` | machine code for macOS on Linux: the corpus, `tests/process` and `omg` itself in a stand-in for macOS (needs `gcc-aarch64-linux-gnu` and `qemu-user`); on a Mac the signature |
@@ -317,13 +330,12 @@ Before a pull request, with your commits on a branch on GitHub (`bin/` need not 
 
 ```sh
 scripts/try.sh                       # the suites for the language, on Windows and ARM
-scripts/try.sh --on windows kinds    # one suite on one system: linux, windows, arm, intel-mac, mac
+scripts/try.sh --on windows kinds    # one suite on one system (linux, windows, windows-arm, arm, intel-mac, mac)
 scripts/try.sh --read                # how it is getting on, and what failed
 ```
 
-All tries share a few machines, one after the other, because pull requests need them too, and there is one
-Mac of each kind. So name the suites that you need. `intel-mac` is easier to get, but omg goes through C
-on it; `mac` is for machine code on ARM.
+All tries share a few machines, because pull requests need them too, and there are least Macs. So name the
+suites that you need. `intel-mac` is easier to get than `mac`, which is for machine code on ARM.
 
 ## Testing Windows and other systems from Linux
 
@@ -338,8 +350,10 @@ on it; `mac` is for machine code on ARM.
   failures (stack limits, clang strictness).
 - A window without a screen: `Xvfb :99 -screen 0 1280x900x24 &` and
   `DISPLAY=:99`. More in [big-programs.md](big-programs.md).
-- Raw-mode keyboard input on a real Windows console cannot be tested
-  automatically; say so instead of claiming it works.
+- Keys, on Linux, macOS and a real Windows: `tests/process/console_test.omg` types them
+  into programs that have a terminal of their own. In Wine that cannot work.
+- Wine 9 can stop with "free(): invalid pointer" before the program starts when the
+  environment is large: `env -i HOME="$HOME" PATH="$PATH" wine f.exe`.
 
 ## Bootstrapping from nothing
 

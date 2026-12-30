@@ -50,8 +50,9 @@ proc count_interrupts(): String {
 
 # What `over`, `into` and `out` have begun.
 class Step {
-    proc init(kind, frame, back, rows) {
+    proc init(kind, frame, back, rows, co) {
         self.kind := kind
+        self.co := co                    # which coroutine it is in: each counts its own calls
         self.routine := frame.routine
         self.depth := frame.base         # so many procs were called, this one with them
         self.back := back                # where it goes back to, -1: to nowhere
@@ -92,7 +93,39 @@ class Guest extends engine.Engine {
         self.counts := false             # does it?
         self.on_interrupt := on_interrupt    # what it thinks happens on Ctrl-C
         self.windows := env_get("SystemRoot") != none
+        self.waiting := 0                # so many builtins stand still in tasks
+        self.pid := getpid()
+        self.forks := false              # has a task made a copy of the program?
+        self.use_tasks()
         self.load(args, about.source)
+    }
+
+    # While tasks wait the debugger is heard all the same. (What these are for: vm_use_tasks in src/vm.omg.)
+    proc use_tasks() {
+        proc went_on(waits) {
+            if waits != true { self.waiting -= 1 }
+            return waits
+        }
+        vm.vm_use_tasks({
+            make: proc(work, owner) {
+                self.waiting += 1
+                return co_make(work, owner)
+            },
+            run: proc(co) { return went_on(co_run(co)) },
+            fail: proc(co, err) { return went_on(co_fail(co, err)) },
+            value: proc(co) { return co_value(co) },
+            ready: proc(ms) {
+                if self.free { return co_ready(ms) }
+                if ms < 0 and self.waiting == 0 { return none }
+                alloc until := clock_ms() + ms
+                loop true {
+                    alloc left := ms < 0 ? 50 : until - clock_ms()
+                    alloc those := co_ready(left < 0 ? 0 : left < 50 ? left : 50)
+                    if length(those) > 0 or left <= 0 { return those }
+                    self.look_up()
+                }
+            }
+        })
     }
 
     proc load(args: List, source: String) {
@@ -141,6 +174,8 @@ class Guest extends engine.Engine {
 
     # What the debugger has said while the program runs.
     proc glance() {
+        self.see_copy()
+        if self.free { return none }
         self.see_signals()
         loop true {
             alloc m := self.link.hear(0)
@@ -148,6 +183,10 @@ class Guest extends engine.Engine {
             self.obey(m)
         }
         if self.link.gone { self.stop_all() }
+    }
+    # The interpreter makes the copy when a task calls fork(). Nobody looks at that one.
+    proc see_copy() {
+        if self.forks and not self.free and getpid() != self.pid { self.run_free() }
     }
     proc obey(m: List) {
         match m[0] {
@@ -225,7 +264,7 @@ class Guest extends engine.Engine {
         self.set_marks()
         for at, why in self.why { if why != 0 { self.unplant(at) } }
         vm.vm_watch(none, none)
-        self.link.close()
+        try { self.link.close() } except _: ValueError { }       # fork(keep) has closed it in the copy
         if not self.windows and signal_action("INT") == "count" { signal_action("INT", self.on_interrupt) }
     }
 
@@ -277,7 +316,7 @@ class Guest extends engine.Engine {
     proc new_step(kind: String, frame): Step {
         alloc st := vm.vm_state()
         alloc back := frame.base > 0 ? st.returns[frame.base - 1] : -1
-        alloc step := Step(kind, frame, back, self.rows_for(frame.routine))
+        alloc step := Step(kind, frame, back, self.rows_for(frame.routine), st.co)
         if back < 0 and frame.base > 0 {
             # C has called it. What it goes back to is the call of C, further out.
             alloc next := self.next_own(frame.base)
@@ -297,6 +336,7 @@ class Guest extends engine.Engine {
 
     # The interpreter has come to one of them. Returns whether the instruction is done already.
     proc look(at: Int): Bool {
+        self.see_copy()
         if self.calling > 0 {
             if clock_ms() > self.calling { raise("RuntimeError", f"it took longer than {PATIENCE // 1000} seconds") }
         } elif self.why[at] & MARKED != 0 {
@@ -313,7 +353,9 @@ class Guest extends engine.Engine {
 
     proc at_mark(here: Int) {
         alloc step := self.step
-        alloc depth := vm.vm_state().depth
+        alloc st := vm.vm_state()
+        # A task that runs while that of the step waits is not at any depth of the step.
+        alloc depth := step == none or st.co == step.co ? st.depth : -1
         self.kept_frames := none
         if step != none and here == step.back and depth == step.depth - 1 {
             if self.came_back(here, step) { return none }
@@ -370,13 +412,13 @@ class Guest extends engine.Engine {
         alloc active := {}
         for block in st.blocks { active[block[4]] := (has_key(active, block[4]) ? active[block[4]] : 0) + 1 }
         # An error that a `finally` lets pass, or that is raised again, was seen before.
-        if not st.again and self.errors != "none" and (self.errors == "all" or not self.will_be_caught(text, active)) {
+        if not st.again and self.errors != "none" and (self.errors == "all" or not (self.is_an_end(text) or self.will_be_caught(text, active))) {
             alloc e := engine.stopped_event("error")
             e.text := text
             self.stand(e)
         }
         # It is caught further out than where the step began.
-        if self.step != none and length(st.blocks) > 0 and st.blocks[-1][4] < self.step.depth {
+        if self.step != none and st.co == self.step.co and length(st.blocks) > 0 and st.blocks[-1][4] < self.step.depth {
             self.step := self.new_step(self.step.kind == "into" ? "into" : "over", self.frame_with(st.blocks[-1][4]))
             self.set_marks()
         }
@@ -572,6 +614,14 @@ class Guest extends engine.Engine {
     proc done(name: String, a: List) {
         alloc n := length(a)
         if n > 0 and a[0] == self.link.handle and name[:4] == "tcp_" and name != "tcp_poll" { raise("ValueError", name + ": invalid tcp handle") }
+        if vm.vm_state().in_task and has_key(IN_TASKS, name) {
+            # The interpreter lets others go on meanwhile, and the debugger is heard in `ready`.
+            if name == "tcp_poll" and n == 3 and type_of(a[0]) == 5 and type_of(a[1]) == 5 and (self.link.handle in a[0] or self.link.handle in a[1]) {
+                raise("ValueError", "tcp_poll: invalid tcp handle")
+            }
+            if name == "fork" { self.forks := true }
+            return LEFT
+        }
         match name {
             case "sleep_ms" {
                 if n != 1 or type_of(a[0]) != 2 { return LEFT }
@@ -753,7 +803,7 @@ class Guest extends engine.Engine {
         try {
             self.wait([self.input], [], -1)
             some := tcp_read(self.input, 65536)
-        } except _: ValueError { }
+        } except _: NetError { }
         if length(some) == 0 { self.input_ends := true }
         self.unread := self.unread[self.used:] + to_bytes(some)
         self.used := 0
@@ -765,6 +815,7 @@ alloc FATAL_NUMBERS := freeze({ILL: 4, ABRT: 6, BUS: 7, FPE: 8, SEGV: 11, SYS: 3
 
 # The builtins that wait, that could show the program the debugger or end it unseen, and
 # `call_builtin`, which can be any of them.
+alloc IN_TASKS := freeze({sleep_ms: 1, tcp_poll: 1, tcp_read: 1, tcp_accept: 1, udp_recv: 1, process_wait: 1, process_event: 1, fork: 1})
 alloc WATCHED := freeze({call_builtin: 1, sleep_ms: 1, tcp_poll: 1, tcp_read: 1, tcp_write: 1, tcp_accept: 1, tcp_nonblocking: 1, tcp_close: 1,
     tcp_finish: 1, tcp_peer: 1, tcp_local: 1, tcp_peer_user: 1, udp_recv: 1, process_start: 1, process_wait: 1, process_event: 1, process_exec: 1,
     process_signal: 1, stdin_readline: 1, stdin_read: 1, stdin_read_bytes: 1, "exit": 1, exit_with_error: 1, fork: 1, signal_action: 1,

@@ -18,6 +18,7 @@ them are in [language.md](language.md).
 | `a if c else b` | SyntaxError | `c ? a : b` |
 | `lambda x: ...` or `x => x + 1` | SyntaxError | `proc(x) { return ... }` (inline anonymous `proc`) |
 | `{1: "a"}` | SyntaxError (Invalid dict key) | `{"1": "a"}`, or a list |
+| `{name: 1}` for the key that is in `name` | the key is the text `name` | `{[name]: 1}` |
 | `a < b < c` | TypeError (a Bool ordered against a number) | `a < b and b < c` |
 | `"%.2f" % x`, `x.toFixed(2)` | SyntaxError or TypeError | `f"{x:.2}"`; also `{n:02}`, `{n:x}`, `{s:<10}` |
 | `a` and in the next line `+ b` | two statements: the second is `+b` alone | `a +` at the end of the line, or `(a` … `+ b)` |
@@ -31,6 +32,14 @@ them are in [language.md](language.md).
 - The value is worked out for each call, not once as in Python, and before
   the body: it sees earlier parameters, not later ones and not the body's
   variables.
+
+## Generators
+
+- A call of a proc with a `yield` in it runs nothing yet: `save_all(xs)` as a statement does
+  nothing when there is a `yield` somewhere in `save_all`. `for` or `next()` runs it.
+- One generator is for one loop. `alloc g := lines(p)` and two loops over `g` is a ValueError at the
+  second: call `lines(p)` twice, or keep `[*lines(p)]`.
+- `length(g)` does not count its values: it is an object. `length([*g])`.
 
 ## Builtin names
 
@@ -157,8 +166,9 @@ them are in [language.md](language.md).
 
 ## Files and I/O
 
-- `read_file(path)` on a missing file raises ModuleImportError (it
-  does not return `false`). Check `file_exists` first, or `try`.
+- `read_file(path)` on a missing file raises FileError.NotFound (it
+  does not return `false`). Catch it: between a `file_exists` and the
+  `read_file` the file can go away.
 - There is no `write_file`, and `read_file` takes only a path. Use
   `file_open(path, "wb")`, `file_write`, `file_close`; for binary data
   `file_open(path, "rb")` and `file_read(h)` give a byte list.

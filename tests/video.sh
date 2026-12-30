@@ -71,6 +71,16 @@ for clip in tests/video/clips/*.mp4; do
         "$(frames_of "$TMPDIR_TEST/mp4info" "$clip" --frames)"
 done
 
+# Pictures that are made of two fields, as camcorders and television have them: single
+# fields, frames and frames that mix both, in every order (tests/video/README.md).
+fields_wrong=""
+fields_many=0
+for film in tests/video/fields/*.264; do
+    fields_many=$((fields_many + 1))
+    [ "$(frames_of "$TMPDIR_TEST/mp4info" "$film" --frames)" = "$(tr -d '\r' < "$film.frames")" ] || fields_wrong="$fields_wrong $(basename "$film")"
+done
+assert_eq "17 films made of fields decode to the pictures ffmpeg gets" "17:" "$fields_many:$fields_wrong"
+
 # A raw High profile stream with B pictures: there is no file around it
 # to say when each picture is shown, so the decoder must put them in
 # order itself.
@@ -132,6 +142,71 @@ if command -v node >/dev/null 2>&1; then
     "$OMG_NATIVE" --emit-js tests/video/web_test.omg "$TMPDIR_TEST/web_test.js" >/dev/null 2>&1
     assert_eq "random films decode to the pictures libvpx gets (as JavaScript)" "$web_want" \
         "$(web_films node "$TMPDIR_TEST/web_test.js")"
+fi
+
+# === MPEG-2 and MPEG-1, and recordings ========================================
+section "Video: films of television and camcorders (tools/video/mpeg2.omg, ts.omg)"
+
+# Films made at random with the sums of ffmpeg's pictures, and damaged ones; then recordings
+# (.ts, .m2ts): what is in them, their pictures, jumps, and lost or wrong pieces; and some made
+# by the test: with wrong times, joined, cut, for many hours, with tables that never end.
+assert_eq "omg --check finds nothing wrong" "" \
+    "$("$OMG_NATIVE" --check tests/video/mpeg2/mpeg2_test.omg 2>&1; "$OMG_NATIVE" --check tests/video/ts/ts_test.omg 2>&1; "$OMG_NATIVE" --check tests/video/ts/odd_test.omg 2>&1)"
+assert_eq "nothing makes the busiest loops slow" "" "$("$OMG_NATIVE" tests/video/certain.omg tools/apps/films/decode.omg \
+    m2_look m2_take m2_start m2_columns_none m2_columns_short m2_columns_long m2_rows m2_flat m2_numbers_of m2_turn m2_bring \
+    m2_plane m2_move m2_half_vector m2_vector m2_direction m2_alone m2_slice m2_outside m2_order 2>&1 | tr -d '\r')"
+tv_libs="-lm -ldl"
+[ -n "$OMG_WINDOWS" ] && tv_libs="-static -lm -lws2_32"
+# The ways to run them have nothing to do with each other.
+(
+    "$OMG_NATIVE" --build tests/video/mpeg2/mpeg2_test.omg "$TMPDIR_TEST/mpeg2_test" >/dev/null 2>&1
+    "$TMPDIR_TEST/mpeg2_test" tests/video/mpeg2 > "$TMPDIR_TEST/tv-mpeg2.txt" 2>&1
+) &
+(
+    "$OMG_NATIVE" --build tests/video/ts/ts_test.omg "$TMPDIR_TEST/ts_test" >/dev/null 2>&1
+    "$TMPDIR_TEST/ts_test" tests/video/ts > "$TMPDIR_TEST/tv-ts.txt" 2>&1
+    "$OMG_NATIVE" --build tests/video/ts/odd_test.omg "$TMPDIR_TEST/odd_test" >/dev/null 2>&1
+    "$TMPDIR_TEST/odd_test" > "$TMPDIR_TEST/tv-odd.txt" 2>&1
+) &
+(
+    "$OMG_NATIVE" --vm tests/video/mpeg2/mpeg2_test.omg tests/video/mpeg2 --few 2
+    "$OMG_NATIVE" --vm tests/video/ts/ts_test.omg tests/video/ts --few latm
+) > "$TMPDIR_TEST/tv-vm.txt" 2>&1 &
+"$OMG_NATIVE" --vm tests/video/ts/odd_test.omg --few > "$TMPDIR_TEST/tv-odd-vm.txt" 2>&1 &
+if [ -n "$(omg_c_compiler)" ]; then
+    (
+        "$OMG_NATIVE" --emit-c tests/video/mpeg2/mpeg2_test.omg "$TMPDIR_TEST/mpeg2_test.c"
+        # shellcheck disable=SC2086
+        "$(omg_c_compiler)" -O0 -w "$TMPDIR_TEST/mpeg2_test.c" -o "$TMPDIR_TEST/mpeg2_test-c" $tv_libs
+        "$TMPDIR_TEST/mpeg2_test-c" tests/video/mpeg2 > "$TMPDIR_TEST/tv-c.txt" 2>&1
+    ) >/dev/null 2>&1 &
+fi
+if command -v node >/dev/null 2>&1; then
+    (
+        "$OMG_NATIVE" --emit-js tests/video/mpeg2/mpeg2_test.omg "$TMPDIR_TEST/mpeg2_test.js"
+        node "$TMPDIR_TEST/mpeg2_test.js" tests/video/mpeg2 --few 14 > "$TMPDIR_TEST/tv-js.txt" 2>&1
+        "$OMG_NATIVE" --emit-js tests/video/ts/odd_test.omg "$TMPDIR_TEST/odd_test.js"
+        node "$TMPDIR_TEST/odd_test.js" --few > "$TMPDIR_TEST/tv-odd-js.txt" 2>&1
+    ) >/dev/null 2>&1 &
+fi
+wait
+assert_eq "MPEG-2 and MPEG-1 decode to the pictures ffmpeg gets, damaged films end well (built)" \
+    "PASS: 14 films, 93 pictures, 150 damaged films" "$(tr -d '\r' < "$TMPDIR_TEST/tv-mpeg2.txt")"
+assert_eq "recordings hold what they should, whatever is missing (built)" "PASS: 5 recordings, 60 broken ones" \
+    "$(tr -d '\r' < "$TMPDIR_TEST/tv-ts.txt")"
+assert_eq "... and interpreted" "PASS: 2 films, 13 pictures, 6 damaged films
+PASS: 1 recordings, 3 broken ones" "$(tr -d '\r' < "$TMPDIR_TEST/tv-vm.txt")"
+assert_eq "wrong times, joined and cut recordings, a day of film, tables without end (built)" "PASS: 199 checks" \
+    "$(tr -d '\r' < "$TMPDIR_TEST/tv-odd.txt")"
+assert_eq "... some of it interpreted" "PASS: 22 checks" "$(tr -d '\r' < "$TMPDIR_TEST/tv-odd-vm.txt")"
+if [ -n "$(omg_c_compiler)" ]; then
+    assert_eq "MPEG-2 and MPEG-1 decode to the pictures ffmpeg gets (through C)" \
+        "PASS: 14 films, 93 pictures, 150 damaged films" "$(tr -d '\r' < "$TMPDIR_TEST/tv-c.txt")"
+fi
+if command -v node >/dev/null 2>&1; then
+    assert_eq "MPEG-2 and MPEG-1 decode to the pictures ffmpeg gets (as JavaScript)" \
+        "PASS: 14 films, 93 pictures, 6 damaged films" "$(tr -d '\r' < "$TMPDIR_TEST/tv-js.txt")"
+    assert_eq "recordings with wrong times (as JavaScript)" "PASS: 22 checks" "$(tr -d '\r' < "$TMPDIR_TEST/tv-odd-js.txt")"
 fi
 
 # === AV1 ======================================================================
@@ -319,7 +394,7 @@ if [ "$target" = "windows-x64" ]; then
     # nothing to open; one with a card plays the two seconds.
     out=$("$TMPDIR_TEST/audio-play-built" 2>&1 | tr -d '\r')
     case "$out" in
-        "no device: ValueError: audio_open: Windows has no device to play sound on")
+        "no device: SystemError: audio_open: Windows has no device to play sound on")
             pass "without a sound device, audio_open says so" ;;
         *)
             assert_eq "sound is written, counted, held and let go (built)" "$audio_play_want" "$out" ;;
@@ -330,7 +405,7 @@ elif omg_linux; then
     unset PULSE_SERVER PULSE_RUNTIME_PATH PULSE_COOKIE
     export XDG_RUNTIME_DIR="$TMPDIR_TEST/no-sound-here"
     assert_eq "without a sound server, audio_open says what is missing" \
-        'ValueError: audio_open: no sound server answers (PulseAudio or PipeWire, at $XDG_RUNTIME_DIR/pulse/native or $PULSE_SERVER)' \
+        'SystemError: audio_open: no sound server answers (PulseAudio or PipeWire, at $XDG_RUNTIME_DIR/pulse/native or $PULSE_SERVER)' \
         "$("$OMG_NATIVE" "$TMPDIR_TEST/audio-none.omg" 2>&1)"
     # A sound server of our own is started that plays into nothing, and
     # the builtins are tried for real against it: PulseAudio where it is
@@ -513,7 +588,7 @@ window_checks() {
 
 if omg_linux; then
     assert_eq "without DISPLAY, window_open says what is missing" \
-        "ValueError: window_open: DISPLAY is not set, so there is no X server to show a window on" \
+        "SystemError: window_open: DISPLAY is not set, so there is no X server to show a window on" \
         "$(env -u DISPLAY "$OMG_NATIVE" "$TMPDIR_TEST/window-none.omg" 2>&1)"
 fi
 with_display window_checks
@@ -523,13 +598,13 @@ with_display window_checks
 if [ -n "$(omg_c_compiler)" ]; then
     "$OMG_NATIVE" --build "$TMPDIR_TEST/window-none.omg" "$TMPDIR_TEST/window-none-c" --target c >/dev/null 2>&1
     assert_contains "through C, window_open raises an error that can be caught" \
-        "ValueError: window_open is not available in a program built through C" \
+        "SystemError.Unsupported: window_open is not available in a program built through C" \
         "$("$TMPDIR_TEST/window-none-c" 2>&1)"
 fi
 if command -v node >/dev/null 2>&1; then
     "$OMG_NATIVE" --emit-js "$TMPDIR_TEST/window-none.omg" "$TMPDIR_TEST/window-none.js" >/dev/null 2>&1
     assert_contains "as JavaScript, window_open raises an error that can be caught" \
-        "ValueError: window_open is not supported in the JS runtime" \
+        "SystemError.Unsupported: window_open is not supported in the JS runtime" \
         "$(node "$TMPDIR_TEST/window-none.js" 2>&1)"
 fi
 
@@ -537,13 +612,13 @@ fi
 if [ -n "$(omg_c_compiler)" ]; then
     "$OMG_NATIVE" --build "$TMPDIR_TEST/audio-none.omg" "$TMPDIR_TEST/audio-none-c" --target c >/dev/null 2>&1
     assert_contains "through C, audio_open raises an error that can be caught" \
-        "ValueError: audio_open is not available in a program built through C" \
+        "SystemError.Unsupported: audio_open is not available in a program built through C" \
         "$("$TMPDIR_TEST/audio-none-c" 2>&1)"
 fi
 if command -v node >/dev/null 2>&1; then
     "$OMG_NATIVE" --emit-js "$TMPDIR_TEST/audio-none.omg" "$TMPDIR_TEST/audio-none.js" >/dev/null 2>&1
     assert_contains "as JavaScript, audio_open raises an error that can be caught" \
-        "ValueError: audio_open is not supported in the JS runtime" \
+        "SystemError.Unsupported: audio_open is not supported in the JS runtime" \
         "$(node "$TMPDIR_TEST/audio-none.js" 2>&1)"
 fi
 

@@ -11,7 +11,7 @@ import "std/str" as str
 proc repeated(text, least := 2) {
     alloc counts := {}
     for word in str.words(str.lower(text)) {
-        counts[word] := (word in counts ? counts[word] : 0) + 1
+        counts[word] := (counts[word] ?? 0) + 1
     }
     return {word: n for word, n in counts if n >= least}
 }
@@ -40,10 +40,12 @@ the     2
 | `a if c else b` | `c ? a : b` |
 | `match x: case 1: ... case _: ...` | `match x { case 1 { ... } else { ... } }` |
 | `print(x)` | `emit x` |
+| `print(x, file=sys.stderr)` | `cli.warn(text)`, of `std/cli` |
 | `input("Name? ")` | `term.ask("Name?")` of `std/term` |
 | `None`, `True`, `False` | `none`, `true`, `false` |
 | `len(x)`, `ord(c)` | `length(x)`, `ascii(c)` |
 | `str(x)` | `"" + x`, or `f"{x}"` |
+| `repr(text)` | `str.quoted(text)` of `std/str`; inside a list, texts have their quotes, as in Python |
 | `f"{x:.2f}"`, `f"{n:,}"` | `f"{x:.2}"`, `f"{n:,}"` |
 | `[*a, *b]`, `{**a, **b}` | the same |
 | `try: ... except ValueError as e:` | `try { ... } except e: ValueError { ... }` |
@@ -55,7 +57,10 @@ the     2
 | `isinstance(x, A)` | `x is A` |
 | `sys.argv`, `sys.exit(1)` | `args`, `exit(1)` |
 | `'text'`, `"""text"""` | `"text"`, which may go over several lines |
-| `with open(p) as f:` | `read_file(p)`, `files.save(p, text)`; else `try` and `finally` |
+| `yield x`, `next(g)`, `next(g, None)` | `yield x`, `g.next()`; there is no `yield from`: `for x in other { yield x }` |
+| `with open(p) as f:` | `read_file(p)`, `files.save(p, text)`; else `defer file_close(f)` |
+| `traceback.format_exc()` | `traceback()` |
+| `def test_x(): assert f(1) == 2` | `proc test_x() { test.eq(f(1), 2) }` of `std/test` |
 
 ## Values have no methods
 
@@ -65,7 +70,8 @@ procs here, of the language or of a module:
 | Python | OMG |
 | --- | --- |
 | `xs.append(x)`, `xs.pop()` | `append(xs, x)`, `list_pop(xs)` |
-| `sorted(xs, key=f)`, `reversed(xs)` | `list.sort_on(xs, f)`, `list.reverse(xs)` |
+| `sorted(xs)`, `sorted(xs, key=len)`, `reversed(xs)` | `list.sort(xs)`, `list.sort_on(xs, length)`, `list.reverse(xs)` |
+| `[0] * 9`, `"-" * 40` | `list_repeat(0, 9)`, `str.repeat("-", 40)` |
 | `sum(xs)`, `min(xs)`, `max(xs)` | `list.sum(xs)`, `list.min(xs)`, `list.max(xs)` |
 | `s.split(",")`, `s.split()` | `str.split(s, ",")`, `str.words(s)` |
 | `", ".join(xs)` | `list_join(xs, ", ")` |
@@ -73,9 +79,13 @@ procs here, of the language or of a module:
 | `s.startswith(x)`, `s.find(x)` | `str.starts_with(s, x)`, `str_find(s, x)` |
 | `d.get(k)`, `d.get(k, 0)` | `d[k] ?? none`, `d[k] ?? 0` |
 | `list(d)`, `del d[k]` | `dict_keys(d)`, `dict_delete(d, k)` |
-| `Counter(xs)` | `list.tally(xs)` |
+| `Counter(xs)`, `set(xs)` | `list.tally(xs)`, `set.from_list(xs)` |
+| `json.dumps(v, indent=2)` | `json.pretty(v)` |
+| `datetime.now().strftime("%Y-%m-%d")` | `time.format(time_ms(), "%Y-%m-%d")` |
+| `subprocess.run(["ls", "-l"], capture_output=True)` | `process.run(["ls", "-l"])` |
 
-`str`, `list` and `dict` are modules: `import "std/str" as str`.
+`str`, `list`, `set`, `json`, `time` and `process` are modules: `import "std/str" as str`. If you
+forget and write `s.upper()`, the message says how it is written here.
 
 ## What surprises
 
@@ -94,13 +104,13 @@ emit "ab" in ["ab", "cd"]       # true
 - `and` and `or` give `true` or `false`, not one of the values. For a value in place of `none`
   there is `??`: `name ?? "nobody"`.
 - Keys of dicts are texts. `d[1]` and `d["1"]` are the same, and `d.name` is `d["name"]`.
-  In `{name: 1}` the key is the text `name`, not what a variable of that name holds.
+  In `{name: 1}` the key is the text `name`, not what a variable of that name holds: that is `{[name]: 1}`.
 - Whole numbers have 64 bits. What does not fit is a ValueError.
 - `a < b < c` is an error: write `a < b and b < c`.
 - Default values are worked out at each call, so `proc f(xs := [])` gets a new list each
   time.
-- A variable has to be made with `alloc`, so a misspelt name is an error. In a proc,
-  `total := 1` changes the `total` of the file; there is no `global`.
+- A variable has to be made with `alloc`, so a misspelt name is an error before the program
+  begins. In a proc, `total := 1` changes the `total` of the file; there is no `global`.
 - A line ends a statement, unless it ends with an operator or a parenthesis is open.
 - There are no tuples (use lists: `alloc [a, b] := pair()`), no sets as `{1, 2}`
   ([`std/set`](../std/set.md)), and no decorators. For `with` there is `defer`:
@@ -110,8 +120,8 @@ emit "ab" in ["ab", "cd"]       # true
 
 - `omg --build program.omg program` makes one file that runs without anything installed.
 - It is compiled to machine code: loops over numbers take a fraction of the time.
-- `omg --check` finds misspelt names, wrong calls and wrong kinds of values in the whole
-  program, also without types.
+- `omg --check` finds fields that are not there, wrong calls and wrong kinds of values in the
+  whole program, also without types.
 - One program is everything: `--fmt` is black, `--test` is pytest, `--profile` a profiler,
   [`omg-pkg`](../13-packages.md) is pip.
 

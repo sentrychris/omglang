@@ -1,4 +1,4 @@
-<!-- Translated from English page f7b4ce4e. -->
+<!-- Translated from English page 7a98ea17. -->
 
 # Pisanie programów
 
@@ -54,6 +54,9 @@ testów i nie tylko. Każdy mówi na początku, co w nim jest.
 - Samo `omg` pozwala próbować, wiersz po wierszu
 - `omg --profile hello.omg` mówi, na co idzie czas
 - `omg --test tests` uruchamia testy: zobacz [omg](../commands/omg.md)
+
+Do programów złożonych z kilku plików jest [OMG Code](../programs/code.md). Pokazuje błędy już
+podczas pisania i przechodzi przez program wiersz po wierszu.
 
 ## Program na pulpit
 

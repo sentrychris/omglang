@@ -47,7 +47,7 @@ assert_eq "the pages of the gallery look as they should" \
 
 assert_eq "std/ui: a picture of a window, what is no picture, and a theme that is not there" "[200, 100]
 ValueError
-ValueError
+FileError.NotFound
 ValueError" "$(ui "$OMG_NATIVE" tests/ui/std_ui.omg "$UI_W")"
 
 if command -v node >/dev/null 2>&1; then

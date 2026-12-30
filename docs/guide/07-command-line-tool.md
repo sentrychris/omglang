@@ -66,7 +66,7 @@ proc load() {
 }
 
 proc store(tasks) {
-    files.save(STORE, json.pretty(tasks, 2) + "\n")
+    files.save(STORE, json.pretty(tasks) + "\n")
 }
 
 proc add(text, due) {
@@ -155,6 +155,21 @@ Options:
 $ omg tasks.omg ad milk
 tasks: there is no command 'ad' (did you mean 'add'?)
 Try 'tasks --help'.
+```
+
+## Warnings and mistakes
+
+What a tool has to say about itself goes to the *error output*. It is on the screen like everything
+else, but not in the file of `omg tasks.omg > list.txt`. `exit_with_error(text)` writes there and ends the program with
+exit code 1, as for task 7 above. `cli.warn(text)` writes there and goes on:
+
+```omg
+import "std/cli" as cli
+
+for name in ["notes.txt", "no-such-file.txt"] {
+    if file_exists(name) { emit f"{name}: {file_info(name).size} bytes" }
+    else { cli.warn(f"sizes: there is no {name}, left out") }
+}
 ```
 
 ## Make a command of it

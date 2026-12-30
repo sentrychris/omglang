@@ -1,0 +1,1140 @@
+;;;omg
+
+# tools/video/streams.omg
+#
+# Makes packets out of what television and camcorders send: rows of bytes in which
+# nothing says where a picture or a piece of sound ends but they themselves.
+# ts.omg takes the rows out of a file.
+#
+#     alloc s := streams.of("h264")            # one of `KINDS`
+#     s.take(b, from, to, at, order, place)    # more bytes, and when what begins in them is shown and decoded
+#     for p in s.taken() { ... }               # packets that are whole: {at, long, key, data, place, fresh}
+#     s.info                                   # none until it is known; then a dict: format, config, width, rate ...
+#     s.hole(clean)                            # something is missing here; `clean`: perhaps nothing of the last packet
+#     s.finish()                               # no more bytes come
+#     s.forget()                               # it goes on somewhere else
+#
+# Times are in microseconds; `none` where nobody says one. `place` is where in the
+# file to begin to read for this packet.
+#
+# A picture of which something is missing is left out, and if others need it, all
+# that follow until one that needs none. Also after a jump the first picture is one
+# that needs none, and those that are shown before it and come after it are left out.
+# `fresh` is true for the first one after something was missing: the decoder should
+# forget the others, for it may count on those that are not there.
+
+alloc TABLES := []
+
+# A row of bytes that grows at its end and is used up at its front.
+class Room {
+    proc init() {
+        self.b := bytes_repeat(0, 1 << 16)
+        self.n := 0
+    }
+    proc add(from, p, count) {
+        if self.n + count > length(self.b) {
+            alloc more := bytes_repeat(0, 2 * (self.n + count))
+            bytes_copy(self.b, 0, more, 0, self.n)
+            self.b := more
+        }
+        bytes_copy(from, p, self.b, self.n, count)
+        self.n += count
+        return none
+    }
+    proc drop(count) {
+        self.n -= count
+        bytes_copy(self.b, count, self.b, 0, self.n)
+        return none
+    }
+}
+
+# So many bytes without any picture in them are no stream of pictures.
+alloc MOST := 1 << 25
+# And so many without an end are no picture of subtitles.
+alloc MOST_WORDS := 1 << 24
+
+# What all of them have in common.
+class Row {
+    proc init() {
+        self.room := Room()
+        self.times := []               # [where in the room, at, order, place] of all that nobody has used yet
+        self.info := none
+        self.out := []
+        self.long := 40000             # how long one of them is there
+        self.looking := false          # nobody wants to have the data: only times, keys and places
+        self.begin()
+    }
+    proc begin() { return none }
+    proc take(b, from, to, at, order, place) {
+        if self.room.n > MOST { self.forget() }
+        append(self.times, [self.room.n, at, order == none ? at : order, place])
+        self.room.add(b, from, to - from)
+        self.look(false)
+        return none
+    }
+    proc taken() {
+        alloc out := self.out
+        if length(out) > 0 { self.out := [] }
+        return out
+    }
+    # What was said about what begins at `at`, the last if there was more; or none.
+    proc time_of(at) {
+        alloc many := 0
+        loop many < length(self.times) and self.times[many][0] <= at { many += 1 }
+        if many == 0 { return none }
+        alloc t := self.times[many - 1]
+        self.times := self.times[many:]
+        return t
+    }
+    proc used(count) {
+        if count == 0 { return none }
+        self.room.drop(count)
+        for t in self.times { t[0] -= count }
+        return none
+    }
+    proc finish() {
+        self.look(true)
+        return none
+    }
+    proc hole(clean) {
+        self.look(true)
+        self.clear()
+        return none
+    }
+    proc clear() {
+        self.room.n := 0
+        self.times := []
+        self.begin()
+        return none
+    }
+    proc forget() {
+        self.clear()
+        self.out := []
+        return none
+    }
+}
+
+# --- bits -------------------------------------------------------------------------------
+
+# Bits of b from the byte `from` on, the highest first. Behind its end there are zeros.
+class Bits {
+    proc init(b, from) {
+        self.b := b
+        self.p := from * 8
+        self.end := length(b) * 8
+    }
+    proc one() {
+        alloc p := self.p
+        self.p := p + 1
+        return p < self.end ? self.b[p >> 3] >> (7 - (p & 7)) & 1 : 0
+    }
+    proc get(n) {
+        alloc v := 0
+        for i in 0..n { v := v << 1 | self.one() }
+        return v
+    }
+    proc flag() { return self.one() == 1 }
+    # Numbers of which the small ones are short.
+    proc ue() {
+        alloc zeros := 0
+        loop zeros < 32 and self.p < self.end and self.one() == 0 { zeros += 1 }
+        return (1 << zeros) - 1 + self.get(zeros)
+    }
+    proc se() {
+        alloc v := self.ue()
+        return v & 1 == 1 ? (v + 1) // 2 : -(v // 2)
+    }
+}
+
+# Without the 3 that stands after two zeros where a mark would begin otherwise.
+proc plain(b, from, to) {
+    alloc out := []
+    alloc zeros := 0
+    for i in from..to {
+        alloc c := b[i]
+        if zeros >= 2 and c == 3 {
+            zeros := 0
+            continue
+        }
+        append(out, c)
+        zeros := c == 0 ? zeros + 1 : 0
+    }
+    return to_bytes(out)
+}
+
+# --- pictures ------------------------------------------------------------------------------
+
+# One picture, or one field of it.
+class Shot {
+    proc init(time) {
+        self.at := time == none ? none : time[1]
+        self.order := time == none ? none : time[2]
+        self.place := time == none ? -1 : time[3]
+        self.key := false              # needs no other
+        self.needed := false           # others need it
+        self.slices := 0
+        self.field := 0                # 1: only the upper field, 2: the lower one
+        self.number := 0
+        self.numbers := 1
+        self.torn := false             # something is missing in it,
+        self.cut := false              # or perhaps at its end
+        self.data := none
+    }
+}
+
+# How many pictures to wait for one that needs no other.
+alloc PATIENCE := 300
+
+# Units that begin with 0, 0, 1. What they are is up to those who extend this:
+#
+#     begins(b, h, n)      does the unit whose first byte is at h belong to another picture?
+#     unit(b, from, to)    here is a unit of the picture `now`
+#     front(b, h, n)       and here is where one begins, if it matters that early
+#     whole(from, to)      the data of the picture, which is there from byte `from` to `to`
+#     follows(p)           can p be the one after the last? Asked when something was missing in between
+#
+# Where something is missing nothing is shown until a picture comes that needs no other, unless
+# `forgives` says that the decoder makes do with what is there.
+class Pictures extends Row {
+    alloc front_bytes := 48            # so much of a unit is enough for `begins`
+    alloc forgives := false
+
+    proc begin() {
+        self.seen := 0                 # up to here there is no mark that nobody has seen
+        self.from := -1                # where the unit begins that is being read
+        self.start := -1               # and where the picture does
+        self.now := none               # the picture that is being read
+        self.held := none              # the one before it: its other field may come yet
+        self.lost := true              # wait for one that needs no other
+        self.waited := 0
+        self.first := none             # after waiting: nothing that is shown before this moment
+        self.last := none              # when the last one was to be decoded
+        self.doubt := false            # there was a hole since the last one that others need
+        self.going := false            # some were given already
+        self.sure := false             # nothing comes after what is in the room
+        return none
+    }
+
+    proc look(last) {
+        alloc b := self.room.b
+        alloc n := self.room.n
+        alloc i := self.seen
+        alloc done := 0
+        loop i + 3 < n {
+            alloc c := b[i + 2]
+            if c > 1 {
+                i += 3
+                continue
+            }
+            if c == 0 {
+                i += 1
+                continue
+            }
+            if b[i] != 0 or b[i + 1] != 0 {
+                i += 3
+                continue
+            }
+            if i + 3 + self.front_bytes > n and not last and not self.sure { break }
+            self.end_unit(b, i)
+            if self.start >= 0 and self.begins(b, i + 3, n) {
+                self.end_picture(i)
+                # what is behind it moves to the front of the room at the end, once for all of them
+                done := i
+            }
+            if self.start < 0 {
+                self.start := i
+                self.now := Shot(self.time_of(i))
+            }
+            self.from := i + 3
+            self.front(b, i + 3, n)
+            i += 3
+        }
+        self.seen := i
+        if last {
+            self.end_unit(b, n)
+            if self.start >= 0 { self.end_picture(n) }
+            done := 0
+            if self.held != none { self.give(self.held, none) }
+            self.held := none
+            self.used(n)
+            self.seen := 0
+        }
+        if done > 0 { self.move(done) }
+        return none
+    }
+
+    # So many bytes in front are used up.
+    proc move(count) {
+        self.used(count)
+        self.seen -= count
+        if self.start >= 0 { self.start -= count }
+        if self.from >= 0 { self.from -= count }
+        return none
+    }
+
+    proc end_unit(b, to) {
+        if self.from < 0 { return none }
+        if to > self.from { self.unit(b, self.from, to) }
+        self.from := -1
+        return none
+    }
+
+    proc front(b, h, n) { return none }
+
+    proc end_picture(to) {
+        alloc p := self.now
+        p.data := self.looking ? to_bytes([]) : self.whole(self.start, to)
+        self.start := -1
+        self.now := none
+        if p.slices == 0 { return none }
+        alloc h := self.held
+        if h != none and h.field != 0 and p.field == 3 - h.field and self.belongs(h, p) {
+            h.data := h.data + p.data
+            h.field := 0
+            h.needed := h.needed or p.needed
+            h.torn := h.torn or h.cut or p.torn
+            h.cut := p.cut
+            return none
+        }
+        if p.at == none {
+            # several in one piece, of which only the first says when it is
+            p.order := self.last == none ? 0 : self.last + self.long
+            p.at := p.order
+        }
+        if self.last != none and h != none {
+            alloc d := p.order - self.last
+            if d > 1000 and d < 1000000 and not self.told { self.long := d }
+        }
+        self.last := p.order
+        if h != none { self.give(h, p) }
+        self.held := p
+        return none
+    }
+
+    # Is p the other field of h?
+    proc belongs(h, p) { return true }
+    proc follows(p) { return true }
+
+    proc give(p, next) {
+        if self.info == none { return none }
+        if (p.torn or p.cut and (next == none or not next.key)) and (self.lost or not self.forgives) {
+            if p.needed { self.lost := true }
+            return none
+        }
+        if self.doubt and not self.lost and not self.forgives and not p.key and not self.follows(p) { self.lost := true }
+        if p.needed { self.doubt := false }
+        alloc fresh := self.lost and self.going
+        if self.lost {
+            self.waited += 1
+            if not p.key and self.waited < PATIENCE { return none }
+            self.lost := false
+            self.waited := 0
+            self.first := p.key ? p.at : none
+        } elif self.first != none {
+            if p.at < self.first { return none }
+            self.first := none
+        }
+        alloc long := next == none ? self.long : next.order - p.order
+        if long <= 0 or long > 1000000 { long := self.long }
+        self.going := true
+        append(self.out, {at: p.at, long: long, key: p.key, data: p.data, place: p.place, fresh: fresh})
+        return none
+    }
+
+    proc hole(clean) {
+        # small pictures wait for what follows them: they are from before it
+        self.sure := true
+        self.look(false)
+        self.sure := false
+        self.doubt := true
+        # the last unit has not ended for us yet
+        if self.now != none {
+            if clean { self.now.cut := true } else { self.now.torn := true }
+        } elif self.held != none and clean { self.held.cut := true }
+        return none
+    }
+
+    proc finish() {
+        self.look(true)
+        return none
+    }
+}
+
+# The shapes of pixels that have a number in H.264 and H.265.
+alloc PIXELS := [
+    [1, 1], [1, 1], [12, 11], [10, 11], [16, 11], [40, 33], [24, 11], [20, 11], [32, 11], [80, 33],
+    [18, 11], [15, 11], [64, 33], [160, 99], [4, 3], [3, 2], [2, 1]
+]
+
+# What H.264 and H.265 say in the same way about how pictures are shown.
+proc shown(bits, s) {
+    if bits.flag() {
+        alloc kind := bits.get(8)
+        if kind == 255 {
+            alloc w := bits.get(16)
+            alloc h := bits.get(16)
+            if w > 0 and h > 0 { s.pixel := [w, h] }
+        } elif kind > 0 and kind < length(PIXELS) { s.pixel := PIXELS[kind] }
+    }
+    if bits.flag() { bits.one() }
+    if bits.flag() {
+        bits.get(3)
+        s.full := bits.flag()
+        if bits.flag() {
+            s.primaries := bits.get(8)
+            s.curve := bits.get(8)
+            s.colours := bits.get(8)
+        }
+    }
+    if bits.flag() {
+        bits.ue()
+        bits.ue()
+    }
+    return none
+}
+
+proc no_info(format) {
+    return {
+        format: format, config: to_bytes([]), width: 0, height: 0, pixel: [1, 1], colours: 2, full: false, curve: 2, primaries: 2,
+        rate: 0, channels: 0, depth: 0, numbers: ""
+    }
+}
+
+proc two(n) { return to_bytes([n >> 8 & 255, n & 255]) }
+
+# Each unit with its length in front, as MP4 files have them.
+proc joined(b, units) {
+    alloc size := 0
+    for u in units { size += 4 + u[1] - u[0] }
+    alloc out := bytes_repeat(0, size)
+    alloc o := 0
+    for u in units {
+        alloc n := u[1] - u[0]
+        out[o] := n >> 24 & 255
+        out[o + 1] := n >> 16 & 255
+        out[o + 2] := n >> 8 & 255
+        out[o + 3] := n & 255
+        bytes_copy(b, u[0], out, o + 4, n)
+        o += 4 + n
+    }
+    return out
+}
+
+class H264 extends Pictures {
+    alloc told := false
+
+    proc begin() {
+        super.begin()
+        self.units := []               # [from, to] of those that the decoder wants
+        self.slice := none             # what the first slice of the picture says
+        self.next := none              # and the first of the one that begins
+        self.mark := false             # a place to begin was announced
+        self.sets := false             # what is said in front was said again
+        self.before := -1              # the number of the last one that others need
+        return none
+    }
+
+    proc init() {
+        self.sps := {}
+        self.pps := {}
+        super.init()
+    }
+
+    proc begins(b, h, n) {
+        alloc t := b[h] & 31
+        self.next := t == 1 or t == 5 ? self.head(b, h, n) : none
+        if self.now.slices == 0 { return false }
+        if self.next == none { return t >= 6 and t <= 9 or t >= 14 and t <= 18 }
+        alloc [x, y] := [self.slice, self.next]
+        return x != none and (y.first == 0 or x.number != y.number or x.field != y.field or x.idr != y.idr or (x.ref == 0) != (y.ref == 0))
+    }
+
+    proc front(b, h, n) {
+        alloc t := b[h] & 31
+        if t != 1 and t != 5 { return none }
+        alloc p := self.now
+        if p.slices == 0 {
+            # the first of its row has not gone through begins()
+            alloc s := self.next == none ? self.head(b, h, n) : self.next
+            self.slice := s
+            if s != none {
+                p.field := s.field
+                p.number := s.number
+                p.numbers := 1 << s.bits
+                p.needed := s.ref != 0
+                p.key := s.idr or self.mark or self.sets and s.kind == 2
+            } else { p.needed := true }
+            p.idr := t == 5
+        }
+        self.next := none
+        p.slices += 1
+        return none
+    }
+
+    # The front of a slice, or none if nobody has said yet how to read it.
+    proc head(b, h, n) {
+        alloc bits := Bits(plain(b, h, h + self.front_bytes < n ? h + self.front_bytes : n), 1)
+        alloc first := bits.ue()
+        alloc kind := bits.ue() % 5
+        alloc id := f"{bits.ue()}"
+        if not has_key(self.pps, id) or not has_key(self.sps, self.pps[id].sps) { return none }
+        alloc s := self.sps[self.pps[id].sps]
+        if s.apart { bits.get(2) }
+        alloc number := bits.get(s.number_bits)
+        alloc field := 0
+        if not s.frames and bits.flag() { field := 1 + bits.one() }
+        return {first: first, kind: kind, number: number, bits: s.number_bits, field: field, idr: b[h] & 31 == 5, ref: b[h] >> 5 & 3}
+    }
+
+    proc unit(b, from, to) {
+        # zeros belong to nobody
+        loop to > from + 1 and b[to - 1] == 0 { to -= 1 }
+        alloc t := b[from] & 31
+        if t == 7 {
+            try {
+                alloc s := sequence(b, from, to)
+                if int(s.id) > 31 { raise("damaged") }
+                self.sps[s.id] := s
+                self.sets := true
+            } except e { }
+        } elif t == 8 {
+            alloc bits := Bits(plain(b, from, from + 16 < to ? from + 16 : to), 1)
+            alloc id := bits.ue()
+            alloc of := bits.ue()
+            # the standard has no more of them
+            if id < 256 and of < 32 { self.pps[f"{id}"] := {sps: f"{of}", data: b[from:to]} }
+        } elif t == 6 {
+            if recovery(b, from, to) { self.mark := true }
+        }
+        if t == 1 or t == 5 or t == 7 or t == 8 { append(self.units, [from, to]) }
+        return none
+    }
+
+    proc move(count) {
+        super.move(count)
+        for u in self.units {
+            u[0] -= count
+            u[1] -= count
+        }
+        return none
+    }
+
+    proc whole(from, to) { return joined(self.room.b, self.units) }
+
+    # Those that others need are numbered, and the rest have the number after the last of them.
+    proc give(p, next) {
+        super.give(p, next)
+        if p.needed { self.before := p.number }
+        return none
+    }
+    proc follows(p) { return self.before < 0 or p.number == (self.before + 1) % p.numbers }
+
+    proc end_picture(to) {
+        if self.info == none and self.now.slices > 0 and self.slice != none { self.learn() }
+        super.end_picture(to)
+        self.units := []
+        self.slice := none
+        self.mark := false
+        self.sets := false
+        return none
+    }
+
+    proc belongs(h, p) { return h.number == p.number and not p.idr and (h.needed or not p.needed) }
+
+    # Everything that was said in front of the first picture.
+    proc learn() {
+        alloc first := none
+        alloc out := to_bytes([])
+        for id in dict_keys(self.sps) {
+            alloc s := self.sps[id]
+            if first == none { first := s }
+            out := out + two(length(s.data)) + s.data
+        }
+        out := to_bytes([1, first.data[1], first.data[2], first.data[3], 0xFF, 0xE0 | length(self.sps) & 31]) + out
+        out := out + to_bytes([length(self.pps) & 255])
+        for id in dict_keys(self.pps) { out := out + two(length(self.pps[id].data)) + self.pps[id].data }
+        self.info := {**no_info("h264"), config: out}
+        for name in ["width", "height", "pixel", "colours", "full", "curve", "primaries"] { self.info[name] := first[name] }
+        if first.long > 0 {
+            self.long := first.long
+            self.told := true
+        }
+        return none
+    }
+}
+
+# Does it say that one can begin here?
+proc recovery(b, from, to) {
+    alloc p := from + 1
+    loop p + 2 < to {
+        alloc kind := 0
+        loop p < to and b[p] == 255 {
+            kind += 255
+            p += 1
+        }
+        if p >= to { return false }
+        kind += b[p]
+        p += 1
+        alloc size := 0
+        loop p < to and b[p] == 255 {
+            size += 255
+            p += 1
+        }
+        if p >= to { return false }
+        size += b[p]
+        p += 1
+        if kind == 6 { return true }
+        p += size
+    }
+    return false
+}
+
+# What a set of parameters of H.264 says about all pictures.
+proc sequence(b, from, to) {
+    alloc r := Bits(plain(b, from, to), 1)
+    alloc s := {data: b[from:to], pixel: [1, 1], colours: 2, full: false, curve: 2, primaries: 2, apart: false, long: 0}
+    alloc profile := r.get(8)
+    r.get(16)
+    s.id := f"{r.ue()}"
+    alloc format := 1
+    if profile in [100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135] {
+        format := r.ue()
+        if format == 3 { s.apart := r.flag() }
+        r.ue()
+        r.ue()
+        r.one()
+        if r.flag() {
+            for i in 0..(format == 3 ? 12 : 8) {
+                if not r.flag() { continue }
+                alloc last := 8
+                alloc next := 8
+                for j in 0..(i < 6 ? 16 : 64) {
+                    if next != 0 { next := (last + r.se()) & 255 }
+                    if next != 0 { last := next }
+                }
+            }
+        }
+    }
+    s.number_bits := r.ue() + 4
+    alloc way := r.ue()
+    if way == 0 { r.ue() } elif way == 1 {
+        r.one()
+        r.se()
+        r.se()
+        alloc many := r.ue()
+        if many > 255 { raise("damaged") }
+        for i in 0..many { r.se() }
+    }
+    r.ue()
+    r.one()
+    alloc wide := (r.ue() + 1) * 16
+    alloc high := (r.ue() + 1) * 16
+    s.frames := r.flag()
+    if not s.frames {
+        high := high * 2
+        r.one()
+    }
+    r.one()
+    if r.flag() {
+        alloc x := format == 1 or format == 2 ? 2 : 1
+        alloc y := (format == 1 ? 2 : 1) * (s.frames ? 1 : 2)
+        wide -= (r.ue() + r.ue()) * x
+        high -= (r.ue() + r.ue()) * y
+    }
+    if s.number_bits > 16 or wide <= 0 or high <= 0 or wide > 1 << 16 or high > 1 << 16 { raise("damaged") }
+    s.width := wide
+    s.height := high
+    if r.flag() {
+        shown(r, s)
+        if r.flag() {
+            alloc tick := r.get(32)
+            alloc scale := r.get(32)
+            # two of these ticks are a picture
+            if tick > 0 and scale > 0 {
+                alloc long := 2000000 * tick // scale
+                if long >= 1000 and long <= 1000000 { s.long := long }
+            }
+        }
+    }
+    return s
+}
+
+# MPEG-2 and MPEG-1. The packets are as they are in the row, marks and all.
+class Mpeg2 extends Pictures {
+    alloc told := false
+    alloc front_bytes := 8
+    # A row that is missing is taken from the picture before, and every half a second there is one that needs
+    # no other.
+    alloc forgives := true
+
+    proc begin() {
+        super.begin()
+        self.sets := false
+        return none
+    }
+    # A slice is followed only by what belongs to the next picture.
+    proc begins(b, h, n) { return self.now.slices > 0 and (b[h] == 0 or b[h] == 0xB3 or b[h] == 0xB8) }
+    proc front(b, h, n) {
+        if b[h] > 0 and b[h] < 0xB0 { self.now.slices += 1 }
+        return none
+    }
+    proc unit(b, from, to) {
+        alloc t := b[from]
+        if t == 0 and to - from >= 3 {
+            alloc kind := b[from + 2] >> 3 & 7
+            self.now.key := kind == 1 and self.sets
+            self.now.needed := kind != 3
+        } elif t == 0xB3 and to - from >= 8 {
+            self.sets := true
+            self.set := b[from - 3:to]
+            if self.info == none { self.said := self.size(b, from) }
+        } elif t == 0xB5 and to - from >= 5 {
+            alloc kind := b[from + 1] >> 4
+            if kind == 8 {
+                alloc part := b[from + 3] & 3
+                self.now.field := part == 3 ? 0 : part
+            } elif kind == 1 and self.info == none and self.sets and not self.said.more {
+                self.said.more := true
+                self.set := self.set + b[from - 3:to]
+                self.said.width += (b[from + 2] & 1) << 13 | (b[from + 3] >> 7) << 12
+                self.said.height += (b[from + 3] >> 5 & 3) << 12
+            } elif kind == 2 and self.info == none and self.sets and b[from + 1] & 1 == 1 {
+                self.said.primaries := b[from + 2]
+                self.said.curve := b[from + 3]
+                self.said.colours := b[from + 4]
+            }
+        }
+        return none
+    }
+    proc size(b, h) {
+        alloc shape := b[h + 4] >> 4
+        alloc rate := b[h + 4] & 15
+        return {width: b[h + 1] << 4 | b[h + 2] >> 4, height: (b[h + 2] & 15) << 8 | b[h + 3], shape: shape, rate: rate, more: false, colours: 2, curve: 2, primaries: 2}
+    }
+    proc whole(from, to) { return self.room.b[from:to] }
+    proc end_picture(to) {
+        if self.info == none and self.sets and self.now.slices > 0 {
+            alloc s := self.said
+            if s.width > 0 and s.height > 0 {
+                self.info := {**no_info(s.more ? "mpeg2" : "mpeg1"), config: self.set, width: s.width, height: s.height, colours: s.colours, curve: s.curve, primaries: s.primaries}
+                self.info.pixel := s.more ? shape_of(s.shape, s.width, s.height) : old_shape_of(s.shape)
+                alloc rates := [0, 41708, 41667, 40000, 33367, 33333, 20000, 16683, 16667]
+                if s.rate > 0 and s.rate < 9 {
+                    self.long := rates[s.rate]
+                    self.told := true
+                }
+            }
+        }
+        super.end_picture(to)
+        self.sets := false
+        return none
+    }
+}
+
+# The film says how wide the whole picture is for its height: 1 square pixels, 2 4:3, 3 16:9.
+proc shape_of(shape, w, h) {
+    alloc [x, y] := shape == 2 ? [4 * h, 3 * w] : shape == 3 ? [16 * h, 9 * w] : shape == 4 ? [221 * h, 100 * w] : [1, 1]
+    alloc a := x
+    alloc b := y
+    loop b > 0 { [a, b] := [b, a % b] }
+    return [x // a, y // a]
+}
+# MPEG-1 says how high a pixel is for its width, in ten thousandths.
+alloc HIGH := [10000, 10000, 6735, 7031, 7615, 8055, 8437, 8935, 9157, 9815, 10255, 10695, 10950, 11575, 12015, 10000]
+proc old_shape_of(shape) { return shape < 2 ? [1, 1] : [10000, HIGH[shape]] }
+
+# --- sound -----------------------------------------------------------------------------------------
+
+# Frames that begin with a mark and say how long they are:
+#
+#     frame(b, p, n)     the bytes of the frame at p, 0 if there is none, -1 if more is needed to say it
+#     give(b, p, size)   a whole one
+#
+# It may look like a mark by chance: one counts only if another follows it.
+class Frames extends Row {
+    alloc least := 8                   # bytes that frame() needs
+    proc begin() {
+        self.sure := false
+        self.now := none               # when the next begins, and where to read
+        self.place := -1
+        return none
+    }
+    proc look(last) {
+        alloc b := self.room.b
+        alloc n := self.room.n
+        alloc p := 0
+        loop p + self.least <= n {
+            alloc size := self.frame(b, p, n)
+            if size < 0 { break }
+            if size == 0 {
+                p += 1
+                self.sure := false
+                continue
+            }
+            if p + size > n { break }
+            if not self.sure {
+                if p + size + self.least <= n {
+                    if self.frame(b, p + size, n) == 0 {
+                        p += 1
+                        continue
+                    }
+                } elif not last { break }
+                self.sure := true
+            }
+            alloc t := self.time_of(p)
+            if t != none {
+                if t[1] != none { self.now := t[1] }
+                self.place := t[3]
+            }
+            self.give(b, p, size)
+            p += size
+        }
+        self.used(p)
+        return none
+    }
+    proc packet(data, long) {
+        if self.now == none or self.info == none { return none }
+        append(self.out, {at: self.now, long: long, key: true, data: data, place: self.place, fresh: false})
+        self.now += long
+        return none
+    }
+}
+
+alloc AAC_RATES := [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+
+# AAC as most send it: seven bytes in front of each frame (ADTS).
+class Adts extends Frames {
+    proc frame(b, p, n) {
+        if b[p] != 0xFF or b[p + 1] & 0xF6 != 0xF0 or b[p + 2] >> 2 & 15 > 12 { return 0 }
+        alloc size := (b[p + 3] & 3) << 11 | b[p + 4] << 3 | b[p + 5] >> 5
+        return size < (b[p + 1] & 1 == 1 ? 8 : 10) ? 0 : size
+    }
+    proc give(b, p, size) {
+        alloc rate := b[p + 2] >> 2 & 15
+        alloc channels := (b[p + 2] & 1) << 2 | b[p + 3] >> 6
+        if self.info == none {
+            self.info := {**no_info("aac"), rate: AAC_RATES[rate], channels: channels}
+            self.info.config := to_bytes([(b[p + 2] >> 6) + 1 << 3 | rate >> 1, (rate & 1) << 7 | channels << 3])
+        }
+        return self.packet(b[p + (b[p + 1] & 1 == 1 ? 7 : 9):p + size], 1024 * 1000000 // AAC_RATES[rate])
+    }
+}
+
+# AAC as television sends it in many countries (LATM in LOAS). What is said in front is
+# in the row itself, and a frame may begin in the middle of a byte.
+class Latm extends Frames {
+    alloc least := 3
+    proc begin() {
+        super.begin()
+        self.known := false            # what is said in front was heard
+        return none
+    }
+    proc frame(b, p, n) {
+        if b[p] != 0x56 or b[p + 1] & 0xE0 != 0xE0 { return 0 }
+        return ((b[p + 1] & 31) << 8 | b[p + 2]) + 3
+    }
+    proc give(b, p, size) {
+        alloc data := none
+        try { data := self.unpack(Bits(b[p:p + size], 3)) } except e { self.known := false }
+        if data != none { self.packet(data, 1024 * 1000000 // self.info.rate) }
+        return none
+    }
+    proc unpack(r) {
+        if not r.flag() {
+            self.known := false
+            alloc newer := r.flag()
+            if newer and r.flag() { return none }
+            if newer { self.number(r) }
+            # all at the same moment, one frame, one program, one layer: nobody sends anything else
+            if not r.flag() or r.get(6) != 0 or r.get(4) != 0 or r.get(3) != 0 { return none }
+            alloc size := newer ? self.number(r) : 0
+            alloc from := r.p
+            alloc rate := self.config(r)
+            if rate == 0 { return none }
+            if newer { r.p := from + size }
+            alloc bits := r.p - from
+            r.p := from
+            alloc config := to_bytes([r.get(8) for i in 0..(bits + 7) // 8])
+            if bits & 7 != 0 { config[length(config) - 1] := config[length(config) - 1] & 0xFF << 8 - (bits & 7) & 0xFF }
+            r.p := from + bits
+            self.way := r.get(3)
+            if self.way != 0 { return none }
+            r.get(8)
+            self.more := 0
+            if r.flag() {
+                if newer { self.more := self.number(r) } else {
+                    loop true {
+                        alloc again := r.flag()
+                        self.more := self.more << 8 | r.get(8)
+                        if not again { break }
+                    }
+                }
+            }
+            if r.flag() { r.get(8) }
+            if self.info == none { self.info := {**no_info("aac"), rate: rate, channels: self.channels, config: config} }
+            self.known := true
+        }
+        if not self.known { return none }
+        alloc size := 0
+        loop true {
+            alloc v := r.get(8)
+            size += v
+            if v != 255 { break }
+        }
+        if r.p + size * 8 > r.end { return none }
+        alloc out := bytes_repeat(0, size)
+        alloc o := r.p >> 3
+        alloc s := r.p & 7
+        if s == 0 { bytes_copy(r.b, o, out, 0, size) } else {
+            for i in 0..size { out[i] := (r.b[o + i] << 8 | r.b[o + i + 1]) >> (8 - s) & 255 }
+        }
+        return out
+    }
+    proc number(r) {
+        alloc many := r.get(2) + 1
+        return r.get(8 * many)
+    }
+    # Reads over the AudioSpecificConfig; gives the rate of the plain part, 0 if it is of another kind.
+    proc config(r) {
+        alloc kind := r.get(5)
+        alloc rate := self.rate(r)
+        self.channels := r.get(4)
+        if kind == 5 or kind == 29 {
+            self.rate(r)
+            kind := r.get(5)
+        }
+        if kind != 2 or self.channels == 0 or self.channels > 7 { return 0 }
+        # shorter frames, one that builds on others, more to come
+        if r.flag() { return 0 }
+        if r.flag() { r.get(14) }
+        r.one()
+        return rate
+    }
+    proc rate(r) {
+        alloc i := r.get(4)
+        return i == 15 ? r.get(24) : i < 13 ? AAC_RATES[i] : 0
+    }
+}
+
+alloc AC3_SPEEDS := [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640]
+alloc AC3_CHANNELS := [2, 1, 2, 3, 3, 4, 4, 5]
+
+# AC-3 and E-AC-3, also both in one row. Frames with more channels for the one before them go with it.
+class Ac3 extends Frames {
+    proc begin() {
+        super.begin()
+        self.parts := none             # what was not given yet: [data, moments]
+        return none
+    }
+    proc frame(b, p, n) {
+        if b[p] != 0x0B or b[p + 1] != 0x77 { return 0 }
+        alloc version := b[p + 5] >> 3
+        if version > 16 { return 0 }
+        if version > 10 { return 2 * ((b[p + 2] & 7) << 8 | b[p + 3]) + 2 }
+        alloc rate := b[p + 4] >> 6
+        alloc speed := b[p + 4] & 63
+        if rate == 3 or speed > 37 { return 0 }
+        alloc kilo := AC3_SPEEDS[speed >> 1]
+        return 2 * (rate == 0 ? 2 * kilo : rate == 2 ? 3 * kilo : kilo * 96000 // 44100 + (speed & 1))
+    }
+    proc give(b, p, size) {
+        alloc version := b[p + 5] >> 3
+        alloc newer := version > 10
+        if newer and (b[p + 2] >> 6 == 1 or b[p + 2] >> 3 & 7 != 0) {
+            if self.parts != none { self.parts[0] := self.parts[0] + b[p:p + size] }
+            return none
+        }
+        self.flush()
+        alloc r := b[p + 4] >> 6
+        alloc rate := r < 3 ? [48000, 44100, 32000][r] : [24000, 22050, 16000, 24000][b[p + 4] >> 4 & 3]
+        if not newer and version > 8 { rate := rate >> version - 8 }
+        alloc moments := not newer or r == 3 ? 1536 : 256 * [1, 2, 3, 6][b[p + 4] >> 4 & 3]
+        if self.info == none {
+            alloc v := newer ? b[p + 4] : b[p + 6]
+            alloc way := newer ? v >> 1 & 7 : v >> 5
+            alloc deep := 0
+            if newer { deep := v & 1 } else {
+                # after the kind of the front there are two bits for each of what is there
+                alloc skip := (way & 1 == 1 and way > 1 ? 2 : 0) + (way & 4 == 4 ? 2 : 0) + (way == 2 ? 2 : 0)
+                deep := (b[p + 6] << 8 | b[p + 7]) >> 12 - skip & 1
+            }
+            self.info := {**no_info(newer ? "eac3" : "ac3"), rate: rate, channels: AC3_CHANNELS[way] + deep}
+        }
+        self.parts := [b[p:p + size], moments * 1000000 // rate]
+        return none
+    }
+    proc flush() {
+        if self.parts != none { self.packet(self.parts[0], self.parts[1]) }
+        self.parts := none
+        return none
+    }
+    proc look(last) {
+        # the time of a new one must not come to the one before it
+        super.look(last)
+        if last { self.flush() }
+        return none
+    }
+    proc time_of(at) {
+        alloc t := super.time_of(at)
+        if t != none { self.flush() }
+        return t
+    }
+}
+
+alloc MPEG_SPEEDS := [
+    [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448], [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384],
+    [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320], [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256],
+    [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]
+]
+
+# MP1, MP2 and MP3 have the same front.
+class Mpeg extends Frames {
+    alloc least := 4
+    proc begin() {
+        super.begin()
+        self.like := -1
+        return none
+    }
+    proc frame(b, p, n) {
+        if b[p] != 0xFF or b[p + 1] & 0xE0 != 0xE0 { return 0 }
+        alloc version := b[p + 1] >> 3 & 3
+        alloc layer := 4 - (b[p + 1] >> 1 & 3)
+        alloc speed := b[p + 2] >> 4
+        alloc rate := b[p + 2] >> 2 & 3
+        if version == 1 or layer == 4 or speed == 0 or speed == 15 or rate == 3 { return 0 }
+        # what differs from the others is none of them
+        if self.sure and self.like >= 0 and (b[p + 1] >> 1 << 2 | rate) != self.like { return 0 }
+        alloc hz := [44100, 48000, 32000][rate] >> (version == 3 ? 0 : version == 2 ? 1 : 2)
+        alloc kilo := MPEG_SPEEDS[version == 3 ? layer - 1 : layer == 1 ? 3 : 4][speed]
+        alloc more := b[p + 2] >> 1 & 1
+        if layer == 1 { return (12000 * kilo // hz + more) * 4 }
+        return (layer == 3 and version != 3 ? 72000 : 144000) * kilo // hz + more
+    }
+    proc give(b, p, size) {
+        alloc version := b[p + 1] >> 3 & 3
+        alloc layer := 4 - (b[p + 1] >> 1 & 3)
+        alloc rate := b[p + 2] >> 2 & 3
+        alloc hz := [44100, 48000, 32000][rate] >> (version == 3 ? 0 : version == 2 ? 1 : 2)
+        self.like := b[p + 1] >> 1 << 2 | rate
+        if self.info == none { self.info := {**no_info(["mp1", "mp2", "mp3"][layer - 1]), rate: hz, channels: b[p + 3] >> 6 == 3 ? 1 : 2} }
+        return self.packet(b[p:p + size], (layer == 1 ? 384 : layer == 3 and version != 3 ? 576 : 1152) * 1000000 // hz)
+    }
+}
+
+# Rows that come in whole pieces already, one packet each.
+class Pieces extends Row {
+    proc take(b, from, to, at, order, place) {
+        if at != none { self.piece(b, from, to, at, place) }
+        return none
+    }
+    proc piece(b, from, to, at, place) { return self.send(b[from:to], at, 0, place) }
+    proc send(data, at, long, place) {
+        append(self.out, {at: at, long: long, key: true, data: data, place: place, fresh: false})
+        return none
+    }
+    proc look(last) { return none }
+}
+
+# Sound that is not packed, as Blu-ray discs and some camcorders have it.
+class Plain extends Pieces {
+    proc piece(b, from, to, at, place) {
+        if to - from < 8 { return none }
+        alloc kind := b[from + 2] >> 4
+        alloc channels := [0, 1, 0, 2, 3, 3, 4, 4, 5, 6, 7, 8, 0, 0, 0, 0][kind]
+        alloc rate := [0, 48000, 0, 0, 96000, 192000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0][b[from + 2] & 15]
+        alloc depth := [0, 16, 24, 24][b[from + 3] >> 6]
+        if channels == 0 or rate == 0 or depth == 0 { return none }
+        if self.info == none { self.info := {**no_info("pcm"), rate: rate, channels: channels, depth: depth, numbers: "big"} }
+        if self.info.channels != channels or self.info.depth != depth { return none }
+        alloc size := depth // 8
+        # there is always an even number of channels
+        alloc each := size * (channels + channels % 2)
+        alloc many := (to - from - 4) // each
+        alloc data := none
+        if channels == 2 { data := b[from + 4:from + 4 + many * each] } else {
+            # the order of WAV files has the one for the deep notes in the middle
+            alloc order := channels == 6 ? [0, 1, 2, 5, 3, 4] : channels == 8 ? [0, 1, 2, 7, 4, 5, 3, 6] : channels == 7 ? [0, 1, 2, 4, 5, 3, 6] : [i for i in 0..channels]
+            alloc own := channels * size
+            data := bytes_repeat(0, many * own)
+            for to_at, c in order {
+                for k in 0..size {
+                    alloc p := from + 4 + c * size + k
+                    alloc q := to_at * size + k
+                    for i in 0..many { data[q + i * own] := b[p + i * each] }
+                }
+            }
+        }
+        return self.send(data, at, many * 1000000 // rate, place)
+    }
+}
+
+# Any other sound: nobody can play it yet, but there it is.
+class Other extends Pieces {
+    proc init(format) {
+        super.init()
+        self.format := format
+    }
+    proc piece(b, from, to, at, place) {
+        if self.info == none { self.info := no_info(self.format) }
+        return self.send(b[from:to], at, self.long, place)
+    }
+}
+
+# --- subtitles that are pictures ----------------------------------------------------------------------
+
+# Those of Blu-ray discs, segment by segment; a packet has all up to the end of a picture.
+class Pgs extends Pieces {
+    proc begin() {
+        self.parts := []
+        self.size := 0
+        self.when := none
+        return none
+    }
+    proc piece(b, from, to, at, place) {
+        if to - from < 3 { return none }
+        if b[from] == 0x16 {
+            self.begin()
+            self.when := [at, place]
+        }
+        if self.when == none { return none }
+        append(self.parts, b[from:to])
+        self.size += to - from
+        if b[from] == 0x80 {
+            alloc all := bytes_repeat(0, self.size)
+            alloc p := 0
+            for part in self.parts {
+                bytes_copy(part, 0, all, p, length(part))
+                p += length(part)
+            }
+            self.send(all, self.when[0], 0, self.when[1])
+            self.begin()
+        } elif self.size > MOST_WORDS { self.begin() }
+        return none
+    }
+}
+
+# Those of television: without the two bytes in front and the one at the end, as Matroska has them.
+class Dvb extends Pieces {
+    proc piece(b, from, to, at, place) {
+        if to - from < 4 or b[from] != 0x20 or b[from + 1] != 0 { return none }
+        # segments, each with its length, and then 0xFF
+        alloc p := from + 2
+        loop p + 6 <= to and b[p] == 0x0F and p + 6 + (b[p + 4] << 8 | b[p + 5]) <= to { p += 6 + (b[p + 4] << 8 | b[p + 5]) }
+        return p == from + 2 ? none : self.send(b[from + 2:p], at, 0, place)
+    }
+}
+
+alloc KINDS := ["h264", "mpeg2", "aac", "latm", "ac3", "mpeg", "pcm", "pgs", "dvbsub"]
+
+proc of(kind) {
+    if kind == "h264" { return H264() }
+    if kind == "mpeg2" { return Mpeg2() }
+    if kind == "aac" { return Adts() }
+    if kind == "latm" { return Latm() }
+    if kind == "ac3" { return Ac3() }
+    if kind == "mpeg" { return Mpeg() }
+    if kind == "pcm" { return Plain() }
+    if kind == "pgs" { return Pgs() }
+    if kind == "dvbsub" { return Dvb() }
+    return Other(kind)
+}

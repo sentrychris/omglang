@@ -1,0 +1,502 @@
+;;;omg
+
+# Holds docs/spec/grammar.md against the parser of the compiler.
+#
+#     omg tests/spec/grammar.omg files FILE...          each has to fit the grammar
+#     omg tests/spec/grammar.omg made COUNT [SEED]      programs made from the grammar by chance
+#     omg tests/spec/grammar.omg changed COUNT SEED FILE...
+#                                                       statements of these files with a token too few,
+#                                                       too many or in a wrong place
+#
+# The first way finds what the grammar lacks, the second what it has too much, and the third both
+# where people make mistakes. What the compiler refuses for a reason that no grammar can give has to
+# be in BEYOND.
+
+import "../../src/compiler.omg" as cc
+import "std/list" as list
+import "std/path" as path
+import "std/random" as random
+import "std/str" as str
+
+alloc PAGE := path.join(module_folder(), "../../docs/spec/grammar.md")
+
+proc module_folder(): String { return path.dirname(module_file) }
+
+# What the parser says where the grammar has nothing against it: the last part of the page.
+alloc BEYOND := [
+    "' outside of loop",
+    "cannot lead out of a 'defer'",
+    "'yield' outside of a proc",
+    "so 'return' cannot have one",
+    "so there can be no 'yield' in it",
+    "Two parameters are called '",
+    "needs a default value too",
+    "Duplicate ",
+    "Nothing is left for this 'except'",
+    "takes every error and calls it",
+    "is declared at the top level of a file",
+    "is a kind of value already",
+    "' keeps nothing here, so it has no type",
+    "' has a type already",
+    "is made of itself",
+    "There is no type '",
+    "The kind of an error is a name",
+]
+
+# --- The page -----------------------------------------------------------------
+#
+# A rule is a node: ["token", kind, text or none], ["rule", number], ["all", nodes], ["one", nodes],
+# ["maybe", node], ["many", node], ["follows", node], ["not", node].
+
+alloc names := []
+alloc rules := []
+
+proc the_grammar(): String {
+    alloc out := []
+    alloc within := false
+    for line in str.split_lines(read_file(PAGE)) {
+        if line == "```grammar" { within := true }
+        elif line == "```" { within := false }
+        elif within { append(out, line) }
+    }
+    return list_join(out, "\n")
+}
+
+# The pieces of a text in this notation: words in quotes keep them.
+proc pieces(text: String): [String] {
+    alloc out := []
+    alloc i := 0
+    alloc n := length(text)
+    loop i < n {
+        alloc c := text[i]
+        if c == " " or c == "\n" {
+            i += 1
+        } elif c == "\"" {
+            alloc end := str_find(text, "\"", i + 1)
+            append(out, text[i:end + 1])
+            i := end + 1
+        } elif str.is_alpha(c) or c == "_" {
+            alloc end := i
+            loop end < n and (str.is_alpha(text[end]) or text[end] == "_") { end += 1 }
+            append(out, text[i:end])
+            i := end
+        } else {
+            append(out, c)
+            i += 1
+        }
+    }
+    return out
+}
+
+alloc KINDS := {}
+for kind, text in cc.TOK_DESCRIPTIONS { KINDS[text] := kind }
+
+alloc at := 0
+alloc words := []
+
+proc read_grammar() {
+    words := pieces(the_grammar())
+    for i in 0..length(words) - 1 { if words[i + 1] == "=" { append(names, words[i]) } }
+    at := 0
+    loop at < length(words) {
+        at += 2
+        append(rules, read_choice())
+        facts words[at] == ";"
+        at += 1
+    }
+}
+
+proc read_choice(): List {
+    alloc ways := [read_row()]
+    loop words[at] == "|" {
+        at += 1
+        append(ways, read_row())
+    }
+    return length(ways) == 1 ? ways[0] : ["one", ways]
+}
+
+proc read_row(): List {
+    alloc row := []
+    loop words[at] not in ["|", ")", "]", "}", ";"] { append(row, read_one()) }
+    return length(row) == 1 ? row[0] : ["all", row]
+}
+
+proc read_one(): List {
+    alloc word := words[at]
+    at += 1
+    match word {
+        case "(" {
+            alloc inner := read_choice()
+            facts words[at] == ")"
+            at += 1
+            return inner
+        }
+        case "[" {
+            alloc inner := read_choice()
+            facts words[at] == "]"
+            at += 1
+            return ["maybe", inner]
+        }
+        case "{" {
+            alloc inner := read_choice()
+            facts words[at] == "}"
+            at += 1
+            return ["many", inner]
+        }
+        case "&" { return ["follows", read_one()] }
+        case "!" { return ["not", read_one()] }
+        else { }
+    }
+    if word[0] == "\"" {
+        alloc text := word[1:-1]
+        if text in ["defer", "type", "interface", "yield"] { return ["token", "ID", text] }
+        if not has_key(KINDS, text) { raise("ValueError", f"the language has no '{text}'") }
+        return ["token", KINDS[text], none]
+    }
+    if word in ["NL", "ID", "NUM", "FNUM", "STR", "FSTR", "EOF"] { return ["token", word, none] }
+    alloc number := list.index_of(names, word)
+    if number < 0 { raise("ValueError", f"the grammar has no rule '{word}'") }
+    return ["rule", number]
+}
+
+# --- Does it fit? -------------------------------------------------------------
+
+alloc tokens := []
+alloc known := []          # for each rule {place: the places where it can end}
+
+proc forget() { known := [{} for _ in rules] }
+
+# Where can `node` end when it begins at `from`? Each place once.
+proc ends(node: List, from: Int): [Int] {
+    match node[0] {
+        case "token" {
+            alloc t := from < length(tokens) ? tokens[from] : tokens[-1]
+            return t[0] == node[1] and (node[2] == none or t[1] == node[2]) ? [from + 1] : []
+        }
+        case "rule" {
+            alloc seen := known[node[1]]
+            alloc found := seen[from] ?? none
+            if found == none {
+                found := ends(rules[node[1]], from)
+                seen[from] := found
+            }
+            return found
+        }
+        case "all" {
+            alloc now := [from]
+            for part in node[1] {
+                now := after_each(now, part)
+                if length(now) == 0 { return now }
+            }
+            return now
+        }
+        case "one" {
+            alloc out := []
+            for way in node[1] { add_new(out, ends(way, from)) }
+            return out
+        }
+        case "maybe" {
+            alloc out := [from]
+            add_new(out, ends(node[1], from))
+            return out
+        }
+        case "many" {
+            alloc out := [from]
+            alloc i := 0
+            loop i < length(out) {
+                add_new(out, ends(node[1], out[i]))
+                i += 1
+            }
+            return out
+        }
+        case "follows" { return length(ends(node[1], from)) > 0 ? [from] : [] }
+        case "not" { return length(ends(node[1], from)) > 0 ? [] : [from] }
+        else { panic("no such node: " + node[0]) }
+    }
+}
+
+proc after_each(places: [Int], part: List): [Int] {
+    if length(places) == 1 { return ends(part, places[0]) }
+    alloc out := []
+    for place in places { add_new(out, ends(part, place)) }
+    return out
+}
+
+proc add_new(out: [Int], more: [Int]) {
+    for place in more { if place not in out { append(out, place) } }
+}
+
+# The first token that nothing in the grammar has a place for, or -1. Statement by statement of the
+# top level, so that there is never much to remember.
+proc misfit(): Int {
+    alloc STATEMENT := ["rule", list.index_of(names, "statement")]
+    alloc DEFERRED := ["rule", list.index_of(names, "deferred")]
+    alloc i := 0
+    alloc last := "statement"
+    loop true {
+        loop i < length(tokens) and tokens[i][0] == "NL" { i += 1 }
+        if tokens[i][0] == "EOF" { return last == "deferred" ? i : -1 }
+        forget()
+        last := "deferred"
+        alloc found := ends(DEFERRED, i)
+        if length(found) == 0 {
+            last := "statement"
+            found := ends(STATEMENT, i)
+        }
+        if length(found) == 0 { return i }
+        i := list.max(found)
+    }
+}
+
+# The same with what stands in f-strings, each part of which is an expression.
+proc misfit_with_texts(file: String): String {
+    alloc wrong := misfit()
+    if wrong >= 0 {
+        alloc t := tokens[wrong]
+        return f"{file}:{cc.line_in(t[2])}: the grammar has no statement here: {t[0]} {t[1]}"
+    }
+    alloc EXPRESSION := ["rule", list.index_of(names, "expression")]
+    alloc outside := tokens
+    alloc said := ""
+    for t in outside {
+        if t[0] != "FSTR" or said != "" { continue }
+        for part in t[1] {
+            if part[0] != "expr" { continue }
+            use(cc.tokenize(part[1], file), file)
+            forget()
+            alloc from := 0
+            loop tokens[from][0] == "NL" { from += 1 }
+            alloc fits := false
+            for end in ends(EXPRESSION, from) {
+                loop tokens[end][0] == "NL" { end += 1 }
+                if tokens[end][0] == "EOF" { fits := true }
+            }
+            if not fits { said := f"{file}:{cc.line_in(t[2])}: the grammar has no such expression: {part[1]}" }
+        }
+    }
+    tokens := outside
+    return said
+}
+
+proc use(some: [List], file: String) {
+    cc.set_parse_state(file, some)
+    tokens := cc.parse_tokens()
+}
+
+# What the parser says of these tokens, "" when they are a program.
+proc refused(some: [List]): String {
+    cc.compile_reset()
+    try {
+        cc.parse_program("x", some)
+        return ""
+    } except err {
+        alloc at := str_find(err, "SyntaxError: ")
+        if at < 0 { raise() }
+        return err[at:]
+    }
+}
+
+proc is_beyond(said: String): Bool {
+    for text in BEYOND { if text in said { return true } }
+    return false
+}
+
+# --- Programs by chance -------------------------------------------------------
+
+alloc rng := random.Source(1)
+alloc least := []          # how deep the shortest way through each rule goes
+alloc enough := 0          # so many words and only the shortest ways are taken
+
+proc more(out: [String]): Bool { return length(out) < enough and below(7) == 0 }
+
+proc below(n: Int): Int { return rng.between(0, n - 1) }
+
+proc depth(node: List): Int {
+    match node[0] {
+        case "rule" { return least[node[1]] }
+        case "all" { return list.max([depth(part) for part in node[1]] + [0]) }
+        case "one" { return list.min([depth(way) for way in node[1]]) }
+        else { return 0 }
+    }
+}
+
+proc measure() {
+    least := [1000 for _ in rules]
+    alloc changed := true
+    loop changed {
+        changed := false
+        for i, rule in rules {
+            alloc now := depth(rule) + 1
+            if now < least[i] {
+                least[i] := now
+                changed := true
+            }
+        }
+    }
+}
+
+proc make(node: List, room: Int, out: [String]) {
+    match node[0] {
+        case "token" { append(out, node[2] ?? sample(node[1])) }
+        case "rule" {
+            if names[node[1]] == "nl" {
+                if below(12) == 0 { append(out, "\n") }
+            } else {
+                make(rules[node[1]], room - 1, out)
+            }
+        }
+        case "all" { for part in node[1] { make(part, room, out) } }
+        case "one" {
+            alloc ways := [way for way in node[1] if depth(way) <= room]
+            if length(ways) == 0 or length(out) >= enough {
+                alloc short := list.min([depth(way) for way in node[1]])
+                ways := [way for way in node[1] if depth(way) == short]
+            }
+            make(rng.pick(ways), room, out)
+        }
+        case "maybe" { if depth(node[1]) <= room and more(out) { make(node[1], room, out) } }
+        case "many" { loop depth(node[1]) <= room and more(out) { make(node[1], room, out) } }
+        else { }
+    }
+}
+
+proc sample(kind: String): String {
+    match kind {
+        case "ID" { return rng.pick(["a", "b", "c", "item", "defer", "type", "interface", "_"]) }
+        case "NUM" { return "7" }
+        case "FNUM" { return "2.5" }
+        case "STR" { return "\"text\"" }
+        case "FSTR" { return "f\"{a}!\"" }
+        case "NL" { return "\n" }
+        case "EOF" { return "" }
+        else { return cc.TOK_DESCRIPTIONS[kind] }
+    }
+}
+
+# --- The three ways -----------------------------------------------------------
+
+proc check_files(files: [String]): Int {
+    alloc wrong := 0
+    for file in files {
+        use(cc.tokenize(read_file(file), file), file)
+        alloc said := misfit_with_texts(file)
+        if said != "" {
+            emit said
+            wrong += 1
+        }
+    }
+    emit f"{length(files) - wrong} of {length(files)} files fit the grammar"
+    return wrong
+}
+
+# Do the grammar and the parser agree about this text? Says so if not.
+proc agree(some: [List], text: String): Bool {
+    alloc said := refused(some)
+    use(some, "x")
+    alloc fits := misfit() < 0
+    if fits == (said == "") or fits and is_beyond(said) { return true }
+    emit (fits ? f"the grammar has this, and the compiler says {said}" : "the compiler takes this, and the grammar does not have it") + f":\n{text}\n"
+    return false
+}
+
+proc check_made(count: Int): Int {
+    alloc wrong := 0
+    alloc unlike := 0
+    alloc longest := 0
+    alloc STATEMENT := ["rule", list.index_of(names, "statement")]
+    for _ in 0..count {
+        alloc out := []
+        enough := 5 + below(150)
+        loop length(out) < enough {
+            make(STATEMENT, 25 + below(60), out)
+            if below(2) == 0 { append(out, "\n") }
+        }
+        alloc text := list_join(out, " ")
+        alloc some := cc.tokenize(text, "x")
+        use(some, "x")
+        # What `&` and `!` forbid is made too.
+        if misfit() >= 0 { unlike += 1 }
+        longest := list.max([longest, length(out)])
+        if not agree(some, text) { wrong += 1 }
+    }
+    emit f"{count - wrong} of {count} made programs are to the compiler what they are to the grammar ({unlike} are none, the longest has {longest} words)"
+    return wrong
+}
+
+proc check_changed(count: Int, files: [String]): Int {
+    alloc wrong := 0
+    alloc refusals := 0
+    alloc whole := []
+    # Statements of the top level that are not long, each with its tokens.
+    for file in files {
+        use(cc.tokenize(read_file(file), file), file)
+        alloc STATEMENT := ["rule", list.index_of(names, "statement")]
+        alloc i := 0
+        loop i < length(tokens) and tokens[i][0] != "EOF" {
+            forget()
+            alloc found := tokens[i][0] == "NL" ? [] : ends(STATEMENT, i)
+            if length(found) == 0 {
+                i += 1
+                continue
+            }
+            alloc end := list.max(found)
+            if end - i < 120 { append(whole, tokens[i:end]) }
+            i := end
+        }
+    }
+    for _ in 0..count {
+        alloc some := rng.pick(whole)[:]
+        alloc end := ["EOF", "", 1]
+        for _ in 0..1 + below(2) {
+            alloc i := below(length(some))
+            match below(5) {
+                case 0 { list_pop(some, i) }
+                case 1 { some := some[:i] + [some[i]] + some[i:] }
+                case 2 {
+                    alloc k := below(length(some))
+                    alloc t := some[i]
+                    some[i] := some[k]
+                    some[k] := t
+                }
+                case 3 { some := some[:i] + [["NL", "", 1]] + some[i:] }
+                else { some[i] := rng.pick(rng.pick(whole)) }
+            }
+            if length(some) == 0 { append(some, ["NL", "", 1]) }
+        }
+        # All in one line: what is said of lines is in the tokens.
+        some := [[t[0], t[1], 1] for t in some] + [end]
+        if refused(some) != "" { refusals += 1 }
+        if not agree(some, list_join([written(t) for t in some], " ")) { wrong += 1 }
+    }
+    emit f"{count - wrong} of {count} changed programs are to the compiler what they are to the grammar ({refusals} are none)"
+    return wrong
+}
+
+proc written(t: List): String {
+    match t[0] {
+        case "NL" { return "\n" }
+        case "EOF" { return "" }
+        case "ID", "NUM", "FNUM" { return "" + t[1] }
+        case "STR" { return "\"...\"" }
+        case "FSTR" { return "f\"...\"" }
+        else { return cc.TOK_DESCRIPTIONS[t[0]] }
+    }
+}
+
+read_grammar()
+forget()
+measure()
+alloc wrong := 0
+match args[1] {
+    case "files" { wrong := check_files(args[2:]) }
+    case "made" {
+        rng := random.Source(int(args[3] ?? "1"))
+        wrong := check_made(int(args[2]))
+    }
+    case "changed" {
+        rng := random.Source(int(args[3]))
+        wrong := check_changed(int(args[2]), args[4:])
+    }
+    else { exit_with_error("files, made or changed?") }
+}
+if wrong > 0 { exit(1) }

@@ -1,0 +1,186 @@
+;;;omg
+
+# tools/apps/code/terminals.omg
+#
+# Terminals in the window of the editor: one with a shell in the folder of
+# the project, one for the program that is run or gone through, others on
+# demand. The terminal itself is that of tools/apps/term.
+
+import "std/path" as path
+import "../../lang/errors.omg" as errors
+import "../../lang/say.omg" as say
+import "../../ui/core.omg" as core
+import "../../ui/theme.omg" as theme
+import "../../ui/ui.omg" as ui
+import "../term/program.omg" as program
+import "../term/view.omg" as view
+
+alloc POLL := 8                    # ms between two pictures while a program writes on and on
+alloc HERE := 10
+
+# One of them. What `leaves` says goes on to the window around it.
+class Pane extends view.View {
+    alloc leaves := none           # proc(name, held): Bool
+    proc key(name, held) {
+        if self.leaves != none and self.leaves(name, held) { return false }
+        return super.key(name, held)
+    }
+}
+
+class Terminals {
+    alloc list := []               # [{view, program, name, ear, over, done}, ...]
+    alloc at := -1
+    alloc on_change := none        # proc(): others are there, or another one is shown
+    alloc leaves := none           # which keys are not for the program: see Pane
+
+    proc init(win, shell) {
+        self.win := win
+        self.shell := shell
+        self.stage := Stage()
+        win.every(1000, program.reap)
+    }
+    proc now() { return self.at >= 0 ? self.list[self.at] : none }
+    proc names() { return [t.name for t in self.list] }
+
+    # Run something in a terminal of its own. `done(code)` when it has ended,
+    # or none; then what it said stays until the user closes it. Without
+    # `done` the terminal goes with its program.
+    proc open(name, argv, dir, env, done) {
+        alloc t := {view: none, program: none, name: name, ear: -1, over: false, done: done, argv: argv, dir: dir, env: env, process: none}
+        alloc v := Pane(proc(text) { self.typed(t, text) })
+        t.view := v
+        v.leaves := proc(key, held) {
+            # one whose program has ended wants to be read, and Enter
+            if t.over { return held != core.SHIFT and (held != 0 or key != "enter" and key != "return") }
+            return self.leaves != none and self.leaves(key, held)
+        }
+        v.name := name
+        v.use_set(theme.now.name)
+        v.on_size := proc(rows, columns) {
+            if t.program != none { t.program.size(rows, columns) } elif t.over == false { self.start(t, rows, columns) }
+        }
+        v.more_items := proc() { return [ui.item("Close this terminal", "", proc() { self.shut(t) })] }
+        append(self.list, t)
+        self.stage.add(v)
+        self.turn_to(length(self.list) - 1)
+        return t
+    }
+    proc start(t, rows, columns) {
+        try {
+            alloc how := {pty: [rows, columns], env: {TERM: "xterm-256color", **t.env}}
+            if t.dir != "" { how.dir := t.dir }
+            alloc p := process_start(t.argv, how)
+            t.process := p.process
+            t.program := program.Program(p.pty, rows, columns)
+        } except e {
+            return self.finish(t, say.fill("{1} could not be started: {2}", [t.argv[0], errors.told(e)]), none)
+        }
+        return self.attend(t)
+    }
+    proc finish(t, says, code) {
+        t.over := true
+        alloc below := t.view.screen.x > 0 ? "\r\n" : ""
+        t.view.feed(string_bytes(f"\x1b[0m\x1b[?25l{below}\x1b[2m{says}\x1b[0m\r\n"))
+        t.view.refresh()
+        if t.done != none {
+            alloc fn := t.done
+            t.done := none
+            fn(code)
+        }
+        return none
+    }
+    proc typed(t, text) {
+        if t.over { return text == "\r" ? self.shut(t) : none }
+        if t.program == none { return none }
+        t.program.send(text)
+        return t.ear >= 0 and t.program.is_behind() ? self.listen(t) : none
+    }
+    proc attend(t) {
+        if t.program == none { return none }
+        alloc h := t.program.handle()
+        if h < 0 or t.program.is_behind() or t.view.held_since > 0 { return self.listen(t) }
+        t.ear := h
+        return self.win.hear(h, proc() { return self.listen(t) })
+    }
+    proc deaf(t) {
+        if t.ear >= 0 { self.win.deaf(t.ear) }
+        t.ear := -1
+        return none
+    }
+    proc listen(t) {
+        self.deaf(t)
+        if t.program == none { return none }
+        alloc began := clock_ms()
+        alloc some := t.program.poll(HERE, proc(b) { t.view.feed(b) })
+        if some or t.view.held_since > 0 { t.view.refresh() }
+        if t.program.running {
+            self.win.after(core.most_of(0, POLL - (clock_ms() - began)), proc() { return self.attend(t) })
+            return none
+        }
+        t.program := none
+        return self.ended(t, 0)
+    }
+    # Its terminal is closed; the process ends about now.
+    proc ended(t, waited) {
+        alloc code := process_wait(t.process, 0)
+        if code == none and waited < 2000 {
+            self.win.after(10, proc() { self.ended(t, waited + 10) })
+            return none
+        }
+        if code == none { append(program.children, t.process) }
+        if t.done == none and code == 0 { return self.shut(t) }
+        return self.finish(t, code == none or code == 0 ? say.of("The program has ended.") : say.fill("The program has ended with code {1}.", [code]), code)
+    }
+
+    proc index_of(t) {
+        for i, x in self.list { if x.view.id == t.view.id { return i } }
+        return -1
+    }
+    proc shut(t) {
+        alloc i := self.index_of(t)
+        if i < 0 { return none }
+        self.deaf(t)
+        if t.program != none {
+            append(program.children, t.process)
+            t.program.end()
+        }
+        t.program := none
+        t.over := true
+        self.stage.take(t.view)
+        list_pop(self.list, i)
+        if t.done != none {
+            alloc fn := t.done
+            t.done := none
+            fn(none)
+        }
+        return self.turn_to(core.least_of(i <= self.at and self.at > 0 ? self.at - 1 : self.at, length(self.list) - 1))
+    }
+    proc turn_to(at) {
+        self.at := at
+        for i, t in self.list { if t.view.shown != (i == at) { t.view.show(i == at) } }
+        if self.on_change != none { self.on_change() }
+        return none
+    }
+    # The window goes.
+    proc leave() {
+        for t in self.list {
+            self.deaf(t)
+            t.done := none
+            if t.program != none { t.program.end() }
+        }
+        self.list := []
+        self.at := -1
+        return none
+    }
+    # There is a shell to type into.
+    proc open_shell(dir) { return self.open(path.basename(self.shell[0]), self.shell, dir, {}, none) }
+}
+
+class Stage extends core.Widget {
+    proc wide() { return [theme.px(120), theme.px(500)] }
+    proc tall(w) { return [theme.px(40), theme.px(200)] }
+    proc arrange() {
+        for k in self.kids { if k.shown { k.put(self.x, self.y, self.w, self.h) } }
+        return none
+    }
+}

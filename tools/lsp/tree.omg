@@ -39,6 +39,7 @@
 #     anon_func  parameters, result, body, end of the head, proc
 #   in a dict
 #     pair       key (a name), is it quoted?, value          or a spread
+#     keyed      key (an expression), value
 #   names, and what a `for` or an `alloc` can have instead of one
 #     name       text, type, default value      pattern    items
 #   types
@@ -48,6 +49,8 @@
 #   statements
 #     decl       name, value                    destr_decl   pattern, value
 #     type_decl  name, type
+#     interface  name, types behind `extends`, members, closed?, class. Its members are those of a
+#                class: fields without a value and methods whose body is an empty block
 #     assign     name, value, operator          destr_assign pattern, value
 #     attr_assign  object, name, value, operator
 #     index_assign object, index, value, operator
@@ -58,10 +61,11 @@
 #     break, continue                           return     value, is there none?
 #     func       name, parameters, result, body, end of the head, proc
 #     class      name, parent, members, closed?, class
-#     field      name, value, static?
+#     field      name, value (or none, behind a type), static?
 #     method     name, parameters, result, body, end of the head, proc, static?
 #     try        body, handlers, finally        handler    name, kinds, body
 #     defer      body (without `{ }` there is one statement in it), has it `{ }`?
+#     yield      value
 #     block      statements, closed?
 #
 # What is not there is none. `target`, `class` and `proc` are filled in by
@@ -108,6 +112,46 @@ proc type_text(t: List): String {
 }
 proc head_end(node: List): Int { return node[0] == "anon_func" ? node[6] : node[7] }
 
+# --- conditions that the compiler decides ---
+
+# What a whole number in a text is worth: 12, 1_000, 0xFF, 0o17, 0b101. None for
+# others, and for one that is too large.
+alloc BASES := freeze({x: 16, X: 16, o: 8, O: 8, b: 2, B: 2})
+proc number_of(text: String): Int? {
+    alloc base := has_key(BASES, text[1:2]) ? BASES[text[1]] : 10
+    alloc out := 0
+    try {
+        for c in string_bytes(base == 10 ? text : text[2:]) {
+            if c == 95 { continue }
+            alloc digit := lexer.hex_value(c)
+            if digit < 0 or digit >= base { return none }
+            out := out * base + digit
+        }
+    } except e { return none }
+    return out
+}
+
+# The node of the compiler for one whose value it may know, and otherwise a name.
+proc fixed(e: List, deep: Int): List {
+    alloc tag := e[0]
+    if tag == "num" {
+        alloc value := e[3] ? e[4] : number_of(e[4])
+        return value == none ? ["id", ""] : [e[3] ? "fnum" : "num", value]
+    }
+    if tag == "str" or tag == "bool" { return [tag, e[3]] }
+    if tag == "none" { return ["none"] }
+    if deep > 0 {
+        if tag == "unary" { return ["unary", e[3], fixed(e[4], deep - 1)] }
+        if tag == "bin" { return ["bin", e[3], fixed(e[4], deep - 1), fixed(e[5], deep - 1)] }
+        if tag == "coalesce" { return ["coalesce", fixed(e[3], deep - 1), fixed(e[4], deep - 1)] }
+        if tag == "ternary" { return ["ternary", *[fixed(part, deep - 1) for part in e[3:]]] }
+    }
+    return ["id", ""]
+}
+# Which part of an `if` runs whatever happens: 1 the first, 0 the other, -1 nobody knows.
+# The compiler leaves out the one that never does (`cc_const_truthy`).
+proc holds(cond: List): Int { return cond[0] == "id" or cond[0] == "call" ? -1 : cc.cc_const_truthy(fixed(cond, cc.CONST_DEEP)) }
+
 # --- what is being read ---
 
 alloc text: Bytes := bytes_repeat(0, 0)
@@ -132,6 +176,9 @@ alloc fresh := false            # has a statement been read since the last error
 alloc unclosed := false         # has it been said that a bracket is not closed?
 alloc loops := 0                # around the statement that is read, in the same proc
 alloc deferred := false         # is it in a `defer`, in the same proc?
+alloc yields := -1              # the token of a `yield` in this proc; 0 none so far; -1 outside of all procs
+alloc returns := 0              # that of the last `return` with a value in this proc
+alloc yield_named := false      # does the file declare something called `yield`? See document.omg
 alloc blocks := 0               # around it, of all kinds
 # The names that something is stored in, or in a key of theirs. Who wants to
 # know what a name of the file holds looks only at the chunks that have it.
@@ -489,7 +536,7 @@ proc primary(): List {
     if kind == "FUNC" {
         next()
         alloc [params, result, head] := parameters()
-        alloc body := proc_body()
+        alloc body := proc_body("")
         return ["anon_func", from, body[2], params, result, body, head, none]
     }
     if kind == "SUPER" {
@@ -525,7 +572,7 @@ proc inner(from: Int, to: Int): List? {
     alloc reading := lexer.state()
     alloc mine := [kinds, words, starts, ends, here, stop]
     alloc deep := length(within)
-    alloc around := [loops, blocks, deferred]
+    alloc around := [loops, blocks, deferred, yields, returns]
     alloc out := none
     alloc bad := none
     lexer.begin(text, base, base + from, base + to)
@@ -554,7 +601,7 @@ proc inner(from: Int, to: Int): List? {
         # Its number means nothing among the tokens of the statement, nor do those
         # of statements in there.
         within := within[:deep]
-        [loops, blocks, deferred] := around
+        [loops, blocks, deferred, yields, returns] := around
         bad := {**bad, index: here, inside: true}
         if not mending { fail_with(bad) }
         note(bad)
@@ -661,7 +708,7 @@ proc listed(from: Int): List {
     return ["list", from, ends[here - 1], items]
 }
 
-alloc BAD_KEY := "A dict key is a name or a string: `{name: 1, \"two words\": 2}`."
+alloc BAD_KEY := "A dict key is a name or a string, `{name: 1, \"two words\": 2}`, or is worked out: `{[name]: 1}`."
 
 proc mapped(from: Int): List {
     next()
@@ -678,8 +725,10 @@ proc mapped(from: Int): List {
             alloc quoted := kind == "STR"
             # Before a comma, `{a: 1}` could still become `{a: 1 for a in b}`.
             alloc single := length(pairs) == 0
-            alloc colon := single ? behind_newlines(here + 1) : here + 1
-            if (quoted or kind == "ID") and (not single or kind_at(colon) == "COLON") {
+            alloc colon := behind_newlines(here + 1)
+            # A word of the language can be a key, too: `{if: 1}`.
+            alloc word := kind == "ID" or cc.keyword_kind(words[here]) == kind
+            if (quoted or word) and (not single or kind_at(colon) == "COLON") {
                 alloc key := ["name", starts[here], ends[here], quoted ? string_here() : words[here], none, none]
                 go(colon)
                 expect("COLON")
@@ -687,19 +736,39 @@ proc mapped(from: Int): List {
                 alloc value := expression()
                 skip_newlines()
                 if single and kind == "FOR" {
+                    if not quoted and kind_at(first) != "ID" {
+                        # Here the key is a value: `true`, or an error.
+                        alloc behind := here
+                        go(first)
+                        key := expression()
+                        go(behind)
+                        return mapped_from(from, key, value)
+                    }
                     return mapped_from(from, quoted ? ["str", key[1], key[2], key[3]] : ["id", key[1], key[2], key[3], none], value)
                 }
                 append(pairs, ["pair", key[1], value[2], key, quoted, value])
             } elif single {
                 alloc key := expression()
+                alloc behind := here
                 skip_newlines()
                 if kind != "COLON" { fail("Invalid dict key", first, BAD_KEY) }
                 next()
                 skip_newlines()
                 alloc value := expression()
                 skip_newlines()
-                if kind != "FOR" { fail("Invalid dict key", first, BAD_KEY) }
-                return mapped_from(from, key, value)
+                if kind == "FOR" { return mapped_from(from, key, value) }
+                if kinds[first] != "LBRACK" { fail("Invalid dict key", first, BAD_KEY) }
+                # What was read as a list with one item is a key that is worked out.
+                alloc last := behind - 2
+                loop kinds[last] == "NL" { last -= 1 }
+                if key[0] == "list" and length(key[3]) == 1 and key[3][0][0] != "spread" and kinds[last] != "COMMA" {
+                    append(pairs, ["keyed", key[1], value[2], key[3][0], value])
+                } else {
+                    go(first)
+                    append(pairs, keyed())
+                }
+            } elif kind == "LBRACK" {
+                append(pairs, keyed())
             } else {
                 fail("Invalid dict key", first, BAD_KEY)
             }
@@ -711,6 +780,20 @@ proc mapped(from: Int): List {
     }
     expect("RBRACE")
     return ["dict", from, ends[here - 1], pairs]
+}
+# `[NAME]: VALUE` in a dict: the key is worked out.
+proc keyed(): List {
+    alloc from := starts[here]
+    next()
+    skip_newlines()
+    alloc key := expression()
+    skip_newlines()
+    expect("RBRACK")
+    skip_newlines()
+    expect("COLON")
+    skip_newlines()
+    alloc value := expression()
+    return ["keyed", from, value[2], key, value]
 }
 proc mapped_from(from: Int, key: List, value: List): List {
     next()
@@ -872,6 +955,50 @@ proc type_declaration(from: Int): List {
     return ["type_decl", from, means[2], called, means]
 }
 
+# `interface Shape extends Named { alloc size: Int  proc area(): Float }`
+proc interface_declaration(from: Int): List {
+    if blocks > 0 { fail_with({**error_at("An interface is declared at the top level of a file", here, none), alone: true}) }
+    next()
+    if has_key(TYPE_KINDS, words[here]) { fail(f"'{words[here]}' is a kind of value already", here, none) }
+    typed := true
+    alloc called := name()
+    alloc above := []
+    loop kind == (length(above) == 0 ? "EXTENDS" : "COMMA") {
+        next()
+        skip_newlines()
+        alloc at := here
+        alloc part := kind == "ID" ? part_here() : none
+        if part == none or part[4] == none or part[6] { fail("Expected the name of an interface after 'extends'", at, none) }
+        append(above, ["type", part[1], part[2], [part]])
+    }
+    skip_newlines()
+    alloc seen := {}
+    alloc [members, closed] := members_here(proc() { return asked_for(called[3], seen) })
+    return ["interface", from, closed ? ends[here - 1] : end_of_text(), called, above, members, closed, none]
+}
+
+# What an interface asks for: `alloc size: Int`, `proc area(): Float`
+proc asked_for(interface_name: String, seen: Dict): List {
+    alloc from := starts[here]
+    alloc field := kind == "ALLOC"
+    if not field and kind != "FUNC" { fail("An interface has only fields, 'alloc name: Type', and procs without a body, 'proc name(a: Type): Type'", here, none) }
+    next()
+    if kind != "ID" { fail(f"Expected a name after '{field ? "alloc" : "proc"}'", here, none) }
+    alloc called := name()
+    if has_key(seen, called[3]) { fail(f"Duplicate name '{called[3]}' in interface '{interface_name}'", here - 1, none) }
+    seen[called[3]] := true
+    if field {
+        if kind != "COLON" { fail(f"A field of an interface needs a type: alloc {called[3]}: Any", here, none) }
+        next()
+        called[4] := type_here()
+        if kind == "ASSIGN" { fail("A field of an interface has no value, only the objects that fit it do", here, none) }
+        return ["field", from, called[4][2], called, none, false]
+    }
+    alloc [params, result, head] := parameters()
+    if kind == "LBRACE" { fail("A proc of an interface has no body, only the objects that fit it do", here, none) }
+    return ["method", from, head, called, params, result, ["block", head, head, [], true], head, none, false]
+}
+
 # `[a, [b, _]]`
 proc pattern(types: Dict?): List {
     alloc from := starts[here]
@@ -977,12 +1104,12 @@ proc statement_into(out: List) {
         strict_statement(out)
     } else {
         alloc first := here
-        alloc around := [loops, blocks, deferred]
+        alloc around := [loops, blocks, deferred, yields, returns]
         try {
             append(out, statement())
             fresh := true
         } except e: Misread {
-            [loops, blocks, deferred] := around
+            [loops, blocks, deferred, yields, returns] := around
             note(failure)
             resync(first)
         }
@@ -1044,16 +1171,24 @@ proc loop_body(): List {
     loops -= 1
     return body
 }
-proc proc_body(): List {
-    alloc around := loops
-    alloc inside := deferred
+proc proc_body(called: String): List {
+    alloc around := [loops, deferred, yields, returns]
     loops := 0
     deferred := false
+    yields := 0
+    returns := 0
     alloc body := block()
-    loops := around
-    deferred := inside
+    if yields > 0 and (returns > 0 or called == "init") {
+        alloc error := returns > 0 ? error_at(YIELD_RETURN, returns, "A plain `return` ends it.") : error_at(YIELD_INIT, yields, none)
+        if not mending { fail_with(error) }
+        note(error)
+    }
+    [loops, deferred, yields, returns] := around
     return body
 }
+alloc YIELD_RETURN := "A proc with 'yield' in it hands out its values with that, so 'return' cannot have one"
+alloc YIELD_INIT := "'init' makes an object, so there can be no 'yield' in it"
+
 # A `break` that is in no loop. What is wrong above may have taken the head of the loop.
 proc stray(what: String) {
     alloc error := {**error_at(deferred ? f"'{what}' cannot lead out of a 'defer'" : f"'{what}' outside of loop", here, none), kind: "LOOP"}
@@ -1085,13 +1220,29 @@ proc defer_here(from: Int): List {
 }
 proc defer_ahead(): Bool { return kind == "ID" and words[here] == "defer" and kind_at(here + 1) in cc.DEFER_START }
 
+# `yield` with a value behind it in the same line.
+proc yield_ahead(): Bool {
+    if kind != "ID" or words[here] != "yield" { return false }
+    alloc second := kind_at(here + 1)
+    if second == "NOT" and kind_at(here + 2) == "IN" { return false }
+    return second in cc.YIELD_START or second in cc.YIELD_PERHAPS and not yield_named
+}
+
 proc statement(): List {
     alloc from := starts[here]
     alloc first := here
     if kind == "ID" {
         if defer_ahead() { return defer_here(from) }
+        if yield_ahead() {
+            if yields < 0 { fail("'yield' outside of a proc", here, none) }
+            yields := here
+            next()
+            alloc value := expression()
+            return ["yield", from, value[2], value]
+        }
         alloc second := kind_at(here + 1)
         if second == "ID" and words[here] == "type" and same_line(here) { return type_declaration(from) }
+        if second == "ID" and words[here] == "interface" and same_line(here) { return interface_declaration(from) }
         if second == "ASSIGN" or has_key(AUG_OPS, second) {
             alloc to := name()
             stored[to[3]] := true
@@ -1113,7 +1264,9 @@ proc statement(): List {
         if deferred { fail("'return' cannot lead out of a 'defer'", here, none) }
         alloc to := ends[here]
         next()
-        if kind == "NL" or kind == "RBRACE" or kind == "EOF" { return ["return", from, to, ["none", from, to], true] }
+        # What stands on a later line, behind a comment, is a statement of its own.
+        if kind == "NL" or kind == "RBRACE" or kind == "EOF" or not same_line(here - 1) { return ["return", from, to, ["none", from, to], true] }
+        returns := here - 1
         alloc value := expression()
         return ["return", from, value[2], value, false]
     }
@@ -1152,7 +1305,7 @@ proc statement(): List {
         }
         alloc called := name()
         alloc [params, result, head] := parameters()
-        alloc body := proc_body()
+        alloc body := proc_body("")
         return ["func", from, body[2], called, params, result, body, head, none]
     }
     if kind == "CLASS" { return class_here(from) }
@@ -1209,12 +1362,11 @@ proc assignment(from: Int): List {
             to := ["dot", from, ends[here], to, name()]
         } else {
             next()
-            alloc index := expression()
-            expect("RBRACK")
-            to := ["index", from, ends[here - 1], to, index]
+            to := subscript(to)
+            if to[0] == "slice" { break }       # nothing can be stored there
         }
     }
-    if kind == "ASSIGN" or has_key(AUG_OPS, kind) {
+    if to[0] != "slice" and (kind == "ASSIGN" or has_key(AUG_OPS, kind)) {
         alloc op := has_key(AUG_OPS, kind) ? AUG_OPS[kind] : none
         next()
         if to[3][0] == "id" { stored[to[3][3]] := true }
@@ -1368,27 +1520,33 @@ proc class_here(from: Int): List {
         parent := followed(primary())
     }
     skip_newlines()
+    alloc fields := [{}, {}]                 # of an object, and of the class
+    alloc methods := [{}, {}]
+    alloc [members, closed] := members_here(proc() { return member(called[3], fields, methods) })
+    return ["class", from, closed ? ends[here - 1] : end_of_text(), called, parent, members, closed, none]
+}
+
+# What stands in the `{ }` of a class or an interface, and has it got its `}`? `one` reads a member.
+proc members_here(one: proc(): List): List {
     alloc open := here
     expect("LBRACE")
     skip_newlines()
     alloc members := []
-    alloc fields := [{}, {}]                 # of an object, and of the class
-    alloc methods := [{}, {}]
     loop kind != "RBRACE" {
         if at_end() {
             never_closed(open, "Expected '}' but got '<eof>'")
-            return ["class", from, here < length(starts) ? starts[here] : ends[-1], called, parent, members, false, none]
+            return [members, false]
         }
         if not mending {
-            append(members, member(called[3], fields, methods))
+            append(members, one())
         } else {
             alloc first := here
-            alloc around := [loops, blocks, deferred]
+            alloc around := [loops, blocks, deferred, yields, returns]
             try {
-                append(members, member(called[3], fields, methods))
+                append(members, one())
                 fresh := true
             } except e: Misread {
-                [loops, blocks, deferred] := around
+                [loops, blocks, deferred, yields, returns] := around
                 note(failure)
                 resync(first)
                 skip_newlines()
@@ -1403,8 +1561,9 @@ proc class_here(from: Int): List {
         skip_newlines()
     }
     next()
-    return ["class", from, ends[here - 1], called, parent, members, true, none]
+    return [members, true]
 }
+proc end_of_text(): Int { return here < length(starts) ? starts[here] : ends[-1] }
 
 proc member(class_name: String, fields: List, methods: List): List {
     alloc from := starts[here]
@@ -1419,7 +1578,11 @@ proc member(class_name: String, fields: List, methods: List): List {
         if has_key(fields[which], called[3]) { fail(f"Duplicate {word}field '{called[3]}' in class '{class_name}'", here - 1, none) }
         if has_key(methods[which], called[3]) { fail(f"Duplicate {word}member '{called[3]}' in class '{class_name}'", here - 1, none) }
         fields[which][called[3]] := true
-        if kind == "COLON" { fail("The fields of a class cannot have types, only variables, parameters and results", here, none) }
+        if kind == "COLON" {
+            next()
+            called[4] := type_here()
+            if kind != "ASSIGN" { return ["field", from, called[4][2], called, none, static_] }
+        }
         expect("ASSIGN")
         alloc value := expression()
         return ["field", from, value[2], called, value, static_]
@@ -1432,7 +1595,7 @@ proc member(class_name: String, fields: List, methods: List): List {
         if has_key(fields[which], called[3]) { fail(f"Duplicate {word}member '{called[3]}' in class '{class_name}'", here - 1, none) }
         methods[which][called[3]] := true
         alloc [params, result, head] := parameters()
-        alloc body := proc_body()
+        alloc body := proc_body(static_ ? "" : called[3])
         return ["method", from, body[2], called, params, result, body, head, none, static_]
     }
     if static_ { fail("Expected 'alloc' or 'proc' after 'static' in class body", here, none) }
@@ -1475,7 +1638,7 @@ class Chunk {
 }
 
 # Is there a line at the left margin between these places that starts like a statement?
-alloc OPENERS := ["proc", "alloc", "class", "type", "import", "emit", "loop", "match", "try", "return", "facts", "if", "for", "defer"]
+alloc OPENERS := ["proc", "alloc", "class", "type", "interface", "import", "emit", "loop", "match", "try", "return", "facts", "if", "for", "defer", "yield"]
 proc holds_code(from: Int, to: Int): Bool {
     for i in base + from..base + to {
         if text[i] == 10 {
@@ -1531,8 +1694,9 @@ proc start_reading(from: Int, code: Int) {
 }
 
 # Forget what is known of another text.
-proc begin(b: Bytes) {
+proc begin(b: Bytes, named: Bool) {
     text := b
+    yield_named := named
     known := {}
     tries := 0
     lexer.remember(true)
@@ -1551,6 +1715,8 @@ proc read_chunk(from: Int, code: Int): Chunk {
     strays := 0
     loops := 0
     deferred := false
+    yields := -1
+    returns := 0
     blocks := 0
     within := []
     start_reading(from, code)
@@ -1628,6 +1794,8 @@ proc mend(chunk: Chunk, code: Int) {
     strays := 0
     loops := 0
     deferred := false
+    yields := -1
+    returns := 0
     blocks := 0
     fresh := false
     unclosed := false

@@ -17,7 +17,7 @@ there is nothing to search in, unless you know a source, and Git
 repositories work without one.
 
 `omg-pkg` ([`tools/pkg/`](../tools/pkg/)) does everything on this page. It
-is an ordinary OMG program. In releases after 0.3.0 it lies beside `omg`;
+is an ordinary OMG program. In releases after 0.3.1 it lies beside `omg`;
 before that, and from the sources, build it:
 
 ```sh

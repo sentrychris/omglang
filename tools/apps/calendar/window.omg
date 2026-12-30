@@ -1,0 +1,1062 @@
+;;;omg
+
+# tools/apps/calendar/window.omg
+#
+# The calendar: what it shows and does, apart from calendar.omg so that
+# tests/calendar/window_test.omg can drive it with no window on a screen:
+#
+#     alloc v := window.Calendar(win, {
+#         now: time_ms, hours: proc() { return "24" },
+#         call: service.call, agenda: "",        # omg-agenda (servers.omg)
+#         mail: {is_here, send, accounts},       # how invitations are sent
+#         run: proc(name, words) { ... },        # starts another program, false when it is not here
+#         page: proc(address) { ... }            # the same for the web browser
+#     })
+#     win.show(v.root)
+#
+# All calendars are files on the disk (tools/calendar/store.omg), which other programs change as
+# well: the window looks for that every few seconds, and nothing that it has read is written
+# back over something newer.
+
+import "../../calendar/almanac.omg" as almanac
+import "../../calendar/event.omg" as event
+import "../../calendar/ical.omg" as ical
+import "../../calendar/invite.omg" as invite
+import "../../calendar/lines.omg" as lines
+import "../../calendar/store.omg" as store
+import "../../calendar/task.omg" as task
+import "../../calendar/when.omg" as when
+import "../../calendar/zone.omg" as zone
+import "../../lang/errors.omg" as errors
+import "../../lang/say.omg" as say
+import "../../lib/clock.omg" as clock
+import "../../ui/menus.omg" as menus
+import "../../ui/ui.omg" as ui
+import "about.omg" as about
+import "asking.omg" as asking
+import "changes.omg" as changes
+import "free.omg" as free
+import "grid.omg" as grid
+import "hours.omg" as hours
+import "lay.omg" as lay
+import "listing.omg" as listing
+import "month.omg" as month
+import "paint.omg" as paint
+import "pages.omg" as pages
+import "pick.omg" as pick
+import "printing.omg" as printing
+import "servers.omg" as servers
+import "remind.omg" as remind
+import "shelves.omg" as shelves
+import "signs.omg" as signs
+import "tasks.omg" as tasks
+import "todo.omg" as todo
+import "std/list" as lists
+import "std/path" as path
+import "std/str" as str
+
+alloc DAY := 86400
+alloc LOOK := 3000                   # ms between looks at the disk
+alloc VIEWS := ["day", "week", "month", "list", "tasks"]
+# say these
+proc names() { return [say.meant("a view", "Day"), say.of("Week"), say.of("Month"), say.of("List"), say.of("Tasks")] }
+
+class Calendar {
+    proc init(win, o) {
+        self.win := win
+        self.o := o
+        self.al := almanac.Almanac()
+        self.changes := changes.Changes(proc(id) { return self.shelf(id) })
+        self.servers := servers.Servers(win, {call: o.call, agenda: o.agenda, hours: o.hours, changed: proc() { return self.heard() }})
+        alloc s := self.settings()
+        self.al.birthdays := not (has_key(s, "birthdays") and s.birthdays == false)
+        self.al.me := [p.address for p in self.mine()]
+        self.view := has_key(s, "view") and s.view in VIEWS ? s.view : "month"
+        self.day := self.today()
+        self.known_day := self.day           # to see when a new one begins
+        self.key := ""                       # the event that is chosen
+        self.span := none                    # the days that `things` is for
+        self.things := []
+        self.kept := none                    # what was copied: {title, cal}
+        self.kind := {}                      # the box of each calendar, by its id
+        self.found := none                   # what was looked for, instead of the days
+        self.with_done := false              # among the tasks also those that were done before today
+
+        alloc g := {
+            today: proc() { return self.today() }, minute_now: proc() { return zone.wall(o.now(), "") % DAY // 60 }, hour: proc(wall) { return self.hour(wall) },
+            go: proc(day) { return self.go(day) }, pick: proc(from, to) { return self.small.set_day(self.day, from, to) }, choose: proc(x) { return self.choose(x) },
+            open: proc(x) { return self.open(x) }, add: proc(from, to, whole) { return self.ask_new(from, to, whole) }, remove: proc(x) { return self.remove(x) },
+            tick: proc(x) { return self.tick(x) }, add_task: proc() { return self.ask_task(none) }, menu: proc(x) { return self.menu_of(x) }, list_day: proc(day, at) { return self.list_day(day, at) },
+            move: proc(x, to, whole, copy) { return self.move(x, to, whole, copy) }, stretch: proc(x, until) { return self.stretch(x, until) },
+            told: proc(x) { return list_join(about.told(x), "\n") }, about: about.short, place_of: about.place_of,
+            offer_files: proc(load) { return "Take over" }, take_files: proc(paths) { return self.take_files(paths) }
+        }
+        self.views := {day: hours.Hours(g, 1), week: hours.Hours(g, 7), month: month.Month(g), list: listing.Listing(g), tasks: tasks.Tasks(g)}
+        for name in VIEWS { ui.set(self.views[name], {grow: 1, shown: name == self.view}) }
+
+        self.quick := tasks.line(false, proc(text) { return self.add_task(text) }, proc(yes) {
+            self.with_done := yes
+            return self.fill(true)
+        })
+        self.quick.show(self.view == "tasks")
+
+        self.small := pick.Small(g.today, self.day, proc(d) { return self.go(d) })
+        self.small.on_month := proc() { return self.fill_busy() }
+        self.kinds := ui.set(ui.Column([]), {gap: 2, name: say.of("Calendars"), role: "group"})
+        self.about := about.About({open: g.open, remove: g.remove, tick: g.tick, answer: proc(x, state) { return self.answer(x, state) }, follow: proc(link) { return self.start(proc() { return o.page(link) }, "The web browser is not here.") }})
+        self.side := ui.set(ui.Scroll(ui.set(ui.Column([
+            pick.month_of(self.small), ui.Line(),
+            ui.Row([ui.set(ui.Label("Calendars"), {kind: "strong", grow: 1}), ui.set(ui.Button("", proc() { return self.ask_shelf() }), {icon: "plus", flat: true, name: say.of("New calendar"), tip: "New calendar"})]),
+            self.kinds, self.about.root
+        ]), {gap: 8, pad: 10})), {})
+
+        self.title := ui.set(ui.Label(""), {kind: "title", as_is: true, grow: 1, role: "status", news: ""})
+        self.tabs := ui.set(pick.names_in(ui.Choice("View", ["" for v in VIEWS], lists.index_of(VIEWS, self.view), proc(i) { return self.turn(VIEWS[i]) }), names()), {width: 120})
+        self.search := ui.set(ui.Field("Search", "", proc(f) { return self.look_for(f.text()) }), {icon: "search", hint: say.of("Search"), width: 200})
+        self.told := ui.set(ui.Label(""), {as_is: true, color: "muted", grow: 1, role: "status"})
+        self.state := ui.set(ui.Label(""), {as_is: true, color: "muted", role: "status", news: ""})
+        self.trouble := ui.set(ui.Label(""), {as_is: true, wrap: true, widest: 4000, role: "alert", grow: 1})
+        self.trouble_button := ui.Button("", proc() { alloc fn := self.trouble_fn return fn == none ? self.say("") : fn() })
+        self.trouble_fn := none
+        self.trouble_box := ui.set(ui.Box(ui.set(ui.Row([self.trouble, self.trouble_button]), {gap: 8})), {pad: 8, fill: "raised"})
+        self.trouble_box.show(false)
+        self.adder := ui.set(ui.Button(self.what_new(), proc() { return self.view == "tasks" ? self.ask_task(none) : self.ask_new(none, none, false) }), {icon: "plus"})
+        alloc arrow := proc(icon, name, by) { return ui.set(ui.Button("", proc() { return self.step(by) }), {icon: icon, flat: true, name: name, tip: name}) }
+        self.bar := ui.MenuBar([["File", proc() { return self.file_menu() }], ["Edit", proc() { return self.edit_menu() }], ["View", proc() { return self.view_menu() }], ["Calendars", proc() { return self.shelf_menu(none) }]])
+                self.root := ui.set(ui.Column([
+            self.bar,
+            ui.set(ui.Row([
+                self.adder, ui.Button("Today", proc() { return self.go(self.today()) }), arrow("left", say.meant("the time before", "Earlier"), -1), arrow("right", say.meant("the time after", "Later"), 1), self.title, self.tabs, self.search
+            ]), {pad: 6, gap: 6}),
+            self.trouble_box, ui.Line(),
+            ui.set(ui.Split(self.side, ui.set(ui.Column([self.quick, *[self.views[name] for name in VIEWS]]), {gap: 0})), {part: 0.26, grow: 1}),
+            ui.Line(), ui.set(ui.Row([self.told, self.state]), {pad: 5, gap: 12})
+        ]), {gap: 0})
+        self.root.takes := {offer: proc(w, load, part, held) { return load.kind == "paths" ? "Take over" : "" }, take: proc(w, load, part, held) { return self.take_files(load.data) }, wait: none}
+
+        for [key, fn] in [
+            ["F5", proc() { return self.fetch() }], ["Ctrl+F", proc() { return self.win.set_focus(self.search) }], ["Ctrl+P", proc() { return self.ask_print() }], ["Ctrl+T", proc() { return self.go(self.today()) }], ["Alt+1", proc() { return self.turn("day") }], ["Alt+2", proc() { return self.turn("week") }],
+            ["Alt+3", proc() { return self.turn("month") }], ["Alt+4", proc() { return self.turn("list") }], ["Alt+5", proc() { return self.turn("tasks") }], ["Alt+left", proc() { return self.step(-1) }], ["Alt+right", proc() { return self.step(1) }], ["Ctrl+Y", proc() { return self.undo(false) }]
+        ] { win.shortcut(key, fn) }
+        self.al.look()
+        self.fill_kinds()
+        self.fill(true)
+        win.every(LOOK, proc() { return self.look() })
+    }
+    proc begin() {
+        self.servers.begin()
+        return self.heard()
+    }
+
+    # --- small things ---
+
+    proc today() { return zone.wall(self.o.now(), "") // DAY }
+    proc hour(wall) { return say.time(clock.fields(wall % DAY, 0, ""), self.o.hours()) }
+    proc shelf(id) { return self.al.shelf(id) }
+    # The ones that a new event can be put into, and those for a new task.
+    proc open_shelves() { return [s for s in self.al.shelves if s.takes("VEVENT")] }
+    proc task_shelves() { return [s for s in self.al.shelves if s.takes("VTODO")] }
+    proc usual_for_tasks() {
+        alloc s := self.settings()
+        if has_key(s, "tasks") { for each in self.task_shelves() { if each.id == s.tasks { return each } } }
+        if self.task_shelves() == [] {
+            store.for_tasks(say.of("Calendar"), say.of("Tasks"))
+            self.al.look()
+            self.fill_kinds()
+        }
+        return self.task_shelves()[0]
+    }
+    proc usual_shelf() {
+        alloc s := self.settings()
+        if has_key(s, "shelf") { for each in self.open_shelves() { if each.id == s.shelf { return each } } }
+        alloc list := self.open_shelves()
+        if list == [] {
+            store.make("calendars", {name: say.of("Calendar")})
+            self.al.look()
+            self.fill_kinds()
+            list := self.open_shelves()
+        }
+        return list[0]
+    }
+    # Who can invite others: those with an account for mail.
+    proc mine() {
+        try { return [{name: a.name, address: str.to_lower(a.address), account: a.id} for a in self.o.mail.accounts()] } except e { return [] }
+    }
+
+    proc settings() { return store.wishes("calendars") }
+    proc set_setting(what) { return store.wish("calendars", what) }
+
+    # What the user has to know, "" for nothing any more.
+    proc say(text) {
+        self.trouble_fn := none
+        self.trouble_button.set_text("OK")
+        self.trouble.set_text(text)
+        return self.trouble_box.show(text != "")
+    }
+    proc failed(e) { return self.say(errors.sentence(e)) }
+    # Something could not be written down. A dialog stays as it is, with this over it: what was
+    # typed there would be lost. Returns false, for the button of the dialog.
+    proc refused(e) {
+        if lists.any(self.win.layers, proc(l) { return l.kind == "dialog" }) { ui.message(self.win, "It could not be changed", errors.sentence(e), "error") } else { self.failed(e) }
+        return false
+    }
+    # The keyboard is with the days again when what had it is gone, such as the buttons of an event
+    # that was deleted.
+    proc keep_keyboard() {
+        self.win.after(0, proc() {
+            if self.win.focused == none and length(self.win.layers) == 1 { self.win.set_focus(self.now_view()) }
+            return none
+        })
+        return none
+    }
+    # Another program; and what is said when it is not on this computer.
+    # say: "The web browser is not here.", "The contacts are not here."
+    proc start(fn, without) {
+        try {
+            if not fn() { self.say(say.of(without)) }
+        } except e { self.failed(e) }
+        return none
+    }
+    # What has just happened, in the line at the bottom.
+    proc tell(text) { return self.told.set_text(text) }
+
+    # --- what is shown ---
+
+    proc now_view() { return self.views[self.view] }
+    # say: "New event…", "New task…"
+    proc what_new() { return self.view == "tasks" ? "New task…" : "New event…" }
+    # `again`: also when the days are the same.
+    proc fill(again) {
+        alloc v := self.now_view()
+        alloc span := self.found != none ? none : v.span(self.day)
+        if again or span != self.span {
+            self.things := self.found != none ? self.al.find(self.found, self.o.now()) : self.view == "tasks" ? self.al.tasks(self.with_done ? 0 : zone.moment(self.today() * DAY, "")) : self.al.days(span[0], span[1])
+            alloc short := self.found == none and self.view != "tasks" and self.al.short
+            self.span := span
+            self.small.set_day(self.day, span == none ? self.day : span[0], span == none ? self.day : span[1])
+            self.fill_busy()
+            if short { self.tell(too_many()) }
+        } else { self.small.set_day(self.day, span == none ? self.day : span[0], span == none ? self.day : span[1]) }
+        if self.key != "" and self.al.again(self.key, self.things) == none { self.key := "" }
+        v.set_things(self.things, self.day, self.key)
+        self.title.set_text(self.found != none ? self.found_title() : v.title(self.day))
+        return self.show_about(self.chosen())
+    }
+    proc found_title() {
+        alloc [n, words] := [length(self.things), [str.trim(self.found)]]
+        if lists.any(self.things, proc(x) { return x.kind == "task" }) { return say.many(n, "One event or task with “{1}”", "{n} events and tasks with “{1}”", words) }
+        return say.many(n, "One event with “{1}”", "{n} events with “{1}”", words)
+    }
+    proc show_about(x) {
+        alloc held := self.win.focused
+        self.about.set_to(x)
+        return held != none and held.win == none ? self.keep_keyboard() : none
+    }
+    # Which days of the small month have something.
+    proc fill_busy() {
+        alloc [a, b] := self.small.span()
+        alloc busy := {}
+        for x in self.span != none and self.span[0] <= a and self.span[1] >= b ? self.things : self.al.days(a, b) {
+            if x.kind != "birthday" and not x.o.off and not paint.is_done(x) { for d in x.first..=x.last { if d >= a and d <= b { busy[f"{d}"] := true } } }
+        }
+        return self.small.set_busy(busy)
+    }
+    proc chosen() { return self.key == "" ? none : self.al.again(self.key, self.things) }
+    proc go(day) {
+        if day < pick.FIRST or day > pick.LAST { return none }
+        self.day := day
+        self.key := ""
+        if self.found != none {
+            self.found := none
+            self.view := self.before
+            self.search.set_text("")
+            self.show_view()
+            return self.fill(true)
+        }
+        return self.fill(false)
+    }
+    proc step(by) { return self.go(self.now_view().leaf(self.day, by)) }
+    proc choose(x) {
+        self.key := x == none ? "" : x.key
+        if x != none and self.found == none and self.view != "tasks" and self.now_view().span(self.day)[0] <= x.first and x.first <= self.now_view().span(self.day)[1] {
+            self.day := x.first
+            self.now_view().set_things(self.things, self.day, self.key)
+            self.small.set_day(self.day, self.span[0], self.span[1])
+        } else { self.now_view().set_key(self.key) }
+        return self.show_about(x)
+    }
+    proc turn(view) {
+        self.view := view
+        self.set_setting({view: view})
+        self.found := none
+        self.search.set_text("")
+        self.show_view()
+        self.fill(true)
+        return self.win.set_focus(self.now_view())
+    }
+    proc show_view() {
+        alloc name := self.found != none ? "list" : self.view
+        for each in VIEWS { self.views[each].show(each == name) }
+        self.quick.show(name == "tasks")
+        self.adder.set_text(say.of(self.what_new()))
+        self.tabs.set_at(lists.index_of(VIEWS, name))
+        return none
+    }
+    proc look_for(text) {
+        alloc now := str.trim(text) == "" ? none : text
+        if now == none and self.found == none { return none }
+        if now != none and self.found == none {
+            self.before := self.view
+            self.view := "list"
+        }
+        if now == none { self.view := self.before }
+        self.found := now
+        self.show_view()
+        return self.fill(true)
+    }
+
+    # Is something different on the disk, or is it another day?
+    proc look() {
+        alloc today := self.today()
+        alloc new := today != self.known_day
+        if new {
+            if self.day == self.known_day { self.day := today }
+            self.known_day := today
+        }
+        if self.al.look() {
+            self.fill_kinds()
+            new := true
+        }
+        if new { self.fill(true) }
+        # the line that says what time it is
+        elif self.view != "month" { self.now_view().damage() }
+        return none
+    }
+    # The servers have said something.
+    proc heard() {
+        self.state.set_text(self.servers.words())
+        alloc t := self.servers.trouble()
+        if t != none {
+            self.trouble.set_text(t.text)
+            self.trouble_button.set_text(say.of(t.button))
+            self.trouble_fn := t.fn
+            self.trouble_box.show(true)
+        } elif self.trouble_fn != none { self.say("") }
+        return self.look()
+    }
+    proc fetch() {
+        self.look()
+        if self.servers.list == [] and not lists.any(self.al.shelves, proc(s) { return s.address() != "" }) { return self.tell(say.of("All calendars are on this computer: there is no server to ask.")) }
+        self.servers.asked := {}
+        return self.servers.now()
+    }
+
+    # --- the calendars ---
+
+    # The same widget for the same calendar: the keyboard may be there, or come back to it when a
+    # dialog is closed.
+    proc fill_kinds() {
+        alloc held := self.win.focused
+        alloc rows := []
+        for s in self.al.shelves {
+            alloc k := self.kind_of(s.id, proc(yes) {
+                alloc now := self.shelf(s.id)
+                if now != none { self.set_about(now, {hidden: yes ? none : true}) }
+                self.fill_kinds()
+                return self.fill(true)
+            })
+            k.set_on(not s.hidden)
+            k.set_text(s.name)
+            ui.set(k, {color: s.color, note: s.is_lost() ? say.of("not on the server any more") : s.readonly ? say.of("can only be read") : ""})
+            k.tip := k.note
+            k.menu := proc() { alloc now := self.shelf(s.id) return now == none ? [] : self.shelf_menu(now) }
+            append(rows, k)
+        }
+        if self.al.births != [] {
+            alloc k := self.kind_of("", proc(yes) {
+                self.al.birthdays := yes
+                self.set_setting({birthdays: yes})
+                return self.fill(true)
+            })
+            k.set_on(self.al.birthdays)
+            k.set_text(say.of("Birthdays"))
+            k.color := almanac.BIRTHDAYS
+            k.note := self.al.birthdays and store.birthday_reminders() != [] ? say.of("with a reminder") : ""
+            k.menu := proc() { return self.birthday_menu() }
+            append(rows, k)
+        }
+        if [k.id for k in rows] != [k.id for k in self.kinds.kids] {
+            self.kinds.clear()
+            for k in rows { self.kinds.add(k) }
+            if held != none and held.win != none and self.win.focused == none { self.win.set_focus(held) }
+        }
+        return self.kinds.damage()
+    }
+    proc kind_of(id, fn) {
+        if not has_key(self.kind, id) { self.kind[id] := ui.set(about.Kind("", true, none), {as_is: true, align: "fill"}) }
+        self.kind[id].fn := fn
+        return self.kind[id]
+    }
+    # Another thing about a calendar as a whole, if it can be written down.
+    proc set_about(s, what) {
+        try { s.set_about(what) } except e { self.failed(e) }
+        return none
+    }
+    # What can be done with calendar s, or with the one that is used for new events.
+    proc shelf_menu(s) {
+        alloc list := s != none ? [] : [
+            ui.item("New calendar…", "", proc() { return self.ask_shelf() }), ui.item("Subscribe to a calendar…", "", proc() { return self.servers.subscribe("", proc(new) { return self.look() }) }),
+            ui.item("Accounts…", "", proc() { return self.servers.manage() }), ui.item("Ask the servers now", "F5", proc() { return self.fetch() })
+        ]
+        if s == none {
+            alloc each := [*[shelves.named(ui.more(" ", self.shelf_menu(one)), one.name) for one in self.al.shelves], *(self.al.births == [] ? [] : [ui.more("Birthdays", self.birthday_menu())])]
+            return each == [] ? list : [*list, ui.line(), *each]
+        }
+        return [
+            ui.item("Name and colour…", "", proc() { return shelves.change(self.win, s, proc() { return self.shelf_changed() }) }),
+            ui.tick("Remind me of what is in it", not s.is_quiet(), proc(on) { self.set_about(s, {quiet: on ? none : true}) return self.shelf_changed() }),
+            *(not s.takes("VEVENT") ? [] : [ui.tick("Use it for new events", self.usual_shelf().id == s.id, proc(on) { return self.set_setting({shelf: s.id}) })]),
+            *(not s.takes("VTODO") ? [] : [ui.tick("Use it for new tasks", self.usual_for_tasks().id == s.id, proc(on) { return self.set_setting({tasks: s.id}) })]),
+            ui.item("Show nothing else", "", proc() {
+                for each in self.al.shelves { self.set_about(each, {hidden: each.id == s.id ? none : true}) }
+                return self.shelf_changed()
+            }),
+            ui.line(), ui.item("Save as a file…", "", proc() { return self.give_out(s) }), ui.line(),
+            ui.item(s.account != "" ? "Do not show it on this computer…" : s.address() != "" ? "End the subscription…" : "Delete…", "", proc() { return shelves.drop(self.win, s, proc() { return self.shelf_changed() }) })
+        ]
+    }
+    proc birthday_menu() {
+        return [ui.tick("Show birthdays", self.al.birthdays, proc(on) {
+            self.al.birthdays := on
+            self.set_setting({birthdays: on})
+            self.fill_kinds()
+            return self.fill(true)
+        }), ui.item("Reminders of birthdays…", "", proc() { return self.ask_birthdays() })]
+    }
+    # One hour for all of them: the service of omg-agenda looks for it.
+    proc ask_birthdays() {
+        alloc r := remind.Reminders(store.birthday_reminders(), "event", true)
+        # say: "Reminders of birthdays"
+        ui.dialog(self.win, "Reminders of birthdays", ui.set(ui.Column([ui.set(ui.paragraph("Whose birthday it is stands in your contacts. When do you want to be told?"), {widest: 360}), r]), {gap: 12}), [["Cancel", none, ""], ["Save", proc() {
+            alloc before := [s for i, s in r.list if not (s in r.list[:i])]
+            # whoever wants to be told wants to see them as well
+            self.set_setting(before == [] ? {birthday_before: before} : {birthday_before: before, birthdays: true})
+            if store.birthday_reminders() != before { return self.refused("ValueError: " + say.of("the settings could not be written")) }
+            if before != [] { self.al.birthdays := true }
+            self.fill_kinds()
+            self.fill(true)
+            self.servers.changed()
+            self.tell(before == [] ? say.of("There are no reminders of birthdays.") : say.of("There are reminders of all birthdays."))
+            return true
+        }, "primary"]], none)
+        return self.win.set_focus(r.kids[0])
+    }
+    proc shelf_changed() {
+        self.al.look()
+        self.fill_kinds()
+        self.fill(true)
+        self.servers.changed()
+        return none
+    }
+    proc ask_shelf() {
+        return shelves.make(self.win, "calendars", self.servers, proc(s) { return self.shelf_changed() })
+    }
+
+    # --- menus ---
+
+    proc file_menu() {
+        return [
+            ui.item("New event…", "Ctrl+N", proc() { return self.ask_new(none, none, false) }), ui.item("New task…", "Ctrl+Shift+N", proc() { return self.ask_task(self.view == "tasks" ? none : self.day) }), ui.line(), ui.item("Take over from a file…", "Ctrl+O", proc() { return self.ask_files() }),
+            ui.item("Save the event as a file…", "", proc() { return self.give_out_one() }), ui.line(), ui.item("Print…", "Ctrl+P", proc() { return self.ask_print() }), ui.line(), ui.item("Accounts…", "", proc() { return self.servers.manage() }), ui.line(), ui.item("Close", "Ctrl+Q", proc() { return self.win.shut_by_user() })
+        ]
+    }
+    proc edit_menu() {
+        alloc c := self.changes
+        # say: "Undo", "Redo"
+        alloc undo := ui.item("Undo", "Ctrl+Z", proc() { return self.undo(true) })
+        alloc redo := ui.item("Redo", "Ctrl+Shift+Z", proc() { return self.undo(false) })
+        if c.what_next(true) != "" { undo.text := say.about(say.of("Undo"), c.what_next(true)) }
+        if c.what_next(false) != "" { redo.text := say.about(say.of("Redo"), c.what_next(false)) }
+        return [undo, redo, ui.line(), *self.event_items(), ui.item("Paste", "Ctrl+V", proc() { return self.paste() })]
+    }
+    proc event_items() {
+        alloc x := self.chosen()
+        return [
+            *(x == none or x.kind != "task" or x.task.off ? [] : [shelves.named(ui.tick(" ", x.task.done, proc(on) { return self.with_chosen(proc(x) { return self.tick(x) }) }), say.meant("about a task", "Done"))]),
+            ui.item("Change…", "", proc() { return self.with_chosen(proc(x) { return self.open(x) }) }), ui.item("Cut", "Ctrl+X", proc() { return self.with_chosen(proc(x) { return self.copy(x, true) }) }),
+            ui.item("Copy", "Ctrl+C", proc() { return self.with_chosen(proc(x) { return self.copy(x, false) }) }), ui.item("Delete", "Del", proc() { return self.with_chosen(proc(x) { return self.remove(x) }) })
+        ]
+    }
+    proc view_menu() {
+        alloc out := [ui.tick(names()[i], self.view == v, proc(on) { return self.turn(v) }) for i, v in VIEWS]
+        for i, it in out { it.key := f"Alt+{i + 1}" }
+        return [*out, ui.line(), ui.item("Today", "Ctrl+T", proc() { return self.go(self.today()) }), ui.item("Go to a day…", "Ctrl+G", proc() { return self.ask_day() }), ui.item(say.meant("the time before", "Earlier"), "Alt+Left", proc() { return self.step(-1) }), ui.item(say.meant("the time after", "Later"), "Alt+Right", proc() { return self.step(1) })]
+    }
+    # For the right mouse button: about an event, or about a day.
+    proc menu_of(x) {
+        if x == none and self.view == "tasks" { return [ui.item("New task…", "Ctrl+Shift+N", proc() { return self.ask_task(none) }), ui.item("Paste", "Ctrl+V", proc() { return self.paste() })] }
+        if x == none { return [ui.item("New event…", "Ctrl+N", proc() { return self.now_view().ask_new() }), ui.item("New task…", "Ctrl+Shift+N", proc() { return self.ask_task(self.day) }), ui.item("Paste", "Ctrl+V", proc() { return self.paste() })] }
+        if x.kind == "birthday" { return [ui.item("Show the contact", "", proc() { return self.open(x) }), ui.item("Reminders of birthdays…", "", proc() { return self.ask_birthdays() })] }
+        return x.s.readonly ? [ui.item("Look at it…", "", proc() { return self.open(x) }), ui.item("Copy", "Ctrl+C", proc() { return self.copy(x, false) })] : self.event_items()
+    }
+    proc with_chosen(fn) {
+        # in the list a row is lit from the beginning, and that is what everybody takes for the chosen one
+        alloc x := self.chosen() ?? (self.view in ["list", "tasks"] ? self.now_view().chosen() : none)
+        return x == none ? self.tell(say.of("No event is chosen.")) : fn(x)
+    }
+    # Everything on a day, for one that has no room for it.
+    proc list_day(day, at) {
+        alloc items := [shelves.named(ui.item(" ", "", proc() { self.choose(x) return self.open(x) }), x.long ? x.title : say.fill("{1} {2}", [self.hour(x.from), x.title])) for x in self.things if x.first <= day and x.last >= day]
+        return menus.open_at(self.win, items, at[0], at[1])
+    }
+    proc ask_day() {
+        alloc st := {day: self.day}
+        alloc d := pick.Day("Day", proc() { return self.today() }, self.day, proc(day) { st.day := day return none })
+        ui.dialog(self.win, "Go to a day", ui.set(d, {width: 280}), [["Cancel", none, ""], ["Go there", proc() { self.go(st.day) return true }, "primary"]], none)
+        return self.win.set_focus(d)
+    }
+
+    # --- events ---
+
+    # Between these seconds, or where the keyboard is. A new one begins at the next full hour.
+    proc ask_new(from, to, whole) {
+        if from == none {
+            alloc v := self.now_view()
+            if self.found == none and self.view in ["day", "week"] and self.key == "" { return v.ask_new() }
+            alloc hour := self.day == self.today() ? core_least(zone.wall(self.o.now(), "") % DAY // 3600 + 1, 23) : 9
+            from := self.day * DAY + hour * 3600
+            to := from + 3600
+        }
+        alloc shelf := none
+        try { shelf := self.usual_shelf() } except e { return self.failed(e) }
+        alloc st := {ask: none}
+        st.ask := asking.ask(self.win, self.asks({x: none, from: from, to: to, whole: whole, shelves: self.open_shelves(), shelf: shelf.id, answers: true, readonly: false}), proc(a) {
+            self.set_setting({shelf: a.shelf.id})
+            alloc cal := event.fresh(a.what)
+            if a.guests != none and a.guests != [] { cal := invite.with_guests(cal, a.guests, a.from, a.shelf.account != "") }
+            alloc title := named(a.what.title)
+            alloc done := self.do_it(say.fill("New event “{1}”", [title]), [{id: a.shelf.id, name: "", now: ical.write(cal)}], proc(names) {
+                alloc day := when.here(a.what.start) // DAY
+                self.go(day)
+                self.choose_file(a.shelf.id, names[0], day)
+                self.tell(say.fill("“{1}” is in {2}.", [title, a.shelf.name]))
+                return self.invite(cal, none, none)
+            })
+            return done or self.other_shelves(st.ask, a.shelf)
+        })
+        return st.ask
+    }
+    # A dialog that stays because its calendar is gone has to offer another one. Returns false.
+    proc other_shelves(ask, shelf) {
+        if self.shelf(shelf.id) != none { return false }
+        try {
+            alloc id := self.usual_shelf().id
+            ask.set_shelves(self.open_shelves(), id)
+        } except e { }
+        return false
+    }
+    proc asks(what) { return {today: proc() { return self.today() }, hours: self.o.hours(), me: self.mine(), find: proc(q, fn) { return self.find_time(q, fn) }, **what} }
+    # When have all of them time? The server that has the calendar is asked, and nobody else; for one
+    # that is only here it is that of the first account.
+    proc find_time(q, fn) {
+        alloc list := self.servers.list
+        alloc a := lists.find(list, proc(a) { return a.id == q.shelf.account }) ?? (list == [] ? none : list[0])
+        alloc mine := [str.to_lower(m.address) for m in self.mine()]
+        return free.ask(self.win, {
+            people: [p for p in q.people if not (p.address in mine)], from: q.from, to: q.to, whole: q.whole, repeats: q.repeats, who: a == none ? "" : a.name,
+            mine: proc(from, to) { return self.al.busy(q.uid, from, to) }, ask: a == none ? none : proc(people, from, to, then) { return self.servers.busy(a.id, q.me == none ? "" : q.me.address, people, from, to, then) },
+            today: proc() { return self.today() }, hour: proc(wall) { return self.hour(wall) }
+        }, fn)
+    }
+
+    proc open(x) {
+        if x.kind == "birthday" { return self.start(proc() { return self.o.run("omg-contacts", ["--show", x.uid]) }, "The contacts are not here.") }
+        self.choose(x)
+        if x.kind == "task" { return self.open_task(x) }
+        alloc readonly := x.s.readonly
+        alloc st := {ask: none}
+        st.ask := asking.ask(self.win, self.asks({x: x, shelves: readonly ? [x.s] : self.open_shelves_with(x.s), shelf: x.s.id, answers: x.mine == "", readonly: readonly}), proc(a) {
+            if a.what == {} and a.guests == none and a.shelf.id == x.s.id { return true }
+            # guests and the calendar are the same for all times of it, and a rule is not for one alone
+            alloc rule := has_key(a.what, "rule")
+            if not x.o.again or a.what == {} or rule and is_first(x) { return self.change(x, a, "all") or self.other_shelves(st.ask, a.shelf) }
+            # over this dialog, which is there again if somebody thinks better of it
+            self.how(x, "Change it", rule, proc(how) {
+                if not self.change(x, a, how) { return self.other_shelves(st.ask, a.shelf) }
+                self.win.take_layer(st.ask.layer)
+                return true
+            })
+            return false
+        })
+        return st.ask
+    }
+    proc open_shelves_with(s) {
+        alloc list := self.open_shelves()
+        return lists.any(list, proc(o) { return o.id == s.id }) ? list : [s, *list]
+    }
+
+    # Which times of one that repeats are meant: fn("one"), "from" or "all", which gives false when
+    # that could not be done. `several`: it makes no sense for one.
+    proc how(x, yes, several, fn) {
+        if not x.o.again { return fn("all") }
+        alloc ways := [*(several ? [] : ["one"]), *(is_first(x) ? [] : ["from"]), "all"]
+        # say: "Only this one", "This one and all later ones", "The whole series"
+        alloc names := {one: "Only this one", from: "This one and all later ones", all: "The whole series"}
+        alloc r := ui.Radio("Which ones", [names[w] for w in ways], 0, none)
+        alloc says := say.fill("“{1}” takes place again and again.", [x.title])
+        # not from within the menu or the dialog that this comes from
+        self.win.after(0, proc() {
+            ui.dialog(self.win, "Which ones?", ui.set(ui.Column([ui.set(ui.paragraph(says), {widest: 360}), r]), {gap: 12}), [["Cancel", none, ""], [yes, proc() { return fn(ways[r.at]) != false }, "primary"]], none)
+            return self.win.set_focus(r)
+        })
+        return none
+    }
+
+    # `a` as asking.omg gives it, or the same with `what` alone.
+    proc change(x, a, how) {
+        alloc e := x.item.event
+        alloc shelf := has_key(a, "shelf") ? a.shelf : x.s
+        alloc cal := none
+        alloc later := none                  # the later ones, when they are a series of their own now
+        try {
+            if a.what == {} { cal := e.cal } elif how == "one" { cal := event.change_one(e, x.o.id, a.what) } elif how == "from" {
+                alloc [rest, new] := event.change_from(e, x.o.id, a.what)
+                if rest == none { cal := new } else {
+                    cal := rest
+                    later := self.later_of(x, a.what) ?? new
+                }
+            } else { cal := event.change(e, for_all(e, x.o, a.what)) }
+            if has_key(a, "guests") and a.guests != none {
+                alloc with := proc(c) { return invite.with_guests(c, a.guests, a.from, shelf.account != "") }
+                if later == none { cal := with(cal) } else { later := with(later) }
+            }
+        } except err { return self.refused(err) }
+        alloc text := ical.write(cal)
+        alloc parts := shelf.id != x.s.id ? changes.moved(x.s, x.item, shelf.id, text) : [{id: x.s.id, name: x.item.name, now: text, was: x.item.text}]
+        if later != none { append(parts, {id: shelf.id, name: "", now: ical.write(later)}) }
+        return self.do_it(say.fill("Change “{1}”", [x.title]), parts, proc(names) {
+            alloc day := has_key(a.what, "start") ? when.here(a.what.start) // DAY : x.first
+            self.day := day
+            self.fill(true)
+            self.choose_file(shelf.id, later != none ? names[-1] : names[0], day)
+            self.tell(say.fill("“{1}” was changed.", [x.title]))
+            return self.invite(cal, e.cal, later)
+        })
+    }
+    # This time of a series and all later ones as a series of their own, with what others have
+    # changed since x was looked at; none when they are not there any more.
+    proc later_of(x, what) {
+        alloc s := self.shelf(x.s.id)
+        if s == none { return none }
+        s.look()
+        if not has_key(s.items, x.item.name) or s.items[x.item.name].event == none { return none }
+        try { return event.change_from(s.items[x.item.name].event, x.o.id, what)[1] } except e { return none }
+    }
+    # The event of this file that is on this day, or near it.
+    proc choose_file(shelf, name, day) {
+        alloc found := none
+        for x in self.things { if x.item != none and x.s.id == shelf and x.item.name == name and (found == none or abs(x.first - day) < abs(found.first - day)) { found := x } }
+        return found == none ? none : self.choose(found)
+    }
+
+    # Writes it. False when that cannot be done, which is said.
+    proc do_it(title, parts, fn) {
+        alloc names := none
+        try { names := self.changes.make(title, parts) } except e { return self.refused(e) }
+        try {
+            self.fill(true)
+            self.servers.changed()
+            self.keep_keyboard()
+            fn(names)
+        } except e { self.failed(e) }
+        return true
+    }
+    proc undo(undoes) {
+        alloc step := none
+        try { step := undoes ? self.changes.undo() : self.changes.redo() } except e { return self.failed(e) }
+        if step == none { return self.tell(undoes ? say.of("There is nothing to undo.") : say.of("There is nothing to redo.")) }
+        self.fill(true)
+        self.servers.changed()
+        for p in step.parts { if (undoes ? p.before : p.after) != none { self.choose_file(p.id, p.name, self.day) } }
+        return self.tell(say.fill(undoes ? "Undone: {1}" : "Done again: {1}", [step.title]))
+    }
+
+    proc may_change(x) {
+        if x.item == none { return false }
+        if x.s.readonly {
+            self.tell(say.fill("{1} can only be read.", [x.s.name]))
+            return false
+        }
+        return true
+    }
+    proc remove(x) {
+        if not self.may_change(x) { return none }
+        if x.kind == "task" { return self.do_it(say.fill("Delete “{1}”", [x.title]), [{id: x.s.id, name: x.item.name, now: none, was: x.item.text}], proc(names) { return self.tell(say.fill("“{1}” was deleted. Undo brings it back.", [x.title])) }) }
+        return self.how(x, "Delete", false, proc(how) {
+            alloc e := x.item.event
+            alloc cal := how == "one" ? event.remove_one(e, x.o.id) : how == "from" ? event.remove_from(e, x.o.id) : none
+            return self.do_it(say.fill("Delete “{1}”", [x.title]), [{id: x.s.id, name: x.item.name, now: cal == none ? none : ical.write(cal), was: x.item.text}], proc(names) {
+                self.tell(say.fill("“{1}” was deleted. Undo brings it back.", [x.title]))
+                return cal == none and x.mine == "" ? self.invite(none, e.cal, none) : cal != none ? self.invite(cal, e.cal, none) : none
+            })
+        })
+    }
+
+    # It begins at `to`, seconds on the clock of the user, and is as long as before.
+    proc move(x, to, whole, copy) {
+        if x.kind == "task" { return copy ? self.put_task(x, due_from(x, to, whole)) : self.may_change(x) ? self.change_task(x, x.s, {due: due_from(x, to, whole)}) : none }
+        alloc what := times_from(x, to, whole)
+        if copy { return self.put_copy(one_of(x), what, x.s) }
+        if not self.may_change(x) { return none }
+        if x.mine != "" { return self.tell(say.of("When it is can only be changed by whoever has invited you.")) }
+        # say: "Move it"
+        return self.how(x, "Move it", false, proc(how) { return self.change(x, {what: what}, how) })
+    }
+    proc stretch(x, until) {
+        if not self.may_change(x) { return none }
+        if x.mine != "" { return self.tell(say.of("When it is can only be changed by whoever has invited you.")) }
+        return self.how(x, "Change it", false, proc(how) { return self.change(x, {what: {start: x.o.start, end: in_zone_of(until, x.o.end)}}, how) })
+    }
+
+    # --- tasks ---
+
+    # `day` is the one when it is due, or none.
+    proc ask_task(day) {
+        alloc shelf := none
+        try { shelf := self.usual_for_tasks() } except e { return self.failed(e) }
+        alloc st := {ask: none}
+        st.ask := todo.ask(self.win, self.asks({x: none, day: day, shelves: self.task_shelves(), shelf: shelf.id, readonly: false}), proc(a) {
+            self.set_setting({tasks: a.shelf.id})
+            return self.new_task(a.what, a.shelf) or self.other_lists(st.ask, a.shelf)
+        })
+        return st.ask
+    }
+    # One with nothing but a name, from the line above the list. True when it is written down.
+    proc add_task(text) {
+        try { return self.new_task({title: text}, self.usual_for_tasks()) } except e { return self.refused(e) }
+    }
+    proc new_task(what, shelf) {
+        return self.do_it(say.fill("New task “{1}”", [what.title]), [{id: shelf.id, name: "", now: ical.write(task.fresh(what))}], proc(names) {
+            if self.view != "tasks" and has_key(what, "due") and what.due != none { self.go(when.here(what.due) // DAY) }
+            self.choose_file(shelf.id, names[0], self.day)
+            return self.tell(say.fill("“{1}” is in {2}.", [what.title, shelf.name]))
+        })
+    }
+    proc other_lists(ask, shelf) {
+        if self.shelf(shelf.id) != none { return false }
+        try {
+            alloc id := self.usual_for_tasks().id
+            ask.set_shelves(self.task_shelves(), id)
+        } except e { }
+        return false
+    }
+    proc open_task(x) {
+        alloc list := [s for s in self.task_shelves() if s.id != x.s.id]
+        alloc st := {ask: none}
+        st.ask := todo.ask(self.win, self.asks({x: x, shelves: x.s.readonly ? [x.s] : [x.s, *list], shelf: x.s.id, readonly: x.s.readonly}), proc(a) {
+            if a.what == {} and a.shelf.id == x.s.id { return true }
+            return self.change_task(x, a.shelf, a.what) or self.other_lists(st.ask, a.shelf)
+        })
+        return st.ask
+    }
+    proc change_task(x, shelf, what) { return self.write_task(x, shelf, what == {} ? x.item.cal : task.change(x.task, what), say.fill("Change “{1}”", [x.title]), say.fill("“{1}” was changed.", [x.title])) }
+    proc write_task(x, shelf, cal, title, says) {
+        alloc text := ical.write(cal)
+        alloc parts := shelf.id != x.s.id ? changes.moved(x.s, x.item, shelf.id, text) : [{id: x.s.id, name: x.item.name, now: text, was: x.item.text}]
+        return self.do_it(title, parts, proc(names) {
+            alloc now := task.open(cal)
+            if self.view != "tasks" and self.found == none and now.due != none and now.due != x.task.due {
+                self.day := when.here(now.due) // DAY
+                self.fill(true)
+            }
+            self.choose_file(shelf.id, names[0], self.day)
+            return self.tell(says)
+        })
+    }
+    proc tick(x) {
+        if not self.may_change(x) or x.task.off { return none }
+        alloc now := task.tick(x.task, not x.task.done, self.o.now())
+        alloc t := task.open(now)
+        alloc says := x.task.done ? say.fill("“{1}” is not done after all.", [x.title]) : t.done ? say.fill("“{1}” is done.", [x.title]) :
+            say.fill("“{1}” is done for this time. The next time: {2}.", [x.title, when.near(when.here(t.due) // DAY, self.today(), t.due.day ? none : when.here(t.due))])
+        alloc title := x.task.done ? say.fill("Not done: “{1}”", [x.title]) : say.fill("Done: “{1}”", [x.title])
+        alloc day := self.day
+        # what is ticked off stays where it is: the next time of it is on another day
+        return self.do_it(title, [{id: x.s.id, name: x.item.name, now: ical.write(now), was: x.item.text}], proc(names) {
+            self.day := day
+            self.key := x.key
+            self.fill(true)
+            return self.tell(says)
+        })
+    }
+    # Another one like it.
+    proc put_task(x, due) {
+        alloc shelf := self.shelf(x.s.id)
+        try { if shelf == none or not shelf.takes("VTODO") { shelf := self.usual_for_tasks() } } except e { return self.failed(e) }
+        alloc new := task.change(task.open(task.tick(x.task, false, 0)), {due: due, rule: ""})
+        for c in new.kids { if c.name == "VTODO" { ical.set(c, "UID", lines.line("UID", event.new_uid())) } }
+        return self.do_it(say.fill("Copy “{1}”", [x.title]), [{id: shelf.id, name: "", now: ical.write(new)}], proc(names) {
+            self.choose_file(shelf.id, names[0], self.day)
+            return self.tell(say.fill("“{1}” is in {2}.", [x.title, shelf.name]))
+        })
+    }
+
+    # --- the clipboard ---
+
+    proc copy(x, cut) {
+        if x.item == none { return none }
+        self.kept := {title: x.title, cal: x.kind == "task" ? none : one_of(x), x: x}
+        self.win.copy(list_join(about.told(x), "\n"))
+        self.tell(say.fill("“{1}” was copied.", [x.title]))
+        return cut ? self.remove(x) : none
+    }
+    # A copy on the day where the keyboard is. The clipboard can have a whole calendar as well,
+    # from a mail or a page.
+    proc paste() {
+        alloc text := ""
+        try { text := self.win.paste() ?? "" } except e { }
+        if str.contains(text, "BEGIN:VCALENDAR") { return shelves.take_text(self, text, say.of("the clipboard")) }
+        if self.kept == none { return self.tell(say.of("No event was copied.")) }
+        alloc x := self.kept.x
+        # among the tasks there is no day to put it on
+        if x.kind == "task" { return self.put_task(x, x.o == none or self.view == "tasks" ? x.task.due : due_from(x, self.day * DAY + (x.long ? 0 : x.from % DAY), x.long)) }
+        alloc v := self.now_view()
+        alloc to := self.day * DAY + (x.o.whole ? 0 : x.from % DAY)
+        alloc whole := x.o.whole
+        if self.found == none and self.view in ["day", "week"] and self.key == "" {
+            whole := v.minute == none
+            to := self.day * DAY + (whole ? 0 : v.since * 60)
+        }
+        alloc s := self.shelf(x.s.id)
+        return self.put_copy(self.kept.cal, times_from(x, to, whole), s)
+    }
+    # `shelf` is none, or one that can only be read, when it goes to the usual one.
+    proc put_copy(cal, what, shelf) {
+        try { if shelf == none or shelf.readonly or shelf.is_lost() { shelf := self.usual_shelf() } } except e { return self.failed(e) }
+        alloc new := event.change(event.open(cal), what)
+        for c in new.kids { if c.name == "VEVENT" { ical.set(c, "UID", lines.line("UID", event.new_uid())) } }
+        alloc title := named(event.title(invite.main_of(new)))
+        return self.do_it(say.fill("Copy “{1}”", [title]), [{id: shelf.id, name: "", now: ical.write(new)}], proc(names) {
+            alloc day := when.here(what.start) // DAY
+            self.go(day)
+            self.choose_file(shelf.id, names[0], day)
+            return self.tell(say.fill("“{1}” is in {2}.", [title, shelf.name]))
+        })
+    }
+
+    # --- invitations ---
+
+    # After a change to an event that others are invited to: do they get a mail? `later` is the
+    # series that was made of the later ones, or none: it is an invitation of its own.
+    proc invite(now, before, later) {
+        alloc c := invite.main_of(later ?? now ?? before)
+        alloc by := c == none ? none : invite.organizer(c)
+        if by == none and before != none { by := invite.organizer(invite.main_of(before)) }
+        alloc me := [m for m in self.mine() if by != none and m.address == by.address]
+        if me == [] { return none }
+        alloc mails := [*invite.request(now, before), *(later == none ? [] : invite.request(later, none))]
+        if mails == [] { return none }
+        alloc names := []
+        for m in mails { for p in m.to { append(names, p.name == "" ? p.address : p.name) } }
+        names := lists.unique(names)
+        alloc title := event.title(c)
+        alloc says := now == none ? say.fill("Shall {1} get a mail that “{2}” is called off?", [say.joined(names), title]) : say.fill("Shall {1} get a mail about “{2}”?", [say.joined(names), title])
+        self.win.after(0, proc() {
+            return ui.dialog(self.win, "Tell the guests?", ui.set(ui.paragraph(says), {widest: 420}), [["Not now", none, ""], ["Send", proc() {
+                for m in mails { if not self.mail(m, me[0].account) { return true } }
+                self.tell(say.fill("The mail to {1} is on its way.", [say.joined(names)]))
+                return true
+            }, "primary"]], none)
+        })
+        return none
+    }
+    # True when the mail program has taken it.
+    proc mail(m, account) {
+        try {
+            self.o.mail.send({**m, account: account})
+            return true
+        } except e {
+            self.say(say.fill("The mail to {1} could not be sent: {2}.", [say.joined([p.name == "" ? p.address : p.name for p in m.to]), errors.told(e)]))
+            return false
+        }
+    }
+    # What the user says to an invitation: "yes", "maybe" or "no".
+    proc answer(x, state) {
+        alloc me := self.mine()
+        alloc letter := none
+        try {
+            # the one that was looked at: the same can be in another calendar as well
+            alloc v := invite.look(x.item.text, "REQUEST", {from: "", me: self.al.me, shelf: x.s.id})
+            if v == none or not v.asks { return self.say(say.of("This invitation cannot be answered here.")) }
+            letter := self.noted(say.fill("Change “{1}”", [x.title]), v.uid, proc() { return invite.answer(v, state, me == [] ? "" : me[0].address) })
+        } except e { return self.failed(e) }
+        self.fill_after(x)
+        self.servers.changed()
+        self.tell(say.of("Your answer is written down."))
+        if letter == none { return none }
+        if me == [] or not self.o.mail.is_here() { return self.say(say.fill("Your answer is in the calendar, but nobody could tell {1}: that needs an account in the mail program.", [letter.to[0].name == "" ? letter.to[0].address : letter.to[0].name])) }
+        alloc account := me[0].account
+        for m in me { for g in invite.guests(x.o.c) { if g.address == m.address { account := m.account } } }
+        if self.mail(letter, account) { self.tell(say.fill("Your answer goes to {1}.", [letter.to[0].name == "" ? letter.to[0].address : letter.to[0].name])) }
+        return none
+    }
+    # Does work(), which writes the event with this UID itself (invite.omg), as a step that can be
+    # taken back like all others.
+    proc noted(title, uid, work) {
+        alloc was := self.copies_of(uid)
+        alloc out := work()
+        self.al.look()
+        alloc now := self.copies_of(uid)
+        alloc parts := []
+        for key, c in {**was, **now} {
+            alloc [before, after] := [has_key(was, key) ? was[key].text : none, has_key(now, key) ? now[key].text : none]
+            if before != after { append(parts, {id: c.id, name: c.name, before: before, after: after}) }
+        }
+        if parts != [] { self.changes.note(title, parts) }
+        return out
+    }
+    proc copies_of(uid) {
+        alloc out := {}
+        for s in self.al.shelves {
+            s.look()
+            alloc i := s.by_uid(uid)
+            if i != none { out[f"{s.id}/{i.name}"] := {id: s.id, name: i.name, text: i.text} }
+        }
+        return out
+    }
+    proc fill_after(x) {
+        self.al.look()
+        self.key := x.key
+        return self.fill(true)
+    }
+
+    # --- files ---
+
+    proc ask_files() {
+        return ui.open_file(self.win, {title: say.of("Take over from a file"), kinds: [["Calendars", [".ics", ".ical", ".ifb"]], ["All files", []]]}, proc(file) { return self.take_files([file]) })
+    }
+    proc take_files(paths) {
+        alloc cards := [p for p in paths if str.ends_with(str.to_lower(p), ".vcf")]
+        if cards != [] { self.start(proc() { return self.o.run("omg-contacts", cards) }, "The contacts are not here.") }
+        for p in paths {
+            if p in cards { continue }
+            alloc text := none
+            try { text := shelves.text_of(p) } except e {
+                self.say(say.fill("{1} could not be read: {2}.", [path.basename(p), errors.told(e)]))
+                continue
+            }
+            shelves.take_text(self, text, path.basename(p))
+        }
+        return none
+    }
+    # `parts` as changes.omg keeps them, when they are in calendar s now.
+    proc after_taking(s, parts) {
+        self.fill_kinds()
+        self.fill(true)
+        self.servers.changed()
+        alloc i := parts == [] or not has_key(s.items, parts[0].name) ? none : s.items[parts[0].name]
+        if i != none and i.task != none {
+            self.turn("tasks")
+            return self.choose_file(s.id, i.name, self.day)
+        }
+        if i == none or i.event == none { return none }
+        alloc o := event.next(i.event, self.o.now()) ?? event.next(i.event, 0)
+        if o == none { return none }
+        alloc day := when.here(o.start) // DAY
+        self.go(day)
+        return self.choose_file(s.id, i.name, day)
+    }
+    proc give_out(s) {
+        return ui.save_file(self.win, {title: say.of("Save as a file"), name: shelves.file_name(s.name) + ".ics", kinds: [["Calendars", [".ics"]], ["All files", []]]}, proc(file) { return self.write_file(file, proc() { return store.give_out(s) }) })
+    }
+    proc give_out_one() {
+        return self.with_chosen(proc(x) {
+            if x.item == none { return none }
+            return ui.save_file(self.win, {title: say.of("Save the event as a file"), name: shelves.file_name(x.title) + ".ics", kinds: [["Calendars", [".ics"]], ["All files", []]]}, proc(file) { return self.write_file(file, proc() { return ical.write(x.item.cal) }) })
+        })
+    }
+    # On paper: the month, the week or the day that is shown, and what was found as a list.
+    proc ask_print() {
+        alloc view := self.found != none ? "list" : self.view
+        alloc span := self.found != none ? none : self.now_view().span(self.day)
+        if view in ["month", "tasks"] or span == none { span := self.views.list.span(self.day) }
+        alloc s := self.settings()
+        return printing.ask(self.win, {
+            view: view, from: span[0], to: span[1], today: self.today, paper: has_key(s, "paper") ? s.paper : "", print: self.o.paper.is_here() ? self.o.paper.bytes : none,
+            make: proc(what, from, to, size, notes) {
+                alloc missing := {any: false}
+                alloc made := pages.document(what, {
+                    from: from, to: to, paper: size, notes: notes, days: proc(a, b) {
+                        alloc list := self.al.days(a, b)
+                        if self.al.short { missing.any := true }
+                        return list
+                    }, tasks: self.al.tasks(self.with_done ? 0 : zone.moment(self.today() * DAY, "")),
+                    hour: proc(wall) { return self.hour(wall) }, place_of: about.place_of, now: zone.wall(self.o.now(), "")
+                })
+                if missing.any { self.tell(too_many()) }
+                return made
+            },
+            keep: proc(what) { return self.set_setting(what) }, failed: proc(e) { return self.refused(e) },
+            save: proc(title, b) {
+                return ui.save_file(self.win, {title: say.of("Save as PDF"), name: shelves.file_name(title) + ".pdf", kinds: [["PDF documents", [".pdf"]], ["All files", []]]}, proc(file) { return self.write_file(file, proc() { return b }) })
+            }
+        })
+    }
+    proc write_file(file, make) {
+        try {
+            alloc text := make()
+            store.save(file, text)
+            return self.tell(say.fill("{1} is written.", [path.basename(file)]))
+        } except e { return self.failed(e) }
+    }
+}
+proc too_many() { return say.of("Not everything is shown: something repeats too often.") }
+proc is_first(x) { return x.o.e.main == none or ical.moment(x.o.id) <= ical.moment(x.o.e.start) }
+proc core_least(a, b) { return a < b ? a : b }
+proc named(title) { return title == "" ? say.of("Without a title") : title }
+
+# A second on the clock of the user as a time in the zone of another one.
+proc in_zone_of(wall, t) {
+    if t.day { return {wall: wall // DAY * DAY, zone: "", day: true} }
+    return {wall: t.zone == "" ? wall : zone.wall(zone.moment(wall, ""), t.zone), zone: t.zone, day: false}
+}
+# When the task x is due if that is `to`, or some hour of it.
+proc due_from(x, to, whole) {
+    if whole { return {wall: to // DAY * DAY, zone: "", day: true} }
+    alloc due := x.task.due
+    return due == none or due.day ? {wall: to, zone: zone.here(), day: false} : in_zone_of(to, due)
+}
+# The start and the end when x begins at `to` instead.
+proc times_from(x, to, whole) {
+    alloc a := x.o.start
+    alloc b := x.o.end
+    if whole {
+        alloc first := {wall: to // DAY * DAY, zone: "", day: true}
+        alloc days := a.day ? (b.wall - a.wall) // DAY : x.last - x.first + 1
+        return {start: first, end: {**first, wall: first.wall + (days < 1 ? 1 : days) * DAY}}
+    }
+    if a.day {
+        alloc here := zone.here()
+        return {start: {wall: to, zone: here, day: false}, end: {wall: to + 3600, zone: here, day: false}}
+    }
+    return {start: in_zone_of(to, a), end: in_zone_of(to + x.to - x.from, b)}
+}
+# What was asked for one time of an event, as it is for the first one of all.
+proc for_all(e, o, what) {
+    if not has_key(what, "start") or e.main == none or not o.again { return what }
+    alloc [a, b, was] := [what.start, what.end, e.start]
+    alloc days := a.wall // DAY - o.start.wall // DAY
+    alloc start := {**a, wall: (was.wall // DAY + days) * DAY + (a.day ? 0 : a.wall % DAY)}
+    return {**what, start: start, end: {**b, wall: start.wall + b.wall - a.wall}}
+}
+# This one time alone, with nothing of its series and nobody who is invited.
+proc one_of(x) {
+    alloc cal := event.empty_calendar()
+    alloc c := ical.copy(x.o.c)
+    for name in ["RRULE", "RDATE", "EXDATE", "EXRULE", "RECURRENCE-ID", "ATTENDEE", "ORGANIZER", "SEQUENCE", "STATUS"] { ical.drop(c, name) }
+    ical.set(c, "DTSTART", ical.time_line("DTSTART", x.o.start))
+    ical.drop(c, "DURATION")
+    ical.set(c, "DTEND", ical.time_line("DTEND", x.o.end))
+    cal.kids := [*[k for k in x.item.cal.kids if k.name == "VTIMEZONE"], c]
+    return ical.add_zones(cal)
+}

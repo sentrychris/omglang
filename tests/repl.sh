@@ -42,6 +42,15 @@ assert_eq "multi-statement turn" "1
 emit 2
 quit')"
 
+# `help` and `?` as in other languages, unless a program has something of that name, and
+# `exit()` leaves as `exit` does.
+assert_contains "help says how to go on" "The guide is at https://" "$(run_repl 'help')"
+assert_eq "? and help() say the same" "$(run_repl 'help')" "$(run_repl '?')"
+assert_eq "a variable called help" "3" "$(run_repl 'alloc help := 3
+help
+exit()
+emit 5')"
+
 section "REPL: persistent state"
 
 # A binding from turn 1 is visible on turn 2.
@@ -205,6 +214,34 @@ assert_eq "an f-string with an error does not move the columns of later lines" '
 emit f"{1 $ 2}"
 xs[7]
 quit' | grep '^  File' | tail -n 1)"
+# A proc may use what a later line declares, but a line with only the name of a builtin does nothing.
+assert_eq "the name of a builtin alone, in a proc" "UndefinedIdentError: raise (it is called like a proc: 'raise(\"ValueError\", \"what went wrong\")', or 'raise()' for the same error once more) on line 1 in <repl>
+  1:39 | proc again() { try { f() } except e { raise } }
+       |                                       ^^^^^
+3" \
+    "$(run_repl 'proc again() { try { f() } except e { raise } }
+proc later() { return more() }
+proc more() { return 3 }
+emit later()
+quit')"
+
+# So does an interface, until it is typed again.
+assert_eq "an interface holds on later lines" "true false true
+true
+false
+Traceback (most recent call last):
+  File \"<repl>\", line 1, column 7, in <top-level>
+TypeError: s must be Shape, not Dog, which has no 'size'" \
+    "$(run_repl 'interface Shape { alloc legs: Int }
+type Some := Shape | None
+class Dog { alloc legs := 4 }
+alloc dog := Dog()
+emit "" + (dog is Shape) + " " + (5 is Shape) + " " + (none is Some)
+dog is Some
+interface Shape { alloc size: Int }
+dog is Shape
+alloc s: Shape := dog
+quit')"
 
 # Compile errors don't kill the REPL either.
 assert_contains "syntax error keeps REPL alive" "ok" \
@@ -266,8 +303,8 @@ section "REPL: what was typed before"
 
 # Two procs of one name that are inside others, and two classes.
 assert_eq "nested procs of one name stay apart" "[1, 2]
-[A, B]
-[mk, mk2]" \
+[\"A\", \"B\"]
+[\"mk\", \"mk2\"]" \
     "$(run_repl 'proc f() { proc h() { return 1 } return h() }
 proc g() { proc h() { return 2 } return h() }
 emit [f(), g()]
@@ -335,6 +372,47 @@ class Dict { proc init() { self.a := 8 } }
 emit Dict().a
 quit' | grep -v 'default value\|^ ')"
 
+section "REPL: classes with operators"
+
+# A line has to know what the classes of the lines before it say, and a proc what
+# those say that come after it.
+assert_eq "operators of a class that was typed before" "P5
+sum: P5
+true
+3
+P4
+neg" \
+    "$(run_repl 'proc add(a, b) { return a + b }
+class P { proc init(x) { self.x := x }
+proc __add__(o) { return P(self.x + o.x) }
+proc __eq__(o) { return self.x == o.x }
+proc __str__() { return "P" + self.x } }
+alloc p := P(2)
+emit p + P(3)
+emit "sum: " + add(p, P(3))
+emit [p] == [P(2)]
+emit add(1, 2)
+p += p
+emit p
+class N extends P { proc __neg__() { return "neg" } }
+emit -N(1)
+quit')"
+
+# What an expression gives is shown as its class says; inside of others as it is written.
+assert_eq "an object with __str__ alone, and in a list" "P5
+[P5]
+none there
+Q {}" \
+    "$(run_repl 'class P { proc init(x) { self.x := x }
+proc __str__() { return "P" + self.x }
+proc __getitem__(k) { return {x: self.x}[k] } }
+P(5)
+[P(5)]
+P(5)["y"] ?? "none there"
+class Q { }
+Q()
+quit' | sed 's/^"\(.*\)"$/\1/')"
+
 section "REPL: the rest is in the next line"
 
 assert_eq "try and except, a question and its answers" "got ZeroDivisionError
@@ -348,6 +426,38 @@ quit')"
 assert_contains "an empty line ends it" "Expected 'except' or 'finally' after 'try' block" \
     "$(run_repl 'try { emit 5 }
 
+quit')"
+
+section "REPL: procs with a yield"
+
+# What was compiled before the first `yield` goes through a generator too.
+assert_eq "a generator across turns" "0
+3
+2
+true
+[0, 1]
+[4]
+true
+9" \
+    "$(run_repl 'proc total(xs) { alloc n := 0 for x in xs { n += x } return n }
+proc up(n) { for i in 0..n { yield i } }
+alloc g := up(3)
+g.next()
+total(g)
+total([1, 1])
+g is Generator
+[*up(2)]
+proc up(n) { yield n }
+[*up(4)]
+4 in up(4)
+alloc Generator := 9
+Generator
+quit')"
+assert_contains "and one that has been gone through" "ValueError: this generator has been gone through already" \
+    "$(run_repl 'proc one() { yield 1 }
+alloc g := one()
+[*g]
+for x in g { x }
 quit')"
 
 section "REPL: at a terminal"

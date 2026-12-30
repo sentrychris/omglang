@@ -1,0 +1,1413 @@
+;;;omg
+
+# tools/sheet/ods.omg
+#
+# Books of LibreOffice, .ods (ISO 26300, "OpenDocument"), as a Work of book.omg:
+#
+#     alloc p := parts.open("prices.ods")
+#     alloc w := ods.read(p)
+#     alloc w2 := ods.read_flat(b)      # one that is a single piece of XML, .fods
+#     w.strange                         # what was in the file and is not known here
+#
+# Writing is in ods_out.omg. As with xlsx.omg values are taken as they are in the file, programs
+# are never run and nothing is loaded from other places.
+#
+# Cells do not have a look in these files but the name of one, or that of their row, or that of
+# their column. Here a row and a column have a look for the cells that are empty, so what a file
+# says is put together anew when a sheet has been read: Reading.looks_of().
+
+import "std/str" as str
+import "../lib/clock.omg" as clock
+import "../lib/parts.omg" as parts
+import "../lib/xml.omg" as xml
+import "book.omg" as book
+import "formula.omg" as formula
+import "grid.omg" as grid
+import "loading.omg" as loading
+import "looks.omg" as looks
+import "ods_formats.omg" as formats
+import "ods_rules.omg" as ods_rules
+import "rules.omg" as rules
+import "running.omg" as running
+import "strange.omg" as strange
+import "values.omg" as v
+
+alloc SPACES := {
+    "urn:oasis:names:tc:opendocument:xmlns:office:1.0": "office", "urn:oasis:names:tc:opendocument:xmlns:style:1.0": "style", "urn:oasis:names:tc:opendocument:xmlns:text:1.0": "text",
+    "urn:oasis:names:tc:opendocument:xmlns:table:1.0": "table", "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0": "draw", "urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0": "fo",
+    "urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0": "number", "urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0": "svg", "urn:oasis:names:tc:opendocument:xmlns:chart:1.0": "chart",
+    "urn:oasis:names:tc:opendocument:xmlns:config:1.0": "config", "urn:oasis:names:tc:opendocument:xmlns:script:1.0": "script", "urn:oasis:names:tc:opendocument:xmlns:form:1.0": "form",
+    "urn:oasis:names:tc:opendocument:xmlns:meta:1.0": "meta", "http://www.w3.org/1999/xlink": "xlink", "http://purl.org/dc/elements/1.1/": "dc", "http://www.w3.org/TR/css3-text/": "css3t",
+    "urn:org:documentfoundation:names:experimental:office:xmlns:loext:1.0": "loext", "urn:org:documentfoundation:names:experimental:calc:xmlns:calcext:1.0": "calcext",
+    "http://openoffice.org/2009/table": "tableooo", "http://openoffice.org/2009/office": "officeooo"
+}
+alloc DOWN := 1048576
+alloc RIGHT := 16384
+alloc MOST_PARTS := 50_000                         # areas that conditions of styles may have in one sheet
+alloc MOST_LOOKS := 20_000_000            # that are put into cells one by one
+
+# Paper: millimetres, the narrow side first.
+alloc PAPERS := {letter: [215.9, 279.4], legal: [215.9, 355.6], tabloid: [279.4, 431.8], a3: [297.0, 420.0], a4: [210.0, 297.0], a5: [148.0, 210.0], b4: [257.0, 364.0], b5: [182.0, 257.0]}
+# How wide the lines are that files of Excel only have names for, in points.
+alloc THIN := 0.74
+alloc MEDIUM := 1.76
+alloc THICK := 2.49
+
+proc note(e, name, other) { return has_key(e.notes, name) ? e.notes[name] : other }
+proc number_in(s, other) {
+    try { return float(s) } except { return other }
+}
+# "0.5in", "12pt", "1.27cm": points, or none.
+proc points(s) {
+    alloc n := length(s)
+    alloc k := n
+    loop k > 0 and (s[k - 1] < "0" or s[k - 1] > "9") and s[k - 1] != "." { k -= 1 }
+    alloc x := loading.size_in(s[:k], none)
+    if x == none { return none }
+    match s[k:] {
+        case "pt" { return x }
+        case "in", "inch" { return x * 72.0 }
+        case "cm" { return x * 72.0 / 2.54 }
+        case "mm" { return x * 72.0 / 25.4 }
+        case "px" { return x * 0.75 }
+        case "pc" { return x * 12.0 }
+        else { return none }
+    }
+}
+proc pixels(s) {
+    alloc x := points(s)
+    return x == none ? none : floor(x / 0.75 + 0.5)
+}
+proc color_in(s) { return length(s) == 7 and s[0] == "#" ? looks.from_hex(s[1:]) : none }
+
+# --- looks ----------------------------------------------------------------------------------------
+
+# "0.74pt solid #000000" as a line of looks.omg; none for no line.
+proc line_in(s, widths, lost) {
+    if s == "" or s == "none" or s == "hidden" { return none }
+    alloc wide := 0.0
+    alloc kind := "solid"
+    alloc c := -1
+    for w in str.split(s, " ") {
+        if w == "" { continue }
+        if w[0] == "#" { c := color_in(w) ?? -1 } elif w[0] >= "0" and w[0] <= "9" or w[0] == "." { wide := points(w) ?? 0.0 } elif w in ["thin", "medium", "thick"] { wide := w == "thin" ? THIN : (w == "medium" ? MEDIUM : THICK) } else { kind := w }
+    }
+    if kind == "none" or kind == "hidden" { return none }
+    if c == 0 { c := -1 }
+    alloc fat := wide > 1.25
+    alloc style := "thin"
+    match kind {
+        case "solid" { style := wide < 0.3 ? "hair" : (wide <= 1.25 ? "thin" : (wide <= 2.1 ? "medium" : "thick")) }
+        case "dotted" { style := "dotted" }
+        case "dashed" { style := fat ? "medium dashed" : "dashed" }
+        case "fine-dashed" { style := "dashed" }
+        case "dash-dot" { style := fat ? "medium dash dot" : "dash dot" }
+        case "dash-dot-dot" { style := fat ? "medium dash dot dot" : "dash dot dot" }
+        case "double", "double-thin" { style := "double" }
+        else {
+            lost("lines")
+            style := str.contains(kind, "thick") ? "double" : (fat ? "medium" : "thin")
+        }
+    }
+    return [style, c]
+}
+
+# How wide columns are that the file says nothing about: LibreOffice takes 0.889 inches.
+alloc WIDE := 85
+
+class Reading {
+    proc init(p, w, missing) {
+        self.p := p                          # the package, or none
+        self.w := w
+        self.b := w.book
+        self.missing := missing              # sheets that formulas want and the file has not
+        self.faces := {}
+        self.styles := {}                    # "table-cell\nce1" -> {parent, own, code, page, ...}
+        self.called := {}                    # what people see as the name of a style -> its name
+        self.mapped := {}                    # number of a look -> the conditions in its style
+        self.formats := {}
+        self.usual := {}                     # what cells look like that say nothing
+        self.known := {}                     # name of a look of cells -> its number
+        self.pages := {}
+        self.masters := {}
+        self.waiting := {}                   # sheets that a formula has named before they came: name -> id
+        self.order := []
+        self.names := []                     # [tree, sheet]
+        self.ranges := []
+        self.settings := none
+        self.looked := 0
+        self.others := {}                    # looks with another format: "7 0%" -> number
+        self.budget := MOST_LOOKS
+        self.column_list := []               # of the table that is read
+        self.autos := []
+        self.way := formula.way("ods", ".", proc(name) { return self.sheet_named(name) })
+    }
+    proc lost(what) { return strange.add(self.w, what) }
+
+    # A formula may name a sheet that comes later.
+    proc sheet_named(name) {
+        alloc key := v.lower(name)
+        if has_key(self.missing, key) { return none }
+        if not has_key(self.waiting, key) { self.waiting[key] := [self.b.add_sheet(name), false] }
+        return self.waiting[key][0]
+    }
+
+    # --- styles ---
+
+    proc read_styles(top, common) {
+        alloc new := []
+        for e in top.kids {
+            alloc name := note(e, "style:name", "")
+            if formats.is_format(e.name) { self.formats[name] := e } elif e.name == "style:default-style" and note(e, "style:family", "") == "table-cell" { self.usual := self.own_look(e) } elif e.name == "style:page-layout" { self.pages[name] := e } elif e.name == "style:style" {
+                alloc style := self.style(e)
+                style.common := common
+                append(new, [style, note(e, "style:data-style-name", none)])
+                self.styles[note(e, "style:family", "") + "\n" + name] := style
+                if has_key(e.notes, "style:display-name") { self.called[e.notes["style:display-name"]] := name }
+            }
+        }
+        # names of formats mean those that stand beside them
+        alloc codes := {}
+        for [style, code] in new {
+            if code == none or not has_key(self.formats, code) { continue }
+            if not has_key(codes, code) { codes[code] := formats.code_of(self.formats[code], self.formats) }
+            style.code := codes[code]
+        }
+        return none
+    }
+    proc style(e) {
+        alloc out := {parent: note(e, "style:parent-style-name", none), own: none, code: none, common: false, page: note(e, "style:master-page-name", none), wide: none, high: none, auto: false, breaks: false, notes: {}, maps: []}
+        match note(e, "style:family", "") {
+            case "table-cell" {
+                out.own := self.own_look(e)
+                out.maps := xml.all(e, "style:map")
+            }
+            case "text", "paragraph" { out.own := self.own_look(e) }
+            case "table-column" {
+                alloc p := xml.one(e, "style:table-column-properties")
+                if p != none {
+                    out.wide := pixels(note(p, "style:column-width", ""))
+                    out.breaks := note(p, "fo:break-before", "") == "page"
+                }
+            }
+            case "table-row" {
+                alloc p2 := xml.one(e, "style:table-row-properties")
+                if p2 != none {
+                    out.high := pixels(note(p2, "style:row-height", ""))
+                    out.auto := note(p2, "style:use-optimal-row-height", "false") == "true"
+                    out.breaks := note(p2, "fo:break-before", "") == "page"
+                }
+            }
+            case "table" {
+                alloc p3 := xml.one(e, "style:table-properties")
+                if p3 != none { out.notes := p3.notes }
+            }
+            else { }
+        }
+        return out
+    }
+    # What one style says itself: names of looks.omg, and none or false where it takes something back.
+    proc own_look(e) {
+        alloc out := {}
+        for p in e.kids {
+            alloc n := p.notes
+            match p.name {
+                case "style:text-properties" { self.letters(out, n) }
+                case "style:paragraph-properties" {
+                    if has_key(n, "fo:text-align") {
+                        alloc a := n["fo:text-align"]
+                        out.aligned := a in ["start", "left"] ? "left" : (a in ["end", "right"] ? "right" : (a == "center" ? "center" : (a == "justify" ? (note(p, "css3t:text-justify", "") == "distribute" ? "spread" : "justify") : none)))
+                    }
+                    if has_key(n, "fo:margin-left") {
+                        alloc pt := points(n["fo:margin-left"]) ?? 0.0
+                        # one step is 10 points, or 7.5 in those that come from Excel
+                        alloc steps := pt / 10.0
+                        if abs(pt / 7.5 - floor(pt / 7.5 + 0.5)) < 0.02 and abs(steps - floor(steps + 0.5)) > 0.02 { steps := pt / 7.5 }
+                        alloc k := floor(steps + 0.5)
+                        if k == 0 and pt > 1.0 { k := 1 }
+                        out.indent := k < 0 ? 0 : (k > 250 ? 250 : k)
+                    }
+                }
+                case "style:table-cell-properties" { self.box(out, p) }
+                else { }
+            }
+        }
+        return out
+    }
+    proc letters(out, n) {
+        if has_key(n, "style:font-name") and has_key(self.faces, n["style:font-name"]) { out.font := self.faces[n["style:font-name"]] } elif has_key(n, "fo:font-family") { out.font := family(n["fo:font-family"]) } elif has_key(n, "style:font-name") { out.font := n["style:font-name"] }
+        if has_key(n, "fo:font-size") {
+            alloc size := points(n["fo:font-size"])
+            if size != none { out.size := size == float(floor(size)) ? floor(size) : v.round_to(size, 1) }
+        }
+        if has_key(n, "fo:font-weight") { out.bold := n["fo:font-weight"] in ["bold", "600", "700", "800", "900"] }
+        if has_key(n, "fo:font-style") { out.italic := n["fo:font-style"] != "normal" }
+        if has_key(n, "style:text-underline-style") { out.under := n["style:text-underline-style"] == "none" ? 0 : (has_key(n, "style:text-underline-type") and n["style:text-underline-type"] == "double" ? 2 : 1) }
+        if has_key(n, "style:text-line-through-style") { out.strike := n["style:text-line-through-style"] != "none" }
+        if has_key(n, "style:text-line-through-type") and n["style:text-line-through-type"] != "none" { out.strike := true }
+        if has_key(n, "style:text-position") {
+            alloc at := n["style:text-position"]
+            alloc up := str.starts_with(at, "super") ? 1.0 : (str.starts_with(at, "sub") ? -1.0 : loading.size_in(str.replace_all(str.split(at, " ")[0], "%", ""), 0.0))
+            out.script := up > 0.0 ? 1 : (up < 0.0 ? -1 : 0)
+        }
+        if has_key(n, "fo:color") {
+            alloc c := color_in(n["fo:color"])
+            out.color := c == 0 ? none : c
+        }
+        if has_key(n, "style:use-window-font-color") and n["style:use-window-font-color"] == "true" { out.color := none }
+        if has_key(n, "style:text-outline") and n["style:text-outline"] == "true" or has_key(n, "fo:text-shadow") and n["fo:text-shadow"] != "none" { out.odd := true }
+        return none
+    }
+    proc box(out, p) {
+        alloc n := p.notes
+        if has_key(n, "fo:background-color") { out.fill := color_in(n["fo:background-color"]) }
+        alloc lost := proc(what) { return self.lost(what) }
+        if has_key(n, "fo:border") { for side in looks.SIDES { out[side] := line_in(n["fo:border"], "", lost) } }
+        for side2 in looks.SIDES { if has_key(n, "fo:border-" + side2) { out[side2] := line_in(n["fo:border-" + side2], "", lost) } }
+        if has_key(n, "style:diagonal-bl-tr") { out.rising := line_in(n["style:diagonal-bl-tr"], "", lost) }
+        if has_key(n, "style:diagonal-tl-br") { out.falling := line_in(n["style:diagonal-tl-br"], "", lost) }
+        if has_key(n, "style:vertical-align") {
+            alloc d := n["style:vertical-align"]
+            out.down := d in ["top", "middle"] ? d : (d == "justify" ? (note(p, "loext:vertical-justify", "") == "distribute" ? "spread" : "justify") : none)
+        }
+        if has_key(n, "fo:wrap-option") { out.wrap := n["fo:wrap-option"] == "wrap" }
+        if has_key(n, "style:shrink-to-fit") { out.shrink := n["style:shrink-to-fit"] == "true" }
+        if has_key(n, "style:text-align-source") { out.fixed := n["style:text-align-source"] == "fix" }
+        if has_key(n, "style:repeat-content") { out.again := n["style:repeat-content"] == "true" }
+        if has_key(n, "style:rotation-angle") {
+            alloc turned := floor(loading.size_in(str.replace_all(n["style:rotation-angle"], "deg", ""), 0.0) + 0.5) % 360
+            if turned > 180 { turned -= 360 }
+            out.turned := turned > 90 ? 90 : (turned < -90 ? -90 : turned)
+        }
+        if has_key(n, "style:direction") { out.stacked := n["style:direction"] == "ttb" }
+        if has_key(n, "style:cell-protect") {
+            alloc guard := n["style:cell-protect"]
+            out.open := guard in ["none", "formula-hidden"]
+            out.secret := str.contains(guard, "hidden")
+        }
+        return none
+    }
+    # All that a style and those before it say.
+    proc merged(name, deep := 0) {
+        alloc key := "table-cell\n" + name
+        if not has_key(self.styles, key) or deep > 50 { return {**self.usual} }
+        alloc s := self.styles[key]
+        alloc out := s.parent == none ? {**self.usual} : self.merged(s.parent, deep + 1)
+        for k, x in s.own { out[k] := x }
+        if s.code != none { out.code := s.code }
+        if length(s.maps) > 0 { out.maps := s.maps }
+        if s.common and name != "Default" { out.named := true }
+        return out
+    }
+    # The number of a look by its name.
+    proc look_of(name) {
+        if has_key(self.known, name) { return self.known[name] }
+        alloc l := self.merged(name)
+        proc get(k, other) { return has_key(l, k) and l[k] != none ? l[k] : other }
+        if get("named", false) { self.lost("styles") }
+        if get("odd", false) { self.lost("letters") }
+        alloc across := get("again", false) ? "fill" : (get("fixed", true) ? get("aligned", none) : none)
+        alloc look := looks.with(l, {across: across, turned: get("stacked", false) ? "stacked" : get("turned", 0)})
+        if has_key(look, "font") and look.font == self.w.font { dict_delete(look, "font") }
+        if has_key(look, "size") and look.size == self.w.size { dict_delete(look, "size") }
+        # an indent only means something at a side
+        if has_key(look, "indent") and not (across in ["left", "right", "spread"]) { dict_delete(look, "indent") }
+        alloc maps := get("maps", none)
+        if maps == none { self.known[name] := looks.number(self.b, look) } else {
+            # a number of its own, by which its cells are found again
+            self.known[name] := length(self.b.looks)
+            append(self.b.looks, look)
+            self.mapped[self.known[name]] := maps
+        }
+        return self.known[name]
+    }
+    # What a style changes where a condition holds: all that it says, but not what every cell has.
+    proc change(name) {
+        if has_key(self.called, name) { name := self.called[name] }
+        alloc l := {}
+        alloc deep := 0
+        loop name != none and name != "Default" and has_key(self.styles, "table-cell\n" + name) and deep < 50 {
+            alloc s := self.styles["table-cell\n" + name]
+            alloc own := {**s.own}
+            if s.code != none { own.code := s.code }
+            l := {**own, **l}
+            name := s.parent
+            deep += 1
+        }
+        alloc out := {}
+        for k in looks.NAMES { if has_key(l, k) { out[k] := l[k] } }
+        if has_key(l, "again") and l.again { out.across := "fill" } elif has_key(l, "aligned") and (not has_key(l, "fixed") or l.fixed) { out.across := l.aligned }
+        if has_key(l, "stacked") and l.stacked { out.turned := "stacked" }
+        return out
+    }
+    proc color(s) { return s == "" ? none : color_in(s) }
+    # The same look with another format.
+    proc with_code(look, code) {
+        alloc key := f"{look} {code}"
+        if not has_key(self.others, key) { self.others[key] := looks.number(self.b, looks.with(self.b.looks[look], {code: code})) }
+        return self.others[key]
+    }
+    # Before the first sheet: the letters that cells have if nothing else is said.
+    proc begin_sheets() {
+        if self.looked > 0 { return none }
+        self.looked := 1
+        alloc first := self.merged("Default")
+        self.w.font := has_key(first, "font") ? first.font : "Liberation Sans"
+        self.w.size := has_key(first, "size") ? first.size : 10
+        return none
+    }
+
+    # --- a sheet ---
+
+    proc table(r) {
+        self.begin_sheets()
+        alloc name := r.get("table:name", f"Sheet{length(self.order) + 1}")
+        alloc key := v.lower(name)
+        alloc id := 0
+        if has_key(self.waiting, key) and not self.waiting[key][1] {
+            id := self.waiting[key][0]
+        } else { id := self.b.add_sheet(name) }
+        self.waiting[key] := [id, true]
+        append(self.order, id)
+        self.b.enter()
+        alloc about := self.b.sheets[id].about
+        about.name := name
+        alloc style := self.style_of("table", r.get("table:style-name", ""))
+        if style != none {
+            alloc n := style.notes
+            about.hidden := has_key(n, "table:display") and n["table:display"] == "false"
+            about.from_right := has_key(n, "style:writing-mode") and str.starts_with(n["style:writing-mode"], "rl")
+            for k in ["table:tab-color", "tableooo:tab-color"] { if has_key(n, k) { about.color := color_in(n[k]) } }
+            if style.page != none { self.page(about, style.page) }
+        }
+        if r.get("table:display", "") == "false" { about.hidden := true }
+        if r.get("table:protected", "") == "true" {
+            about.locked := {}
+            if r.get("table:protection-key", "") != "" { self.lost("password") }
+        }
+        alloc printed := r.get("table:print-ranges", "")
+        if printed != "" {
+            alloc areas := self.areas(printed)
+            if length(areas) > 0 { about.printed := areas[0][1:] }
+            if length(areas) > 1 { self.lost("pages") }
+        }
+        alloc columns := []                  # [from, many, width, look, hidden, break]
+        self.column_list := columns
+        self.autos := []                     # rows as high as their letters need: [from, many, height]
+        about.width := WIDE
+        alloc rows := []                     # [row, many, look of the row or -1, [[from, many, look], ...], is there anything in it?]
+        alloc column := 0
+        alloc row := 0
+        alloc heads := [none, none]
+        alloc begun := [0, 0]
+        alloc deep := r.deep
+        about.heights := {}
+        about.hidden_rows := {}
+        alloc by_value := none
+        loop true {
+            alloc k := r.next()
+            if r.deep < deep { break }
+            if k == xml.END {
+                if r.name == "table:table-header-rows" and row > begun[0] { heads[0] := [begun[0], row - 1] }
+                if r.name == "table:table-header-columns" and column > begun[1] { heads[1] := [begun[1], column - 1] }
+                continue
+            }
+            if k != xml.START { continue }
+            match r.name {
+                case "table:table-row" {
+                    row += self.row(id, about, r, row, rows)
+                    if (row & 63) == 0 { loading.breathe(self.w) }
+                }
+                case "table:table-column" {
+                    alloc many := r.int("table:number-columns-repeated", 1)
+                    alloc s := self.style_of("table-column", r.get("table:style-name", ""))
+                    alloc look := r.get("table:default-cell-style-name", "Default")
+                    if many > 0 and column < RIGHT {
+                        if column + many > RIGHT { many := RIGHT - column }
+                        append(columns, [column, many, s == none ? none : s.wide, self.look_of(look), r.get("table:visibility", "visible") != "visible", s != none and s.breaks])
+                    }
+                    column += many
+                }
+                case "table:table-columns", "table:table-rows" { }
+                case "table:table-header-rows" { begun[0] := row }
+                case "table:table-header-columns" { begun[1] := column }
+                case "table:table-row-group", "table:table-column-group" { self.lost("groups") }
+                case "table:named-expressions" { append(self.names, [r.tree(), id]) }
+                case "loext:table-protection", "table:table-protection" { if about.locked != none { about.locked := locked_by(r.notes()) } }
+                case "table:shapes" { self.shapes(r) }
+                case "table:table-source", "office:dde-source" {
+                    self.lost("links")
+                    r.skip()
+                }
+                case "table:scenario" {
+                    self.lost("scenarios")
+                    r.skip()
+                }
+                case "office:forms" { if length(r.tree().kids) > 0 { self.lost("objects") } }
+                case "calcext:conditional-formats" { by_value := r.tree() }
+                case "calcext:sparkline-groups" {
+                    self.lost("charts")
+                    r.skip()
+                }
+                case "table:title", "table:desc" { r.skip() }
+                else { r.skip() }
+            }
+        }
+        about.titles := heads
+        if about.height > 0 {
+            for [from, many, high] in self.autos { for i in from..from + many { if not has_key(about.heights, i) { about.heights[i] := high } } }
+            about.heights := {k: high for k, high in about.heights if high != about.height}
+        }
+        # What goes to the last of the 1,024 columns that LibreOffice once had goes to the end.
+        if length(columns) > 0 and columns[-1][0] + columns[-1][1] == 1024 and columns[-1][1] > 200 {
+            columns[-1][1] := RIGHT - columns[-1][0]
+            for row2 in rows {
+                alloc runs := row2[3]
+                if length(runs) > 0 and runs[-1][0] + runs[-1][1] == 1024 and runs[-1][1] > 200 { runs[-1][1] := RIGHT - runs[-1][0] }
+            }
+        }
+        self.columns(about, columns)
+        self.looks_of(id, about, columns, rows)
+        if by_value != none { about.rules := ods_rules.read(self, by_value) } elif length(self.mapped) > 0 { about.rules := self.by_styles(columns, rows) }
+        for m in about.merges { self.frame(id, about, m) }
+        return none
+    }
+    # The rules that conditions in the styles of cells come to. A table in two colours has two styles
+    # with the same conditions, one with other formats many more. So the areas are those of all
+    # styles with the same conditions together, and only as many as there are in the end are kept.
+    proc by_styles(columns, rows) {
+        alloc known := self.mapped
+        alloc bases := [x for x in columns if has_key(known, x[3])]
+        proc each(fn) {
+            for i, [row, many, look, runs, _] in rows {
+                if (i & 1023) == 0 { loading.breathe(self.w) }
+                alloc at := 0
+                for [from, n, own] in [*runs, [RIGHT, 0, 0]] {
+                    if from > at {
+                        if look >= 0 {
+                            if has_key(known, look) { fn(look, row, at, row + many - 1, from - 1) }
+                        } else { for [c0, wide, _2, base, _3, _4] in bases { if c0 < from and c0 + wide > at { fn(base, row, c0 > at ? c0 : at, row + many - 1, (c0 + wide < from ? c0 + wide : from) - 1) } } }
+                    }
+                    if n > 0 and from < RIGHT and has_key(known, own) { fn(own, row, from, row + many - 1, (from + n < RIGHT ? from + n : RIGHT) - 1) }
+                    at := from + n
+                }
+            }
+            return none
+        }
+        # where the cells of a style begin
+        alloc begin := {}
+        each(proc(look, r, c, _, _) {
+            if not has_key(begin, look) { begin[look] := [r, c] } elif c < begin[look][1] { begin[look][1] := c }
+        })
+        alloc [groups, lists] := ods_rules.of_styles(self, begin)
+        alloc found := [[] for _ in lists]
+        alloc last := [none for _ in lists]                  # what is not among them yet: the next cell may go on with it
+        alloc open := [{} for _ in lists]                    # columns -> the area there that came last
+        alloc many_parts := 0
+        proc end(g) {
+            alloc a := last[g]
+            if a == none { return none }
+            last[g] := none
+            alloc key := a[1] << 14 | a[3]
+            if has_key(open[g], key) and open[g][key][2] + 1 == a[0] {
+                open[g][key][2] := a[2]
+                return none
+            }
+            if many_parts >= MOST_PARTS { return self.lost("conditions") }
+            many_parts += 1
+            open[g][key] := a
+            return append(found[g], a)
+        }
+        each(proc(look, r0, c0, r1, c1) {
+            alloc g := groups[look]
+            if last[g] != none and last[g][0] == r0 and last[g][3] + 1 == c0 { last[g][3] := c1 } else {
+                end(g)
+                last[g] := [r0, c0, r1, c1]
+            }
+        })
+        for g in 0..length(lists) { end(g) }
+        return ods_rules.together(lists, found)
+    }
+    # The lines around a merged area are those of its first cell in .ods files, and here, as in
+    # .xlsx files, those of the cells along its sides.
+    proc frame(id, about, m) {
+        if m[2] - m[0] > 1000 or m[3] - m[1] > 1000 { return none }
+        alloc b := self.b
+        alloc first := grid.look_at(id, m[0], m[1])
+        alloc look := b.looks[first >= 0 ? first : book.line_look(about, m[0], m[1])]
+        alloc sides := [looks.get(look, side, none) for side in looks.SIDES]
+        for r in m[0]..=m[2] {
+            for c in m[1]..=m[3] {
+                if r != m[0] and r != m[2] and c != m[1] and c != m[3] or r == m[0] and c == m[1] { continue }
+                alloc now := grid.look_at(id, r, c)
+                now := now >= 0 ? now : book.line_look(about, r, c)
+                alloc new := looks.number(b, looks.with(b.looks[now], {left: c == m[1] ? sides[0] : none, right: c == m[3] ? sides[1] : none, top: r == m[0] ? sides[2] : none, bottom: r == m[2] ? sides[3] : none}))
+                if new != now { b.put_look(id, r, c, new) }
+            }
+        }
+        return none
+    }
+    proc style_of(kind, name) {
+        alloc key := kind + "\n" + name
+        return has_key(self.styles, key) ? self.styles[key] : none
+    }
+    proc columns(about, columns) {
+        alloc widths := {}
+        alloc hidden := {}
+        alloc breaks := []
+        # the last ones say how wide all others are
+        if length(columns) > 0 {
+            alloc last := columns[-1]
+            if last[1] > 200 and last[0] + last[1] >= 1000 and last[2] != none { about.width := last[2] }
+        }
+        for [from, many, wide, look, gone, break_here] in columns {
+            if break_here and from > 0 { append(breaks, from) }
+            if many > 1024 {
+                if gone { self.lost("rest") }
+                if wide == none or wide == about.width { continue }
+                many := 1024
+            }
+            for c in from..from + many {
+                if wide != none and wide != about.width { widths[c] := wide }
+                if gone { hidden[c] := true }
+            }
+        }
+        about.widths := widths
+        about.hidden_columns := hidden
+        about.column_breaks := breaks
+        return none
+    }
+
+    # One row, which can stand for many. Returns for how many.
+    proc row(id, about, r, row, rows) {
+        alloc many := r.int("table:number-rows-repeated", 1)
+        if many < 1 { many := 1 }
+        alloc style := self.style_of("table-row", r.get("table:style-name", ""))
+        alloc base := r.get("table:default-cell-style-name", "")
+        alloc visible := r.get("table:visibility", "visible")
+        alloc runs := []
+        alloc cells := []                    # of a row that stands for many: [column, many, value, type, formula, high, wide]
+        alloc column := 0
+        alloc full := false
+        alloc deep := r.deep
+        loop true {
+            alloc k := r.next()
+            if r.deep < deep { break }
+            if k != xml.START { continue }
+            if r.name != "table:table-cell" and r.name != "table:covered-table-cell" {
+                r.skip()
+                continue
+            }
+            alloc wide := r.int("table:number-columns-repeated", 1)
+            if wide < 1 { wide := 1 }
+            alloc look := r.get("table:style-name", "")
+            alloc type := r.get("office:value-type", "")
+            alloc text := r.get("table:formula", none)
+            alloc across := r.int("table:number-columns-spanned", 1)
+            alloc down := r.int("table:number-rows-spanned", 1)
+            if r.has("table:content-validation-name") { self.lost("choices") }
+            if across > 1 or down > 1 { if row + down <= DOWN and column + across <= RIGHT { append(about.merges, [row, column, row + down - 1, column + across - 1]) } }
+            alloc number := look == "" ? -1 : self.look_of(look)
+            alloc x := none
+            alloc high2 := 0
+            alloc wide2 := 0
+            if text != none {
+                high2 := r.int("table:number-matrix-rows-spanned", 0)
+                wide2 := r.int("table:number-matrix-columns-spanned", 0)
+            }
+            if not r.empty or type != "" or text != none {
+                x := self.value(r, type, about, row, column)
+                if x == none and text == none { type := "" }
+            }
+            if number >= 0 or type != "" {
+                # a kind of number that its look says nothing about
+                if type in ["date", "time", "percentage", "currency", "boolean"] { number := self.fitting(number, base, column, type, x) }
+                if number >= 0 { append(runs, [column, wide, number]) }
+            }
+            if x != none or text != none {
+                full := true
+                if row + many > DOWN or column + wide > RIGHT { self.lost("cut") } elif many == 1 {
+                    for c in column..column + wide { self.put(id, row, c, x, text, high2, wide2) }
+                } else { append(cells, [column, wide, x, text, high2, wide2]) }
+            }
+            column += wide
+        }
+        if length(cells) > 0 {
+            alloc size := 0
+            for one in cells { size += one[1] }
+            if size * many > 4_000_000 { self.lost("cut") } else {
+                for i in 0..many { for [from, wide3, x2, text2, high3, wide4] in cells { for c2 in from..from + wide3 { self.put(id, row + i, c2, x2, text2, high3, wide4) } } }
+            }
+        }
+        if row < DOWN {
+            append(rows, [row, many, base == "" ? -1 : self.look_of(base), runs, full])
+            if style != none and style.breaks and row > 0 { about.breaks := [*about.breaks, row] }
+            alloc whole := many > 10000
+            if style != none and style.high != none {
+                if style.auto { if many < 10000 { append(self.autos, [row, many, style.high]) } } elif whole { about.height := style.high } else { for i2 in row..row + many { about.heights[i2] := style.high } }
+            }
+            if visible != "visible" {
+                if whole { self.lost("rest") } else { for i3 in row..row + many { if visible == "filter" { about.filtered[i3] := true } else { about.hidden_rows[i3] := true } } }
+            }
+        }
+        return many
+    }
+    proc column_look(c) {
+        for one in self.column_list { if c >= one[0] and c < one[0] + one[1] { return one[3] } }
+        return 0
+    }
+    proc fitting(number, base, column, type, x) {
+        alloc code := number >= 0 ? looks.code_of(self.b.looks[number]) : looks.code_of(self.b.looks[base == "" ? self.column_look(column) : self.look_of(base)])
+        if type == "boolean" { return code == formats.TRUTH and number >= 0 ? self.with_code(number, "") : number }
+        if code != "" { return number }
+        if type_of(x) != 3 { return number }
+        alloc plain := type == "percentage" ? "0.00%" : (type == "currency" ? "#,##0.00" : (type == "time" ? (x < 0.0 or x >= 1.0 ? "[h]:mm:ss" : "<time>") : (x == float(floor(x)) ? "<date>" : "<date time>")))
+        return self.with_code(number < 0 ? (base == "" ? self.column_look(column) : self.look_of(base)) : number, plain)
+    }
+    # What a cell comes to. Reads the element.
+    proc value(r, type, about, row, column) {
+        alloc x := none
+        alloc text := true                   # is it what stands in the cell?
+        match type {
+            case "float", "percentage", "currency" {
+                x := number_in(r.get("office:value", ""), none)
+                if x != none and x - x != 0.0 { x := v.NUM }
+                text := x == none
+            }
+            case "date" {
+                x := moment_of(r.get("office:date-value", ""), self.b.epoch)
+                text := x == none
+            }
+            case "time" {
+                x := span_of(r.get("office:time-value", ""))
+                text := x == none
+            }
+            case "boolean" {
+                x := not (r.get("office:boolean-value", "") in ["", "false", "0"])
+                text := false
+            }
+            case "string" { x := r.get("office:string-value", none) }
+            else { text := false }
+        }
+        alloc wrong := r.get("calcext:value-type", "") == "error"
+        if r.empty { return x }
+        alloc out := none
+        alloc deep := r.deep
+        loop true {
+            alloc k := r.next()
+            if r.deep < deep { break }
+            if k != xml.START { continue }
+            if r.name == "text:p" or r.name == "text:h" {
+                if not text and not wrong {
+                    self.links(r, about, row, column)
+                    continue
+                }
+                alloc line := self.line(r, about, row, column)
+                if out == none { out := line } elif type_of(out) == 4 { out := [out, line] } else { append(out, line) }
+            } elif r.name == "office:annotation" { self.annotation(r, about, row, column) } elif str.starts_with(r.name, "draw:") { self.shape(r) } elif r.name == "table:cell-range-source" {
+                self.lost("links")
+                r.skip()
+            } elif r.name == "table:detective" { r.skip() } else { r.skip() }
+        }
+        if out != none and type_of(out) != 4 { out := list_join(out, "\n") }
+        if wrong {
+            if out != none and has_key(v.ERRORS, out) { return v.ERRORS[out] }
+            return out == "Err:522" or out == "Err:523" ? v.CIRCULAR : none
+        }
+        if text and type != "string" and out != none { return out }
+        return x == none and type == "string" ? out ?? "" : x
+    }
+    # An address on a number is an address too.
+    proc links(r, about, row, column) {
+        alloc deep := r.deep
+        loop true {
+            alloc k := r.next()
+            if r.deep < deep { return none }
+            if k == xml.START and r.name == "text:a" { self.link(r, about, row, column) }
+        }
+    }
+    proc link(r, about, row, column) {
+        alloc to := r.get("xlink:href", "")
+        if to == "" { return none }
+        if to[0] == "#" {
+            # #Sheet2.A1 for what others call #Sheet2!A1
+            alloc a := self.areas(str.replace_all(to[1:], "|region", ""))
+            if length(a) == 1 { to := f"#{formula.quoted_name(self.b.sheets[a[0][0]].about.name, "")}!{v.area_name(a[0][1], a[0][2], a[0][3], a[0][4])}" }
+        } elif str.starts_with(to, "../") and self.p != none { to := to[3:] }      # seen from within the file
+        about.links[grid.place(row, column)] := to
+        return none
+    }
+    # The text of a paragraph. Blanks in the file are to count once, and more are written as
+    # elements; but LibreOffice takes all of them, and there are files that rely on that. So
+    # they count once only where the file was broken into lines for people to read.
+    proc line(r, about, row, column) {
+        alloc out := []
+        alloc blank := true                  # was the last thing a blank that may be one too many?
+        alloc loose := false                 # did it come from the file as it is?
+        alloc deep := r.deep
+        loop true {
+            alloc k := r.next()
+            if r.deep < deep { break }
+            if k == xml.TEXT {
+                alloc raw := r.text()
+                alloc broken := str_find(raw, "\n") >= 0
+                alloc s := broken ? collapsed(raw, blank) : raw
+                if s != "" {
+                    append(out, s)
+                    blank := s[length(s) - 1] == " "
+                    loose := blank and broken
+                }
+            } elif k == xml.START {
+                match r.name {
+                    case "text:s" {
+                        append(out, str.repeat(" ", r.int("text:c", 1) > 100_000 ? 1 : r.int("text:c", 1)))
+                        blank := false
+                        loose := false
+                    }
+                    case "text:tab" {
+                        append(out, "\t")
+                        blank := false
+                        loose := false
+                    }
+                    case "text:line-break" {
+                        append(out, "\n")
+                        blank := true
+                        loose := false
+                    }
+                    case "text:a" { self.link(r, about, row, column) }
+                    case "text:span" { if r.get("text:style-name", "") != "" { self.lost("letters") } }
+                    case "text:note", "text:ruby-text" { r.skip() }
+                    case "office:annotation" { self.annotation(r, about, row, column) }
+                    else { if str.starts_with(r.name, "draw:") { self.shape(r) } }
+                }
+            }
+        }
+        alloc s2 := length(out) == 1 ? out[0] : list_join(out, "")
+        return loose and s2 != "" and s2[length(s2) - 1] == " " ? s2[:length(s2) - 1] : s2
+    }
+    proc annotation(r, about, row, column) {
+        alloc lines := []
+        alloc deep := r.deep
+        loop true {
+            alloc k := r.next()
+            if r.deep < deep { break }
+            if k != xml.START { continue }
+            if r.name == "text:p" { append(lines, self.line(r, {links: {}}, 0, 0)) } elif r.name in ["dc:creator", "dc:date", "meta:creator-initials"] { r.skip() }
+        }
+        about.notes[grid.place(row, column)] := list_join(lines, "\n")
+        return none
+    }
+    proc shapes(r) {
+        alloc deep := r.deep
+        loop true {
+            alloc k := r.next()
+            if r.deep < deep { return none }
+            if k == xml.START { self.shape(r) }
+        }
+    }
+    proc shape(r) {
+        if r.name == "draw:control" { self.lost("objects") } elif r.name != "draw:frame" { self.lost("pictures") } else {
+            alloc kind := "pictures"
+            for e in r.tree().kids {
+                if e.name == "draw:object" {
+                    alloc type := self.p == none ? "" : self.p.type_of(str.replace_all(note(e, "xlink:href", ""), "./", "") + "/")
+                    kind := str.contains(type, "chart") or self.p == none and length(e.kids) > 0 ? "charts" : "objects"
+                } elif e.name == "draw:object-ole" { kind := "objects" }
+            }
+            self.lost(kind)
+            return none
+        }
+        return r.skip()
+    }
+    proc put(id, row, column, x, text, high, wide) {
+        if text == none {
+            if grid.formula_at(id, row, column) == none { self.b.put(id, row, column, x) } else { loading.keep(id, row, column, x) }
+            return none
+        }
+        alloc says := ""
+        alloc code := none
+        try { code := self.b.code_of(self.parsed(text, row, column)) } except _: FormulaError {
+            self.lost("formulas")
+            says := "of:" + without_front(text)
+            code := self.b.code_of([formula.WRONG, v.NAME])
+        }
+        # the only way to write an error is as a formula
+        if code[0][0] == formula.WRONG and says == "" and v.is_error(x) and high < 1 { return self.b.put(id, row, column, x) }
+        return loading.formula_in(self.w, id, row, column, code, high > 0 and wide > 0 ? 1 : 0, high < 1 ? 1 : high, wide < 1 ? 1 : wide, says, x)
+    }
+    proc parsed(text, row, column) {
+        # a formula as Excel writes it can be in these files too
+        if str.starts_with(text, "msoxl:") { return formula.parse(without_front(text), row, column, formula.way("xlsx", ".", self.way.sheets)) }
+        return formula.parse(without_front(text), row, column, self.way)
+    }
+    # "Sheet1.A1:Sheet1.C3 Sheet1.E1": [[sheet, r0, c0, r1, c1], ...]
+    proc areas(s) {
+        alloc out := []
+        alloc from := 0
+        alloc inside := false
+        for i, c in s + " " {
+            if c == "'" { inside := not inside }
+            if c != " " or inside { continue }
+            if i > from {
+                try {
+                    alloc t := formula.parse(f"[{s[from:i]}]", 0, 0, self.way)
+                    if t[0] == formula.CELL and type_of(t[1]) == 2 and t[1] >= 0 { append(out, [t[1], t[2], t[3], t[2], t[3]]) }
+                    if t[0] == formula.CELLS and type_of(t[1]) == 2 and t[1] >= 0 { append(out, [t[1], t[2], t[3], t[4], t[5]]) }
+                } except _: FormulaError { }
+            }
+            from := i + 1
+        }
+        return out
+    }
+
+    # The looks of all cells, from what the columns, the rows and the cells of the file say.
+    proc looks_of(id, about, columns, rows) {
+        alloc usual := self.look_of("Default")
+        alloc base := list_repeat(usual, RIGHT)
+        for [from, many, _, look, _2, _3] in columns { if look != usual { for c in from..from + many { base[c] := look } } }
+        # The rows below all others say what an empty cell of a column looks like.
+        alloc last := length(rows)
+        alloc below := 0
+        loop last > 0 and not rows[last - 1][4] and (last == length(rows) or rows[last - 1][2:4] == rows[last][2:4]) {
+            last -= 1
+            below += rows[last][1]
+        }
+        # A sheet that once had 65,536 rows goes on below them as if nothing had been there.
+        if last > 0 and last < length(rows) and not rows[last - 1][4] and rows[last - 1][1] > 10000 and rows[last][0] > 60000 and rows[last][0] <= 65536 {
+            last -= 1
+            below += rows[last][1]
+        }
+        alloc line := base[:]
+        if below > 1000 {
+            alloc end := rows[last]
+            if end[2] >= 0 { line := list_repeat(end[2], RIGHT) }
+            for [from2, many2, look2] in end[3] { for c2 in from2..(from2 + many2 > RIGHT ? RIGHT : from2 + many2) { line[c2] := look2 } }
+        } else { last := length(rows) }
+        alloc column_looks := {}
+        alloc others := line[RIGHT - 1]
+        if others != 0 { column_looks[-1] := others }
+        for c3, look3 in line { if look3 != others { column_looks[c3] := look3 } }
+        about.column_looks := column_looks
+        # where a cell of which a row says nothing is different from that
+        alloc odd := []
+        for c4 in 0..1000 { if line[c4] != base[c4] { append(odd, c4) } }
+        alloc row_looks := {}
+        for [row, many3, look4, runs, _4] in rows[:last] {
+            alloc behind := none
+            alloc covered := 0
+            if length(runs) > 0 {
+                alloc end2 := runs[-1]
+                covered := end2[0]
+                # up to the last column: this is the look of the row
+                if end2[0] + end2[1] >= RIGHT and end2[1] > 1000 and line[RIGHT - 1] != end2[2] { behind := end2[2] }
+            } elif look4 >= 0 and look4 != line[RIGHT - 1] { behind := look4 }
+            if behind != none and many3 <= 10000 { for i in row..row + many3 { row_looks[i] := behind } }
+            alloc at := 0
+            proc fill(from3, to, look5) {
+                if to > RIGHT { to := RIGHT }
+                if to - from3 > 1000 and behind == none { to := from3 + 1000 }
+                for c5 in from3..to {
+                    if look5 == (behind ?? line[c5]) { continue }
+                    self.budget -= many3
+                    if self.budget < 0 { return self.lost("cut") }
+                    for i2 in row..row + many3 { self.b.put_look(id, i2, c5, look5) }
+                }
+                return none
+            }
+            for [from4, many4, look6] in runs {
+                if from4 > at { self.gap(at, from4, look4, base, line, behind, odd, fill) }
+                if not (behind != none and from4 == covered) { fill(from4, from4 + many4, look6) }
+                at := from4 + many4
+            }
+            if at < RIGHT { self.gap(at, RIGHT, look4, base, line, behind, odd, fill) }
+        }
+        about.row_looks := row_looks
+        return none
+    }
+    # Cells that say nothing look as their row does, or their column.
+    proc gap(from, to, look, base, line, behind, odd, fill) {
+        if look >= 0 { return fill(from, to, look) }
+        if behind == none {
+            for c in odd { if c >= from and c < to { fill(c, c + 1, base[c]) } }
+            return none
+        }
+        for c2 in from..(to > from + 1000 ? from + 1000 : to) { fill(c2, c2 + 1, base[c2]) }
+        return none
+    }
+
+    # --- pages ---
+
+    proc page(about, name) {
+        if not has_key(self.masters, name) { return none }
+        alloc m := self.masters[name]
+        alloc layout := note(m, "style:page-layout-name", "")
+        alloc paper := {}
+        alloc high := [0.0, 0.0]             # of what stands on each page above and below, with the room beside it
+        if has_key(self.pages, layout) {
+            alloc e := self.pages[layout]
+            for k in ["header", "footer"] {
+                alloc p := xml.one(e, [f"style:{k}-style", "style:header-footer-properties"])
+                if p == none { continue }
+                high[k == "header" ? 0 : 1] := points(note(p, "svg:height", note(p, "fo:min-height", ""))) ?? 0.0
+            }
+            alloc q := xml.one(e, "style:page-layout-properties")
+            alloc n := q == none ? {} : q.notes
+            if has_key(n, "fo:page-width") and has_key(n, "fo:page-height") {
+                alloc a := (points(n["fo:page-width"]) ?? 0.0) * 25.4 / 72.0
+                alloc z := (points(n["fo:page-height"]) ?? 0.0) * 25.4 / 72.0
+                paper.wide := a > z
+                paper.size := "a4"
+                alloc found := false
+                for size, [narrow, long] in PAPERS {
+                    if abs((a < z ? a : z) - narrow) < 3.0 and abs((a < z ? z : a) - long) < 3.0 {
+                        paper.size := size
+                        found := true
+                    }
+                }
+                if not found { self.lost("pages") }
+            } elif has_key(n, "style:print-orientation") {
+                paper.wide := n["style:print-orientation"] == "landscape"
+                paper.size := "a4"
+            }
+            alloc margins := [none, none, none, none]
+            if has_key(n, "fo:margin") { margins := list_repeat(points(n["fo:margin"]), 4) }
+            for i, side in ["left", "top", "right", "bottom"] { if has_key(n, "fo:margin-" + side) { margins[i] := points(n["fo:margin-" + side]) } }
+            paper.margins := [x == none ? 20.0 : x * 25.4 / 72.0 for x in margins]
+            if has_key(n, "style:table-centering") and n["style:table-centering"] != "none" { paper.middle := [n["style:table-centering"] in ["horizontal", "both"], n["style:table-centering"] in ["vertical", "both"]] }
+            if has_key(n, "style:print") {
+                alloc what := str.split(n["style:print"], " ")
+                paper.lines := "grid" in what
+                paper.names := "headers" in what
+            }
+            if has_key(n, "style:scale-to") { paper.scale := loading.whole_in(str.replace_all(n["style:scale-to"], "%", ""), 100, 1, 1000) }
+            if has_key(n, "style:scale-to-pages") { if n["style:scale-to-pages"] == "1" { paper.fit := [1, 1] } else { self.lost("pages") } }
+            alloc x := whole(n, has_key(n, "loext:scale-to-X") ? "loext:scale-to-X" : "style:scale-to-X")
+            alloc y := whole(n, has_key(n, "loext:scale-to-Y") ? "loext:scale-to-Y" : "style:scale-to-Y")
+            if x > 0 or y > 0 { paper.fit := [x, y] }
+        }
+        for [k2, name2, other, at] in [["head", "style:header", ["style:header-left", "style:header-first"], 1], ["foot", "style:footer", ["style:footer-left", "style:footer-first"], 3]] {
+            alloc h := xml.one(m, name2)
+            if h != none and note(h, "style:display", "true") != "false" {
+                alloc s := self.running(h)
+                if s != "" {
+                    paper[k2] := s
+                    if has_key(paper, "margins") { paper.margins[at] := paper.margins[at] + high[at // 2] * 25.4 / 72.0 }
+                }
+            }
+            for o in other {
+                alloc h2 := xml.one(m, o)
+                if h2 != none and note(h2, "style:display", "true") != "false" and length(h2.kids) > 0 { self.lost("pages") }
+            }
+        }
+        about.paper := paper
+        return none
+    }
+    # What stands on each page, as Excel writes it: "&LPrices&RPage &P".
+    proc running(e) {
+        alloc sides := [[], [], []]
+        for k in e.kids {
+            alloc at := k.name == "style:region-left" ? 0 : (k.name == "style:region-right" ? 2 : 1)
+            for line in k.name == "text:p" ? [k] : xml.all(k, "text:p") {
+                if length(sides[at]) > 0 { append(sides[at], ["\n", sides[at][-1][1]]) }
+                self.fields(line, {}, sides[at])
+            }
+        }
+        return running.written([is_empty(list) ? [] : [one for one in list if one[0] != ""] for list in sides], self.w.size)
+    }
+    proc fields(e, look, out) {
+        alloc style := self.style_of(e.name == "text:p" ? "paragraph" : "text", note(e, "text:style-name", ""))
+        if style != none and style.own != none and e.name in ["text:p", "text:span"] {
+            look := looks.with(look, {k: x for k, x in style.own if k in ["font", "size", "bold", "italic", "under", "strike", "script", "color"]})
+            if looks.get(look, "font", none) == self.w.font { look := looks.with(look, {font: none}) }
+            if looks.get(look, "size", none) == self.w.size { look := looks.with(look, {size: none}) }
+        }
+        for k in e.kids {
+            match k.name {
+                case "" { append(out, [k.text, look]) }
+                case "text:page-number" { append(out, [running.PAGE, look]) }
+                case "text:page-count" { append(out, [running.PAGES, look]) }
+                case "text:date" { append(out, [running.DATE, look]) }
+                case "text:time" { append(out, [running.TIME, look]) }
+                case "text:sheet-name" { append(out, [running.SHEET, look]) }
+                case "text:file-name" { append(out, [note(k, "text:display", "") == "path" ? running.FOLDER : running.FILE, look]) }
+                case "text:s" { append(out, [str.repeat(" ", loading.whole_in(note(k, "text:c", ""), 1, 1, 100_000)), look]) }
+                case "text:line-break" { append(out, ["\n", look]) }
+                case "text:tab" { append(out, ["\t", look]) }
+                case "text:title" { self.lost("pages") }
+                else { self.fields(k, look, out) }
+            }
+        }
+        return none
+    }
+
+    # --- names, and what the user saw last ---
+
+    proc read_names() {
+        alloc new := {}
+        proc add(name, tree, sheet) {
+            if name == "" { return none }
+            new[(sheet == none ? "" : f"{sheet}!") + str.to_upper(name)] := {name: name, tree: tree, sheet: sheet, hidden: false}
+            return none
+        }
+        for [top, sheet] in self.names {
+            for e in top.kids {
+                alloc name := formula.no_cell(note(e, "table:name", ""))
+                if name != note(e, "table:name", "") { self.lost("renamed") }
+                alloc base := self.areas(note(e, "table:base-cell-address", ""))
+                alloc at := length(base) > 0 ? base[0] : [0, 0, 0]
+                alloc text := e.name == "table:named-range" ? f"[{note(e, "table:cell-range-address", "")}]" : without_front(note(e, "table:expression", ""))
+                alloc tree := none
+                try { tree := formula.parse(text, at[1], at[2], self.way) } except _: FormulaError { }
+                if tree == none { self.lost("names") } else { add(name, tree, sheet) }
+            }
+        }
+        for top2 in self.ranges {
+            for e2 in top2.kids {
+                alloc areas := self.areas(note(e2, "table:target-range-address", ""))
+                if length(areas) != 1 { continue }
+                alloc [id, r0, c0, r1, c1] := areas[0]
+                alloc name2 := note(e2, "table:name", "")
+                if not str.starts_with(name2, "__Anonymous_") and not has_key(new, str.to_upper(name2)) and formula.is_name(name2) { add(name2, [formula.CELLS, id, r0, c0, r1, c1, 15], none) }
+                alloc f := xml.one(e2, "table:filter")
+                if note(e2, "table:display-filter-buttons", "false") != "true" and f == none { continue }
+                alloc about := self.b.sheets[id].about
+                if about.filter != none {
+                    self.lost("filters")
+                    continue
+                }
+                about.filter := {area: [r0, c0, r1, c1], by: f == none ? {} : self.conditions(f, c1 - c0 + 1)}
+            }
+        }
+        if length(new) > 0 {
+            self.b.names := new
+            self.b.names_changed()
+        }
+        return none
+    }
+    proc conditions(f, columns) {
+        alloc by := {}
+        alloc list := []                     # [condition, is it one of several that are enough?]
+        proc walk(e, either) {
+            for k in e.kids {
+                if k.name == "table:filter-condition" { append(list, [k, either]) } elif k.name == "table:filter-or" { walk(k, length(k.kids) > 1) } elif k.name == "table:filter-and" { walk(k, either and length(k.kids) == 1) }
+            }
+            return none
+        }
+        walk(f, false)
+        alloc fields := {}
+        for [k2, _] in list { fields[whole(k2.notes, "table:field-number")] := true }
+        if note(f, "table:condition-source", "self") != "self" { self.lost("filters") }
+        for [k3, either2] in list {
+            if either2 and length(fields) > 1 {
+                self.lost("filters")
+                return {}
+            }
+            alloc field := whole(k3.notes, "table:field-number")
+            # filters for the color of cells are not known here
+            if field < 0 or field >= columns or str.ends_with(note(k3, "loext:data-type", ""), "-color") {
+                self.lost("filters")
+                continue
+            }
+            alloc op := note(k3, "table:operator", "=")
+            alloc val := note(k3, "table:value", "")
+            alloc items := xml.all(k3, "table:filter-set-item")
+            alloc which := none
+            if length(items) > 0 or op == "=" and either2 {
+                alloc values := {}
+                alloc empty := false
+                for s in length(items) > 0 ? [note(x, "table:value", "") for x in items] : [val] { if s == "" { empty := true } else { values[s] := true } }
+                which := {values: values, empty: empty}
+            } elif op == "empty" { which := {values: {}, empty: true} } elif op in ["top values", "bottom values", "top percent", "bottom percent"] {
+                which := {top: loading.whole_in(val, 10, 1), percent: str.ends_with(op, "percent"), bottom: str.starts_with(op, "bottom")}
+            } else {
+                alloc test := none
+                match op {
+                    case "=", "<", ">", "<=", ">=" { test := [op, val] }
+                    case "!=" { test := ["<>", val] }
+                    case "!empty" { test := ["<>", ""] }
+                    case "begins-with" { test := ["=", val + "*"] }
+                    case "ends-with" { test := ["=", "*" + val] }
+                    case "contains" { test := ["=", "*" + val + "*"] }
+                    case "does-not-begin-with" { test := ["<>", val + "*"] }
+                    case "does-not-end-with" { test := ["<>", "*" + val] }
+                    case "does-not-contain", "!contains" { test := ["<>", "*" + val + "*"] }
+                    else { }
+                }
+                if test != none { which := {tests: [test], all: not either2} }
+            }
+            if which == none {
+                self.lost("filters")
+                continue
+            }
+            if not has_key(by, field) { by[field] := which } elif has_key(by[field], "values") and has_key(which, "values") {
+                by[field] := {values: {**by[field].values, **which.values}, empty: by[field].empty or which.empty}
+            } elif has_key(by[field], "tests") and has_key(which, "tests") and length(by[field].tests) < 2 {
+                by[field] := {tests: [*by[field].tests, *which.tests], all: which.all}
+            } else { self.lost("filters") }
+        }
+        return by
+    }
+    proc read_settings() {
+        if self.settings == none { return none }
+        alloc active := none
+        alloc places := {}
+        proc walk(e) {
+            for k in e.kids {
+                alloc name := note(k, "config:name", "")
+                if k.name == "config:config-item" and name == "ActiveTable" { active := k.text }
+                if k.name == "config:config-item-map-named" and name == "Tables" { for t in k.kids { places[v.lower(note(t, "config:name", ""))] := t } } else { walk(k) }
+            }
+            return none
+        }
+        walk(self.settings)
+        for id in self.order {
+            alloc about := self.b.sheets[id].about
+            if active == about.name { self.w.active := id }
+            alloc key := v.lower(about.name)
+            if not has_key(places, key) { continue }
+            alloc items := {}
+            for k in places[key].kids { items[note(k, "config:name", "")] := k.text }
+            proc get(name, other) { return has_key(items, name) ? loading.whole_in(items[name], other, 0) : other }
+            alloc row := get("CursorPositionY", 0)
+            alloc column := get("CursorPositionX", 0)
+            if row >= 0 and row < DOWN and column >= 0 and column < RIGHT { self.b.sheets[id].at := [row, column] }
+            about.held := [get("VerticalSplitMode", 0) == 2 ? get("VerticalSplitPosition", 0) : 0, get("HorizontalSplitMode", 0) == 2 ? get("HorizontalSplitPosition", 0) : 0]
+            alloc zoom := get("ZoomValue", 100)
+            if zoom >= 10 and zoom <= 400 { about.zoom := zoom }
+            if has_key(items, "ShowGrid") { about.lines := items.ShowGrid == "true" }
+        }
+        return none
+    }
+
+    # --- all of it ---
+
+    proc stream(b) {
+        alloc r := xml.Reader(b, SPACES)
+        loop r.next() != xml.DONE {
+            if r.kind != xml.START { continue }
+            match r.name {
+                case "office:document", "office:document-content", "office:document-styles", "office:document-settings", "office:body", "office:spreadsheet" { }
+                case "office:font-face-decls" { for e in r.tree().kids { self.faces[note(e, "style:name", "")] := family(note(e, "svg:font-family", note(e, "style:name", ""))) } }
+                case "office:styles" { self.read_styles(r.tree(), true) }
+                case "office:automatic-styles" { self.read_styles(r.tree(), false) }
+                case "office:master-styles" { for e2 in xml.all(with_texts(r), "style:master-page") { self.masters[note(e2, "style:name", "")] := e2 } }
+                case "office:settings" { self.settings := r.tree() }
+                case "office:meta" { self.meta(r) }
+                case "office:scripts" { if length(r.tree().kids) > 0 { self.lost("macros") } }
+                case "table:calculation-settings" { self.rules(r.tree()) }
+                case "table:table" { self.table(r) }
+                case "table:named-expressions" { append(self.names, [r.tree(), none]) }
+                case "table:database-ranges" { append(self.ranges, r.tree()) }
+                case "table:content-validations" {
+                    self.lost("choices")
+                    r.skip()
+                }
+                case "table:data-pilot-tables" { if length(r.tree().kids) > 0 { self.lost("pivots") } }
+                case "table:tracked-changes" { if length(r.tree().kids) > 0 { self.lost("changes") } }
+                case "table:dde-links" {
+                    self.lost("links")
+                    r.skip()
+                }
+                case "office:text", "office:presentation", "office:drawing", "office:chart", "office:image", "office:database" { parts.wrong("it is a document of another kind") }
+                else { r.skip() }
+            }
+        }
+        return none
+    }
+    proc rules(e) {
+        alloc day := xml.one(e, "table:null-date")
+        if day != none {
+            alloc n := moment_of(note(day, "table:date-value", "1899-12-30"), 0)
+            if n != none { self.b.epoch := floor(n) }
+            self.b.enter()
+            self.b.settle()
+        }
+        # what a pattern is, and whether a cell has to be all of it
+        self.b.signs := [note(e, "table:use-wildcards", "false") == "true" ? "wild" : (note(e, "table:use-regular-expressions", "true") == "true" ? "regex" : "plain"),
+            note(e, "table:search-criteria-must-apply-to-whole-cell", "true") == "true", note(e, "table:case-sensitive", "true") == "true"]
+        self.b.settle()
+        alloc again := xml.one(e, "table:iteration")
+        if again != none and note(again, "table:status", "") == "enable" or note(e, "table:precision-as-shown", "false") == "true" { self.lost("rules") }
+        return none
+    }
+    # Only for a flat file: a package knows this itself.
+    proc meta(r) {
+        alloc about := {**self.w.about}
+        alloc says := {"dc:title": "title", "dc:subject": "subject", "dc:description": "description", "meta:initial-creator": "author", "dc:creator": "changed_by"}
+        for e in r.tree().kids { if has_key(says, e.name) { about[says[e.name]] := str.trim(e.text) } }
+        self.w.about := about
+        return none
+    }
+    proc finish() {
+        if length(self.order) == 0 { append(self.order, self.b.add_sheet("Sheet1")) }
+        self.b.order := self.order
+        self.b.refresh()
+        self.w.active := none
+        self.read_names()
+        self.read_settings()
+        for id in self.order {
+            alloc about := self.b.sheets[id].about
+            if about.filter == none and length(about.filtered) > 0 {
+                about.hidden_rows := {**about.hidden_rows, **about.filtered}
+                about.filtered := {}
+            }
+        }
+        if self.w.active == none { self.w.active := length(self.w.shown_sheets()) > 0 ? self.w.shown_sheets()[0] : self.order[0] }
+        if length(self.w.shown_sheets()) == 0 { self.b.sheets[self.w.active].about.hidden := false }
+        self.w.begin_here()
+        return self.w
+    }
+}
+
+# The name of a font without what is around it: "'Liberation Sans', Arial".
+proc family(s) {
+    alloc first := str.trim(str.split(s, ",")[0])
+    return length(first) > 1 and first[0] in ["'", "\""] ? first[1:length(first) - 1] : first
+}
+proc whole(notes, name) { return has_key(notes, name) ? loading.whole_in(notes[name], 0) : 0 }
+# What may be done on a protected sheet, in the words of these files and in those of Excel, where most
+# of them say what may not be done.
+alloc DOING := {"select-protected-cells": "selectLockedCells", "select-unprotected-cells": "selectUnlockedCells", "insert-columns": "insertColumns", "insert-rows": "insertRows", "delete-columns": "deleteColumns", "delete-rows": "deleteRows"}
+proc may(locked, name) {
+    alloc x := has_key(locked, name) ? locked[name] in ["1", "true"] : not str.starts_with(name, "select")
+    return not x
+}
+proc may_do(locked) { return {f"loext:{ours}": "true" for ours, theirs in DOING if may(locked, theirs)} }
+proc locked_by(notes) {
+    alloc out := {}
+    for ours, theirs in DOING {
+        alloc yes := note({notes: notes}, "loext:" + ours, note({notes: notes}, "table:" + ours, "false")) == "true"
+        if yes != may({}, theirs) { out[theirs] := yes ? "0" : "1" }
+    }
+    return out
+}
+# Is something allowed that these files have no word for?
+proc keeps_not(locked) {
+    for name in ["formatCells", "formatColumns", "formatRows", "insertHyperlinks", "sort", "autoFilter", "pivotTables"] { if may(locked, name) { return true } }
+    return false
+}
+# A formula without the word for its language: "of:=SUM(...)".
+proc without_front(text) {
+    alloc at := str_find(text, "=")
+    # an error that is all of a formula has none
+    if str.starts_with(text, "of:#") { return text[3:] }
+    if at < 0 { return text }
+    for i in 0..at { if not (text[i] >= "a" and text[i] <= "z" or text[i] == ":" or text[i] >= "0" and text[i] <= "9") { return text } }
+    if at > 0 and text[at - 1] != ":" { return text }
+    text := text[at + 1:]
+    # "==" means that it is always worked out again
+    return str.starts_with(text, "=") ? text[1:] : text
+}
+# White space in the file is one blank, and none behind another one.
+proc collapsed(s, blank) {
+    alloc odd := s != "" and blank and s[0] == " "
+    if not odd and str_find(s, "  ") < 0 and str_find(s, "\n") < 0 and str_find(s, "\t") < 0 { return s }
+    alloc out := []
+    for c in s {
+        if c in [" ", "\n", "\t", "\r"] {
+            if not blank { append(out, " ") }
+            blank := true
+        } else {
+            append(out, c)
+            blank := false
+        }
+    }
+    return list_join(out, "")
+}
+proc is_empty(list) {
+    for one in list { if type_of(one[0]) != 4 or str.replace_all(one[0], "\n", "") != "" { return false } }
+    return true
+}
+# As Reader.tree(), but texts are among the elements, where they stand in the file.
+proc with_texts(r) {
+    alloc top := {name: r.name, notes: r.notes(), kids: [], text: ""}
+    alloc deep := r.deep
+    loop true {
+        alloc k := r.next()
+        if r.deep < deep { return top }
+        if k == xml.START { append(top.kids, with_texts(r)) } elif k == xml.TEXT {
+            alloc s := collapsed(r.text(), length(top.kids) == 0 or not str.starts_with(top.name, "text:"))
+            if s != "" { append(top.kids, {name: "", notes: {}, kids: [], text: s}) }
+        }
+    }
+}
+# "2026-12-29T13:45:10.5" as the number of a day; none if it is no date.
+proc moment_of(s, epoch) {
+    alloc minus := str.starts_with(s, "-")
+    if minus { s := s[1:] }
+    alloc at := str_find(s, "T")
+    alloc day := str.split(at < 0 ? s : s[:at], "-")
+    if length(day) != 3 { return none }
+    alloc n := [whole({x: x}, "x") for x in day]
+    if n[1] < 1 or n[1] > 12 or n[2] < 1 or n[2] > 31 or n[0] > 99999 { return none }
+    alloc out := 1.0 * (clock.days_of(minus ? 0 - n[0] : n[0], n[1], n[2]) - epoch)
+    if at < 0 { return out }
+    alloc time := str.split(str.replace_all(str.replace_all(s[at + 1:], "Z", ""), ",", "."), ":")
+    alloc share := 0.0
+    for i, x in time[:3] { share += (number_in(x, 0.0) * [3600.0, 60.0, 1.0][i]) }
+    return out + share / 86400.0
+}
+# "PT08H30M00S", "-P1DT2H" as a part of a day.
+proc span_of(s) {
+    alloc minus := str.starts_with(s, "-")
+    if minus { s := s[1:] }
+    if not str.starts_with(s, "P") { return none }
+    alloc sum := 0.0
+    alloc hours := false
+    alloc from := 1
+    for i, c in s {
+        if i == 0 { continue }
+        if c == "T" {
+            hours := true
+            from := i + 1
+            continue
+        }
+        if c >= "0" and c <= "9" or c in [".", ","] { continue }
+        alloc x := number_in(str.replace_all(s[from:i], ",", "."), none)
+        if x == none { return none }
+        from := i + 1
+        match c {
+            case "D" { sum += x }
+            case "H" { sum += x / 24.0 }
+            case "M" { sum += hours ? x / 1440.0 : x * 30.0 }
+            case "S" { sum += x / 86400.0 }
+            case "Y" { sum += x * 365.0 }
+            else { return none }
+        }
+    }
+    return minus ? 0.0 - sum : sum
+}
+
+proc read(p) {
+    alloc w := none
+    alloc missing := {}
+    # when a formula names a sheet that is not there, all is read again, and now that is known
+    for turn in 0..2 {
+        w := book.Work()
+        alloc r := Reading(p, w, missing)
+        if length(p.macros) > 0 { r.lost("macros") }
+        if p.signed { r.lost("signature") }
+        w.about := p.about()
+        if p.has("styles.xml") { r.stream(p.read("styles.xml")) }
+        r.stream(p.read(p.main))
+        if p.has("settings.xml") { r.stream(p.read("settings.xml")) }
+        if turn == 0 and not_there(r, missing) { continue }
+        return r.finish()
+    }
+    return w
+}
+proc read_flat(b) {
+    alloc missing := {}
+    alloc r := none
+    for turn in 0..2 {
+        r := Reading(none, book.Work(), missing)
+        r.stream(b)
+        if turn == 0 and not_there(r, missing) { continue }
+        break
+    }
+    return r.finish()
+}
+proc not_there(r, missing) {
+    for name, x in r.waiting { if not x[1] { missing[name] := true } }
+    return length(missing) > 0
+}

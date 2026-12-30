@@ -1,0 +1,581 @@
+;;;omg
+
+# tools/apps/contacts/window.omg
+#
+# The window of the contacts: groups and address books to the left, the names beside them, and
+# all about the one that is chosen to the right.
+#
+#     alloc v := window.Contacts(win, {
+#         now: proc() { ... },                  # ms since 1970
+#         hours: proc() { return "24" },
+#         call: service.call, agenda: "/bin/omg-agenda",
+#         write: proc(address) { ... },         # a new mail to this address, false when that is not here
+#         photo: proc(file, fn) { ... },        # fn([w, h, pixels], "") or fn(none, why not)
+#         run: proc(name, words) { ... },       # starts another program, false when it is not here
+#         page: proc(address) { ... }           # the same for the web browser
+#     })
+#     win.show(v.root)
+#
+# Nothing here writes a file itself: that is done by changes.omg, which can take it back.
+
+import "../../calendar/book.omg" as book
+import "../../calendar/card.omg" as card
+import "../../calendar/people.omg" as people
+import "../../calendar/store.omg" as store
+import "../../calendar/zone.omg" as zone
+import "../../lang/errors.omg" as errors
+import "../../lang/say.omg" as say
+import "../../lib/clock.omg" as clock
+import "../../ui/ui.omg" as ui
+import "../calendar/about.omg" as about
+import "../calendar/changes.omg" as changes
+import "../calendar/pick.omg" as pick
+import "../calendar/servers.omg" as servers
+import "../calendar/shelves.omg" as shelves
+import "../calendar/signs.omg" as signs
+import "detail.omg" as detail
+import "editing.omg" as editing
+import "std/list" as lists
+import "std/path" as path
+import "std/str" as str
+
+alloc DAY := 86400
+alloc LOOK := 2000                   # how often it looks at the disk, in ms
+alloc PICTURES := [".jpg", ".jpeg", ".png", ".webp", ".gif"]
+
+class Contacts {
+    proc init(win, o) {
+        self.win := win
+        self.o := o
+        self.al := people.People()
+        self.changes := changes.Changes(proc(id) { return self.al.shelf(id) })
+        self.servers := servers.Servers(win, {call: o.call, agenda: o.agenda, hours: o.hours, changed: proc() { return self.heard() }})
+        alloc s := self.settings()
+        self.al.by_last := has_key(s, "by_last") and s.by_last == true
+        self.key := ""                       # who is chosen
+        self.group := ""                     # only those of this group
+        self.shown := []                     # those in the list
+        self.kept := none                    # who was copied, as text of a card
+        self.kind := {}                      # the box of each address book, by its id
+
+        self.groups := ui.set(ui.List("Groups", [], proc(l) { return self.turn(l.at <= 0 ? "" : l.items[l.at].text) }), {rows_high: 4, grow: 1})
+        self.groups.menu := proc() { return self.group_menu() }
+        self.groups.takes := {
+            offer: proc(w, load, row, held) { return load.kind == "contact" and row > 0 and row < length(w.items) and not load.data.s.readonly ? say.fill("Into the group {1}", [w.items[row].text]) : "" },
+            take: proc(w, load, row, held) { return row > 0 and row < length(w.items) ? self.into_group(load.data, w.items[row].text, true) : none }, wait: none
+        }
+        self.kinds := ui.set(ui.Column([]), {gap: 2, name: say.of("Address books"), role: "group"})
+        self.side := ui.set(ui.Column([
+            self.groups, ui.Line(),
+            ui.Row([ui.set(ui.Label("Address books"), {kind: "strong", grow: 1}), ui.set(ui.Button("", proc() { return self.ask_shelf() }), {icon: "plus", flat: true, name: say.of("New address book"), tip: "New address book"})]), self.kinds
+        ]), {gap: 8, pad: 10})
+
+        self.search := ui.set(ui.Field("Search", "", proc(f) { return self.fill() }), {icon: "search", hint: say.of("Search"), grow: 1})
+        self.search.leads := none
+        self.list := ui.set(ui.List("Contacts", [], proc(l) { return self.pointed() }), {grow: 1, empty: say.of("Nobody is here yet")})
+        self.list.on_open := proc(l) { return self.with_chosen(proc(p) { return self.open(p) }) }
+        self.list.on_remove := proc(l) { return self.with_chosen(proc(p) { return self.remove(p) }) }
+        self.list.menu := proc() { return self.menu_of(self.chosen()) }
+        self.list.loads := proc(w, row) {
+            if row < 0 or row >= length(self.shown) { return none }
+            alloc p := self.shown[row]
+            return {kind: "contact", data: p, words: list_join(detail.told(p), "\n"), text: p.name, icon: "user"}
+        }
+        self.about := detail.Detail({write: proc(address) { return self.write(address) }, follow: proc(link) { return self.start(proc() { return o.page(link) }, "The web browser is not here.") }, copy: proc(text) {
+            self.win.copy(text)
+            return self.tell(say.fill("Copied: {1}", [text]))
+        }, change: proc(p) { return self.open(p) }, remove: proc(p) { return self.remove(p) }})
+
+        self.told := ui.set(ui.Label(""), {as_is: true, color: "muted", grow: 1, role: "status"})
+        self.state := ui.set(ui.Label(""), {as_is: true, color: "muted", role: "status", news: ""})
+        self.trouble := ui.set(ui.Label(""), {as_is: true, wrap: true, widest: 4000, role: "alert", grow: 1})
+        self.trouble_button := ui.Button("", proc() { alloc fn := self.trouble_fn return fn == none ? self.say("") : fn() })
+        self.trouble_fn := none
+        self.trouble_box := ui.set(ui.Box(ui.set(ui.Row([self.trouble, self.trouble_button]), {gap: 8})), {pad: 8, fill: "raised"})
+        self.trouble_box.show(false)
+        # say: "Address books"
+        self.bar := ui.MenuBar([["File", proc() { return self.file_menu() }], ["Edit", proc() { return self.edit_menu() }], ["View", proc() { return self.view_menu() }], ["Address books", proc() { return self.shelf_menu(none) }]])
+        self.root := ui.set(ui.Column([
+            self.bar,
+            ui.set(ui.Row([ui.set(ui.Button("New contact…", proc() { return self.ask_new() }), {icon: "plus"}), self.search]), {pad: 6, gap: 6}),
+            self.trouble_box, ui.Line(),
+            ui.set(ui.Split(self.side, ui.set(ui.Split(ui.Column([self.list]), self.about.root), {part: 0.42, grow: 1})), {part: 0.25, grow: 1}),
+            ui.Line(), ui.set(ui.Row([self.told, self.state]), {pad: 5, gap: 12})
+        ]), {gap: 0})
+        self.root.takes := {offer: proc(w, load, part, held) { return load.kind == "paths" ? "Take over" : "" }, take: proc(w, load, part, held) { return self.take_files(load.data) }, wait: none}
+
+        for [key, fn] in [["F5", proc() { return self.fetch() }], ["Ctrl+F", proc() { return self.win.set_focus(self.search) }], ["Ctrl+Y", proc() { return self.undo(false) }]] { win.shortcut(key, fn) }
+        self.al.look()
+        self.fill_side()
+        self.fill()
+        if self.shown != [] { self.choose(self.shown[0].key) }
+        win.every(LOOK, proc() { return self.look() })
+    }
+    proc begin() {
+        self.servers.begin()
+        return self.heard()
+    }
+
+    # --- small things ---
+
+    proc open_shelves() { return [s for s in self.al.shelves if not s.readonly and not s.is_lost()] }
+    # New ones go to the book that was used last, and not to that of those that were only written to.
+    proc usual_shelf() {
+        alloc one := self.likely_shelf()
+        if one != none { return one }
+        alloc new := store.make("contacts", {name: say.of("Contacts")})
+        self.al.look()
+        self.fill_side()
+        return self.al.shelf(new.id)
+    }
+    # That one if it is there, or none.
+    proc likely_shelf() {
+        alloc s := self.settings()
+        alloc list := self.open_shelves()
+        if has_key(s, "shelf") { for each in list { if each.id == s.shelf { return each } } }
+        for each in list { if not book.is_own(each) { return each } }
+        return none
+    }
+    proc settings() { return store.wishes("contacts") }
+    proc set_setting(what) { return store.wish("contacts", what) }
+    # What the user has to know, "" for nothing any more.
+    proc say(text) {
+        self.trouble_fn := none
+        self.trouble_button.set_text("OK")
+        self.trouble.set_text(text)
+        return self.trouble_box.show(text != "")
+    }
+    proc failed(e) { return self.say(errors.sentence(e)) }
+    # Something could not be written down. A dialog stays as it is, with this over it: what was
+    # typed there would be lost. Returns false, for the button of the dialog.
+    proc refused(e) {
+        if lists.any(self.win.layers, proc(l) { return l.kind == "dialog" }) { ui.message(self.win, "It could not be changed", errors.sentence(e), "error") } else { self.failed(e) }
+        return false
+    }
+    # The keyboard is with the list again when what had it is gone, such as the buttons beside
+    # somebody who was deleted.
+    proc keep_keyboard() {
+        self.win.after(0, proc() {
+            if self.win.focused == none and length(self.win.layers) == 1 { self.win.set_focus(self.list) }
+            return none
+        })
+        return none
+    }
+    proc tell(text) { return self.told.set_text(text) }
+
+    # --- what is shown ---
+
+    proc chosen() { return self.key == "" ? none : self.al.again(self.key) }
+    # The list, with the same one chosen if somebody is still in it.
+    proc fill() { return self.fill_with(true) }
+    # `asked` is false when nobody has done anything here. Then nobody else is chosen in place of
+    # somebody who is gone: Delete may be the next key.
+    proc fill_with(asked) {
+        self.shown := self.al.find(self.search.text(), self.group)
+        self.list.empty := str.trim(self.search.text()) != "" or self.group != "" ? say.of("Nobody fits") : say.of("Nobody is here yet")
+        self.list.set_items([{text: p.name, note: p.note, icon: "user"} for p in self.shown])
+        alloc at := -1
+        for i, p in self.shown { if p.key == self.key { at := i } }
+        # who looks for somebody sees the first at once
+        if at < 0 and asked and self.shown != [] and (str.trim(self.search.text()) != "" or self.key != "") { at := 0 }
+        self.list.set_at(at)
+        self.key := at < 0 ? "" : self.shown[at].key
+        self.state.set_text(self.servers.words() != "" ? self.servers.words() : say.many(length(self.shown), "One contact", "{n} contacts", []))
+        return self.show_about()
+    }
+    proc show_about() {
+        alloc held := self.win.focused
+        self.about.set_to(self.chosen())
+        return held != none and held.win == none ? self.keep_keyboard() : none
+    }
+    proc pointed() {
+        self.key := self.list.at < 0 or self.list.at >= length(self.shown) ? "" : self.shown[self.list.at].key
+        return self.show_about()
+    }
+    # False when they are not in the list, because of what is searched for or because their book is hidden.
+    proc choose(key) {
+        for i, p in self.shown {
+            if p.key == key {
+                self.key := key
+                self.list.set_at(i)
+                self.show_about()
+                return true
+            }
+        }
+        return false
+    }
+    # The same for a new one, who is to be seen.
+    proc choose_new(key) {
+        self.search.set_text("")
+        self.fill()
+        if self.choose(key) { return true }
+        self.group := ""
+        self.refill()
+        return self.choose(key)
+    }
+    # Somebody by the UID on the card, also when others are shown now.
+    proc show_uid(uid) {
+        for p in self.al.all {
+            if p.uid == uid {
+                return self.choose_new(p.key)
+            }
+        }
+        return false
+    }
+    proc turn(group) {
+        self.group := group
+        return self.fill()
+    }
+    proc fill_side() {
+        alloc names := self.al.groups()
+        if self.group != "" and not (self.group in names) { self.group := "" }
+        self.groups.set_items([{text: say.of("Everybody"), icon: "people"}, *[{text: n, icon: "folder"} for n in names]])
+        self.groups.set_at(self.group == "" ? 0 : 1 + lists.index_of(names, self.group))
+        alloc held := self.win.focused
+        alloc rows := []
+        for s in self.al.shelves {
+            if not has_key(self.kind, s.id) { self.kind[s.id] := ui.set(about.Kind("", true, none), {as_is: true, align: "fill"}) }
+            alloc k := self.kind[s.id]
+            k.fn := proc(yes) {
+                alloc now := self.al.shelf(s.id)
+                if now != none {
+                    try { now.set_about({hidden: yes ? none : true}) } except e { self.failed(e) }
+                    k.set_on(not now.hidden)
+                }
+                self.al.gather()
+                return self.fill()
+            }
+            k.set_on(not s.hidden)
+            k.set_text(s.name)
+            ui.set(k, {note: s.is_lost() ? say.of("not on the server any more") : s.readonly ? say.of("can only be read") : ""})
+            k.tip := k.note
+            k.menu := proc() { alloc now := self.al.shelf(s.id) return now == none ? [] : self.shelf_menu(now) }
+            append(rows, k)
+        }
+        if [k.id for k in rows] != [k.id for k in self.kinds.kids] {
+            self.kinds.clear()
+            for k in rows { self.kinds.add(k) }
+            if held != none and held.win != none and self.win.focused == none { self.win.set_focus(held) }
+        }
+        return self.kinds.damage()
+    }
+    proc refill() {
+        self.fill_side()
+        return self.fill()
+    }
+    # Is something different on the disk?
+    proc look() {
+        if not self.al.look() { return none }
+        self.fill_side()
+        return self.fill_with(false)
+    }
+    # The servers have said something.
+    proc heard() {
+        alloc t := self.servers.trouble()
+        if t != none {
+            self.trouble.set_text(t.text)
+            self.trouble_button.set_text(say.of(t.button))
+            self.trouble_fn := t.fn
+            self.trouble_box.show(true)
+        } elif self.trouble_fn != none { self.say("") }
+        self.look()
+        return self.state.set_text(self.servers.words() != "" ? self.servers.words() : say.many(length(self.shown), "One contact", "{n} contacts", []))
+    }
+    proc fetch() {
+        self.look()
+        if self.servers.list == [] { return self.tell(say.of("All address books are on this computer: there is no server to ask.")) }
+        self.servers.asked := {}
+        return self.servers.now()
+    }
+
+    # --- menus ---
+
+    proc file_menu() {
+        return [
+            ui.item("New contact…", "Ctrl+N", proc() { return self.ask_new() }), ui.line(), ui.item("Take over from a file…", "Ctrl+O", proc() { return self.ask_files() }),
+            ui.item("Save the contact as a file…", "", proc() { return self.give_out_one() }), ui.line(), ui.item("Accounts…", "", proc() { return self.servers.manage() }), ui.line(), ui.item("Close", "Ctrl+Q", proc() { return self.win.shut_by_user() })
+        ]
+    }
+    proc edit_menu() {
+        alloc c := self.changes
+        alloc undo := ui.item("Undo", "Ctrl+Z", proc() { return self.undo(true) })
+        alloc redo := ui.item("Redo", "Ctrl+Shift+Z", proc() { return self.undo(false) })
+        if c.what_next(true) != "" { undo.text := say.about(say.of("Undo"), c.what_next(true)) }
+        if c.what_next(false) != "" { redo.text := say.about(say.of("Redo"), c.what_next(false)) }
+        return [undo, redo, ui.line(), *self.one_items(), ui.item("Paste", "Ctrl+V", proc() { return self.paste() })]
+    }
+    proc one_items() {
+        return [
+            ui.item("Change…", "", proc() { return self.with_chosen(proc(p) { return self.open(p) }) }), ui.item("Copy", "Ctrl+C", proc() { return self.with_chosen(proc(p) { return self.copy(p) }) }),
+            ui.item("Delete", "Del", proc() { return self.with_chosen(proc(p) { return self.remove(p) }) })
+        ]
+    }
+    proc view_menu() {
+        return [
+            ui.tick("In the order of the last names", self.al.by_last, proc(on) {
+                self.set_setting({by_last: on})
+                self.al.set_by_last(on)
+                return self.fill()
+            })
+        ]
+    }
+    # For the right mouse button.
+    proc menu_of(p) {
+        if p == none { return [ui.item("New contact…", "Ctrl+N", proc() { return self.ask_new() }), ui.item("Paste", "Ctrl+V", proc() { return self.paste() })] }
+        alloc mails := [shelves.named(ui.item(" ", "", proc() { return self.write(x.value) }), say.fill("Write to {1}", [x.value])) for x in p.f.emails]
+        if p.s.readonly { return [*mails, ui.item("Look at it…", "", proc() { return self.open(p) }), ui.item("Copy", "Ctrl+C", proc() { return self.copy(p) })] }
+        alloc groups := [shelves.named(ui.tick(" ", g in p.f.groups, proc(on) { return self.into_group(p, g, on) }), g) for g in self.al.own_groups()]
+        return [*mails, *(mails == [] ? [] : [ui.line()]), *self.one_items(), ui.line(), ui.more("Groups", [*groups, *(groups == [] ? [] : [ui.line()]), ui.item("A new group…", "", proc() { return self.new_group(p) })])]
+    }
+    proc group_menu() {
+        alloc group := self.group
+        if group == "" or not (group in self.al.own_groups()) { return [] }
+        return [ui.item("Rename…", "", proc() { return self.ask_group(group) }), ui.item("Delete the group", "", proc() { return self.set_group(group, "") })]
+    }
+    # What can be done with address book s, or with all of them.
+    proc shelf_menu(s) {
+        if s == none {
+            alloc each := [shelves.named(ui.more(" ", self.shelf_menu(one)), one.name) for one in self.al.shelves]
+            return [
+                ui.item("New address book…", "", proc() { return self.ask_shelf() }), ui.item("Accounts…", "", proc() { return self.servers.manage() }), ui.item("Ask the servers now", "F5", proc() { return self.fetch() }),
+                *(each == [] ? [] : [ui.line(), *each])
+            ]
+        }
+        return [
+            ui.item("Another name…", "", proc() { return shelves.change(self.win, s, proc() { return self.shelf_changed() }) }),
+            *(s.readonly or s.is_lost() ? [] : [ui.tick("Use it for new contacts", self.likely_shelf() != none and self.likely_shelf().id == s.id, proc(on) { return self.set_setting({shelf: s.id}) })]),
+            ui.line(), ui.item("Save as a file…", "", proc() { return self.give_out(s) }), ui.line(),
+            ui.item(s.account != "" ? "Do not show it on this computer…" : "Delete…", "", proc() { return shelves.drop(self.win, s, proc() { return self.shelf_changed() }) })
+        ]
+    }
+    proc shelf_changed() {
+        self.al.look()
+        self.refill()
+        return self.servers.changed()
+    }
+    proc ask_shelf() { return shelves.make(self.win, "contacts", self.servers, proc(s) { return self.shelf_changed() }) }
+    proc with_chosen(fn) {
+        alloc p := self.chosen()
+        return p == none ? self.tell(say.of("Nobody is chosen.")) : fn(p)
+    }
+
+    # --- people ---
+
+    proc asks(p, shelf, books) {
+        return {
+            # somebody new is in the group that is shown, unless the user takes the hook away
+            group: self.group,
+            p: p, shelves: books, shelf: shelf.id, groups: self.al.own_groups(), year: grid_year(self.o.now()), readonly: p != none and p.s.readonly,
+            photo: proc(fn) {
+                return ui.open_file(self.win, {title: say.of("Choose a picture"), kinds: [["Pictures", PICTURES], ["All files", []]]}, proc(file) {
+                    return self.o.photo(file, proc(im, why) {
+                        return im == none ? ui.message(self.win, "The picture cannot be used", say.sentence(why), "error") : fn(im)
+                    })
+                })
+            }
+        }
+    }
+    proc ask_new() {
+        alloc shelf := none
+        try { shelf := self.usual_shelf() } except e { return self.failed(e) }
+        alloc st := {edit: none}
+        st.edit := editing.ask(self.win, self.asks(none, shelf, self.open_shelves()), proc(a) {
+            self.set_setting({shelf: a.shelf.id})
+            alloc done := self.do_it(say.fill("New contact “{1}”", [a.f.name]), [{id: a.shelf.id, name: "", now: card.write(card.fresh(a.f))}], proc(names) {
+                self.choose_new(f"{a.shelf.id}/{names[0]}")
+                return self.tell(say.fill("“{1}” is in {2}.", [a.f.name, a.shelf.name]))
+            })
+            return done or self.other_shelves(st.edit, a.shelf)
+        })
+        return st.edit
+    }
+    # A dialog that stays because its address book is gone has to offer another one. Returns false.
+    proc other_shelves(edit, shelf) {
+        if self.al.shelf(shelf.id) != none { return false }
+        try {
+            alloc id := self.usual_shelf().id
+            edit.set_shelves(self.open_shelves(), id)
+        } except e { }
+        return false
+    }
+    proc open(p) {
+        alloc books := p.s.readonly ? [p.s] : self.open_shelves()
+        if not lists.any(books, proc(s) { return s.id == p.s.id }) { books := [p.s, *books] }
+        alloc st := {edit: none}
+        st.edit := editing.ask(self.win, self.asks(p, p.s, books), proc(a) {
+            alloc text := card.write(card.with(p.c, a.f))
+            alloc moved := a.shelf.id != p.s.id
+            if text == p.item.text and not moved or a.f == p.f and not moved { return true }
+            alloc done := self.do_it(say.fill("Change “{1}”", [p.name]), moved ? changes.moved(p.s, p.item, a.shelf.id, text) : [{id: p.s.id, name: p.item.name, now: text, was: p.item.text}], proc(names) {
+                self.choose(f"{a.shelf.id}/{names[0]}")
+                return self.tell(say.fill("“{1}” was changed.", [a.f.name]))
+            })
+            return done or self.other_shelves(st.edit, a.shelf)
+        })
+        return st.edit
+    }
+    proc remove(p) {
+        if not self.may_change(p) { return none }
+        alloc at := self.list.at
+        return self.do_it(say.fill("Delete “{1}”", [p.name]), [{id: p.s.id, name: p.item.name, now: none}], proc(names) {
+            if self.shown != [] { self.choose(self.shown[at < 0 ? 0 : at < length(self.shown) ? at : length(self.shown) - 1].key) }
+            return self.tell(say.fill("“{1}” was deleted. Undo brings it back.", [p.name]))
+        })
+    }
+    proc may_change(p) {
+        if not p.s.readonly { return true }
+        self.tell(say.fill("{1} can only be read.", [p.s.name]))
+        return false
+    }
+    # Writes it. False when that cannot be done, which is said.
+    proc do_it(title, parts, fn) {
+        alloc names := none
+        try { names := self.changes.make(title, parts) } except e { return self.refused(e) }
+        try {
+            self.al.gather()
+            self.refill()
+            self.servers.changed()
+            self.keep_keyboard()
+            fn(names)
+        } except e { self.failed(e) }
+        return true
+    }
+    proc undo(undoes) {
+        alloc step := none
+        try { step := undoes ? self.changes.undo() : self.changes.redo() } except e { return self.failed(e) }
+        if step == none { return self.tell(undoes ? say.of("There is nothing to undo.") : say.of("There is nothing to redo.")) }
+        self.al.gather()
+        self.refill()
+        self.servers.changed()
+        for p in step.parts { if (undoes ? p.before : p.after) != none { self.choose(f"{p.id}/{p.name}") } }
+        return self.tell(say.fill(undoes ? "Undone: {1}" : "Done again: {1}", [step.title]))
+    }
+    proc write(address) { return self.start(proc() { return self.o.write(address) }, "The mail program is not here.") }
+    # say: "The web browser is not here.", "The mail program is not here.", "The calendar is not here."
+    proc start(fn, without) {
+        try {
+            if not fn() { self.say(say.of(without)) }
+        } except e { self.failed(e) }
+        return none
+    }
+
+    # --- groups ---
+
+    proc into_group(p, group, yes) {
+        if not self.may_change(p) or yes == (group in p.f.groups) { return none }
+        alloc groups := yes ? [*p.f.groups, group] : [g for g in p.f.groups if g != group]
+        return self.do_it(yes ? say.fill("“{1}” into the group {2}", [p.name, group]) : say.fill("“{1}” out of the group {2}", [p.name, group]), [{id: p.s.id, name: p.item.name, now: card.write(card.with(p.c, {groups: groups})), was: p.item.text}], proc(names) {
+            return self.tell(yes ? say.fill("“{1}” is in the group {2} now.", [p.name, group]) : say.fill("“{1}” is not in the group {2} any more.", [p.name, group]))
+        })
+    }
+    proc new_group(p) {
+        return ui.prompt(self.win, "A new group", "Name", "", "Make it", proc(name) { return str.trim(name) == "" ? none : self.into_group(p, str.trim(name), true) })
+    }
+    proc ask_group(group) {
+        return ui.prompt(self.win, "Rename the group", "Name", group, "Rename", proc(name) { return str.trim(name) in ["", group] ? none : self.set_group(group, str.trim(name)) })
+    }
+    # Another name for a group, "" for none: everybody in it is changed, in one step.
+    proc set_group(group, name) {
+        alloc parts := []
+        for p in self.al.all {
+            if not (group in p.f.groups) or p.s.readonly { continue }
+            alloc groups := []
+            for g in p.f.groups { alloc now := g == group ? name : g if now != "" and not (now in groups) { append(groups, now) } }
+            append(parts, {id: p.s.id, name: p.item.name, now: card.write(card.with(p.c, {groups: groups})), was: p.item.text})
+        }
+        if parts == [] { return none }
+        return self.do_it(name == "" ? say.fill("Delete the group {1}", [group]) : say.fill("Rename the group {1}", [group]), parts, proc(names) {
+            self.group := name
+            self.refill()
+            return self.tell(name == "" ? say.fill("The group {1} is gone. Those who were in it are still here.", [group]) : say.fill("The group is called {1} now.", [name]))
+        })
+    }
+
+    # --- the clipboard and files ---
+
+    proc copy(p) {
+        self.kept := {said: list_join(detail.told(p), "\n"), text: p.item.text}
+        self.win.copy(self.kept.said)
+        return self.tell(say.fill("“{1}” was copied.", [p.name]))
+    }
+    proc paste() {
+        alloc text := ""
+        try { text := self.win.paste() ?? "" } except e { }
+        if str.contains(str.to_upper(text), "BEGIN:VCARD") { return self.take_text(text, say.of("the clipboard")) }
+        if self.kept == none or text != "" and text != self.kept.said { return self.tell(say.of("There is no contact in the clipboard.")) }
+        # a copy is somebody else, with a UID of their own
+        alloc c := card.read(self.kept.text)[0]
+        alloc shelf := none
+        try { shelf := self.usual_shelf() } except e { return self.failed(e) }
+        alloc new := card.with(c, {name: card.name_of(c)})
+        card.renew(new)
+        return self.do_it(say.fill("Copy “{1}”", [card.name_of(c)]), [{id: shelf.id, name: "", now: card.write(new)}], proc(names) {
+            self.choose_new(f"{shelf.id}/{names[0]}")
+            return self.tell(say.fill("“{1}” is in {2}.", [card.name_of(c), shelf.name]))
+        })
+    }
+    proc ask_files() {
+        return ui.open_file(self.win, {title: say.of("Take over from a file"), kinds: [["Contacts", [".vcf", ".vcard"]], ["All files", []]]}, proc(file) { return self.take_files([file]) })
+    }
+    proc take_files(paths) {
+        alloc events := [p for p in paths if str.ends_with(str.to_lower(p), ".ics")]
+        if events != [] { self.start(proc() { return self.o.run("omg-calendar", events) }, "The calendar is not here.") }
+        for p in paths {
+            if p in events { continue }
+            alloc text := none
+            try { text := shelves.text_of(p) } except e {
+                self.say(say.fill("{1} could not be read: {2}.", [path.basename(p), errors.told(e)]))
+                continue
+            }
+            self.take_text(text, path.basename(p))
+        }
+        return none
+    }
+    # What is in `text` goes into an address book, after the user has seen who it is.
+    proc take_text(text, from) {
+        alloc list := []
+        try { list := [c for c in card.read(text) if not card.is_group(c)] } except e { }
+        if list == [] { return self.say(say.fill("There is no contact in {1}.", [from])) }
+        alloc books := self.open_shelves()
+        if books == [] { books := [self.usual_shelf()] }
+        alloc usual := self.usual_shelf().id
+        alloc at := 0
+        for i, s in books { if s.id == usual { at := i } }
+        alloc new := str.contains(from, ".") ? from[:str.last_index_of(from, ".")] : from
+        alloc into := pick.names_in(ui.Choice("Into the address book", [""], at, none), [*[s.name for s in books], say.fill("A new one: {1}", [new])])
+        into.set_at(at)
+        alloc names := [card.name_of(c) == "" ? say.of("Without a name") : card.name_of(c) for c in list[:8]]
+        if length(list) > 8 { append(names, say.many(length(list) - 8, "and one more", "and {n} more", [])) }
+        alloc who := ui.set(ui.paragraph(""), {as_is: true, widest: 420, kind: "small"})
+        who.set_text(list_join(names, "\n"))
+        return ui.dialog(self.win, "Take it over?", ui.set(ui.Column([
+            ui.set(ui.paragraph(say.many(length(list), "There is one contact in {1}:", "There are {n} contacts in {1}:", [from])), {widest: 420, as_is: true}), who, ui.labelled(into)
+        ]), {gap: 12}), [["Cancel", none, ""], ["Take over", proc() {
+            try { shelves.take(self, into.at < length(books) ? books[into.at] : store.make("contacts", {name: new[:80]}), text, from) } except e { self.failed(e) }
+            return true
+        }, "primary"]], none)
+    }
+    proc after_taking(s, parts) {
+        self.al.gather()
+        self.search.set_text("")
+        self.group := ""
+        self.refill()
+        self.servers.changed()
+        return parts == [] ? none : self.choose(f"{s.id}/{parts[0].name}")
+    }
+    proc give_out(s) {
+        return ui.save_file(self.win, {title: say.of("Save as a file"), name: shelves.file_name(s.name) + ".vcf", kinds: [["Contacts", [".vcf"]], ["All files", []]]}, proc(file) { return self.write_file(file, proc() { return store.give_out(s) }) })
+    }
+    proc give_out_one() {
+        return self.with_chosen(proc(p) {
+            return ui.save_file(self.win, {title: say.of("Save the contact as a file"), name: shelves.file_name(p.name) + ".vcf", kinds: [["Contacts", [".vcf"]], ["All files", []]]}, proc(file) { return self.write_file(file, proc() { return p.item.text }) })
+        })
+    }
+    proc write_file(file, make) {
+        try {
+            store.save(file, make())
+            return self.tell(say.fill("{1} is written.", [path.basename(file)]))
+        } except e { return self.failed(e) }
+    }
+}
+proc grid_year(ms) { return clock.date_of(zone.wall(ms, "") // DAY)[0] }

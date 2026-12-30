@@ -1,0 +1,326 @@
+;;;omg
+
+# tools/bluetooth/lib/sbc.omg
+#
+# Sound made small for headphones: SBC, the way that all of them know (Advanced Audio Distribution
+# Profile, Appendix B). 48,000 moments a second with two channels, in frames of 128 moments.
+#
+#     alloc e := sbc.Encoder(51)          # how many bits there are for 16 samples: a quarter of what 16 bits
+#     e.size                              # would take, and then a frame has so many bytes
+#     e.encode(b, at, out, to)            # 512 bytes of `b`, left and right in turn, lowest byte first
+#
+# How it works: a filter takes each channel apart into 8 bands, from low to high. For each band in a frame
+# there is one number that says how loud it is, and the samples are written with as many bits as that band
+# deserves. Where both sides have much in common their sum and their difference are written instead.
+
+alloc MOMENTS := 128                    # in a frame: 16 times 8,
+alloc BYTES := 4 * MOMENTS              # and what they come in
+alloc TIMES := 16
+alloc BANDS := 8
+alloc TAPS := 80
+alloc HEAD := 13                       # bytes in front of the samples
+alloc MARK := 0x9C
+alloc KIND := 0xFD                      # 48,000, 16 times, both sides together where that is shorter, by loudness, 8 bands
+alloc BEST := 51                        # the largest number of bits that the specification proposes for this,
+alloc LEAST := 2                        # and what the smallest and the largest are at all
+alloc MOST := 250
+
+# How many bits a band of 48,000 deserves less than it is loud.
+alloc OFFSETS := [-4, 0, 0, 0, 0, 0, 1, 2]
+
+# The filter that all bands are made of, first half: the second one is its mirror.
+alloc FILTER := [
+    0.0, 0.000156575398, 0.000343256425, 0.000554620202, 0.000823919506, 0.00113992507, 0.00147640169, 0.00178371725,
+    0.00201182542, 0.00210371989, 0.00199454554, 0.00161656283, 0.000902154502, -0.000178805361, -0.00164973098, -0.00349717454,
+    0.00565949473, 0.00802941163, 0.0104584443, 0.0127472335, 0.0146525263, 0.0159045603, 0.0162208471, 0.0153184106,
+    0.0129371806, 0.00885757540, 0.00292408442, -0.00491578024, -0.0146404076, -0.0261098752, -0.0390751381, -0.0531873032,
+    0.0679989431, 0.0829847578, 0.0975753918, 0.111196689, 0.123264548, 0.133264415, 0.140753505, 0.145389847,
+    0.146955068,
+]
+alloc PI := 3.141592653589793
+alloc FINE := 18                        # bits behind the point of its numbers, and of the waves
+
+# The whole filter. In the mirror only the first one of each row of 16 has another sign.
+proc _window() {
+    alloc out := list_repeat(0, TAPS)
+    for i, v in FILTER {
+        alloc n := int(round(v * (1 << FINE)))
+        out[i] := n
+        if i > 0 and i < 40 { out[TAPS - i] := i % 16 == 0 ? -n : n }
+    }
+    return out
+}
+# The waves that turn it into 8 bands. Band 7 - i has those of band i, every other one the other way round.
+proc _waves() {
+    alloc out := []
+    for i in 0..4 { for k in 0..8 { append(out, int(round(cos((i + 0.5) * k * PI / 8) * (1 << FINE)))) } }
+    return out
+}
+alloc WINDOW := _window()
+alloc WAVES := _waves()
+
+# For the sum that finds mistakes on the way.
+proc _sums() {
+    alloc out := []
+    for i in 0..256 {
+        alloc v := i
+        for k in 0..8 { v := (v & 128) != 0 ? ((v << 1) ^ 0x1D) & 255 : v << 1 }
+        append(out, v)
+    }
+    return out
+}
+alloc SUMS := _sums()
+
+# Bytes in a frame.
+proc size_of(bits) { return HEAD + (TIMES * bits + 7) // 8 }
+
+class Encoder {
+    proc init(bits) {
+        self.bits := bits
+        self.size := size_of(bits)
+        # What came before still sounds in the filter.
+        self.past := [list_repeat(0, TAPS - BANDS + MOMENTS), list_repeat(0, TAPS - BANDS + MOMENTS)]
+        self.bands := [list_repeat(0, TIMES * BANDS), list_repeat(0, TIMES * BANDS)]
+        self.loud := list_repeat(0, 2 * BANDS)
+        self.share := list_repeat(0, 2 * BANDS)
+        self.needs := list_repeat(0, 2 * BANDS)
+        self.folded := list_repeat(0, 16)
+    }
+    # A frame from these 512 bytes, written to `out` at `to`. Returns where the next one goes.
+    proc encode(b, at, out, to) {
+        take(self.past[0], b, at)
+        take(self.past[1], b, at + 2)
+        apart(self.past[0], self.bands[0], self.folded)
+        apart(self.past[1], self.bands[1], self.folded)
+        alloc joined := join(self.bands[0], self.bands[1], self.loud)
+        divide(self.loud, self.bits, self.share, self.needs)
+        out[to] := MARK
+        out[to + 1] := KIND
+        out[to + 2] := self.bits
+        out[to + 4] := joined
+        alloc i := 0
+        loop i < BANDS {
+            out[to + 5 + i] := self.loud[2 * i] << 4 | self.loud[2 * i + 1]
+            i += 1
+        }
+        out[to + 3] := check(out, to)
+        write(self.bands, self.loud, self.share, out, to + HEAD, to + self.size)
+        return to + self.size
+    }
+}
+
+# Over the head without the mark, and how loud the bands are.
+proc check(out, to) {
+    alloc sum := 0x0F
+    alloc i := 1
+    loop i < HEAD {
+        if i != 3 { sum := SUMS[sum ^ out[to + i]] }
+        i += 1
+    }
+    return sum
+}
+
+# The next samples of one channel behind the last ones that the filter still needs.
+proc take(past, b, at) {
+    alloc i := 0
+    loop i < TAPS - BANDS {
+        past[i] := past[i + MOMENTS]
+        i += 1
+    }
+    loop i < TAPS - BANDS + MOMENTS {
+        alloc v := b[at] | b[at + 1] << 8
+        past[i] := v >= 32768 ? v - 65536 : v
+        at += 4
+        i += 1
+    }
+    return none
+}
+
+# 128 samples become 16 times 8, with FINE bits behind the point.
+proc apart(past, bands, folded) {
+    alloc time := 0
+    loop time < TIMES {
+        # The newest sample comes first in the specification.
+        alloc last := TAPS - 1 + time * BANDS
+        alloc i := 0
+        loop i < 16 {
+            alloc at := last - i
+            folded[i] := WINDOW[i] * past[at] + WINDOW[i + 16] * past[at - 16] + WINDOW[i + 32] * past[at - 32] + WINDOW[i + 48] * past[at - 48] + WINDOW[i + 64] * past[at - 64]
+            i += 1
+        }
+        # The 16 waves are 8 different ones, forwards and backwards.
+        alloc [f0, f1, f2, f3] := [folded[4], folded[3] + folded[5], folded[2] + folded[6], folded[1] + folded[7]]
+        alloc [f4, f5, f6, f7] := [folded[0] + folded[8], folded[9] - folded[15], folded[10] - folded[14], folded[11] - folded[13]]
+        alloc out := time * BANDS
+        i := 0
+        loop i < 4 {
+            alloc w := i * 8
+            alloc even := WAVES[w] * f0 + WAVES[w + 2] * f2 + WAVES[w + 4] * f4 + WAVES[w + 6] * f6
+            alloc odd := WAVES[w + 1] * f1 + WAVES[w + 3] * f3 + WAVES[w + 5] * f5 + WAVES[w + 7] * f7
+            bands[out + i] := even + odd >> FINE
+            bands[out + 7 - i] := even - odd >> FINE
+            i += 1
+        }
+        time += 1
+    }
+    return none
+}
+
+# How many bits in front of the point the loudest sample of a band has, less one: 0 to 15.
+proc loudness(most) {
+    alloc n := 0
+    loop n < 15 and most > 1 << n + 1 + FINE { n += 1 }
+    return n
+}
+proc loudest(bands, i) {
+    alloc most := 0
+    alloc end := i + TIMES * BANDS
+    loop i < end {
+        alloc v := bands[i]
+        v := v < 0 ? -v : v
+        most := v > most ? v : most
+        i += BANDS
+    }
+    return most
+}
+
+# Fill in how loud each band is, first left and then right, and put sum and difference where that takes less. Returns
+# a bit for each band where it did, the lowest band in the highest bit.
+proc join(left, right, loud) {
+    alloc joined := 0
+    alloc band := 0
+    loop band < BANDS {
+        alloc [l, r] := [loudness(loudest(left, band)), loudness(loudest(right, band))]
+        # The last band never is.
+        if band < BANDS - 1 {
+            alloc [sum, less] := [0, 0]
+            alloc i := band
+            loop i < TIMES * BANDS {
+                alloc [a, b] := [left[i] + right[i] >> 1, left[i] - right[i] >> 1]
+                a := a < 0 ? -a : a
+                b := b < 0 ? -b : b
+                sum := a > sum ? a : sum
+                less := b > less ? b : less
+                i += BANDS
+            }
+            alloc [m, s] := [loudness(sum), loudness(less)]
+            if (1 << l) + (1 << r) > (1 << m) + (1 << s) {
+                joined := joined | 128 >> band
+                l := m
+                r := s
+                i := band
+                loop i < TIMES * BANDS {
+                    alloc [a, b] := [left[i], right[i]]
+                    left[i] := a + b >> 1
+                    right[i] := a - b >> 1
+                    i += BANDS
+                }
+            }
+        }
+        loud[band] := l
+        loud[BANDS + band] := r
+        band += 1
+    }
+    return joined
+}
+
+# How many bits each band gets of all that there are for one moment. Whoever listens works that out in the same way, so
+# it is as the specification has it, step by step.
+proc divide(loud, bits, share, needs) {
+    alloc most := -100
+    alloc i := 0
+    loop i < 2 * BANDS {
+        alloc need := -5
+        if loud[i] > 0 {
+            need := loud[i] - OFFSETS[i & 7]
+            if need > 0 { need := need >> 1 }
+        }
+        needs[i] := need
+        if need > most { most := need }
+        i += 1
+    }
+    alloc slice := most + 1
+    alloc [given, more] := [0, 0]
+    loop true {
+        slice -= 1
+        given += more
+        more := 0
+        i := 0
+        loop i < 2 * BANDS {
+            alloc need := needs[i]
+            if need > slice + 1 and need < slice + 16 { more += 1 } elif need == slice + 1 { more += 2 }
+            i += 1
+        }
+        if given + more >= bits { break }
+    }
+    if given + more == bits {
+        given += more
+        slice -= 1
+    }
+    i := 0
+    loop i < 2 * BANDS {
+        alloc n := needs[i] - slice
+        share[i] := n < 2 ? 0 : (n > 16 ? 16 : n)
+        i += 1
+    }
+    # What is left goes to the low bands first, left and right in turn.
+    i := 0
+    loop given < bits and i < 2 * BANDS {
+        alloc k := (i >> 1) + (i & 1) * BANDS
+        if share[k] >= 2 and share[k] < 16 {
+            share[k] += 1
+            given += 1
+        } elif needs[k] == slice + 1 and bits > given + 1 {
+            share[k] := 2
+            given += 2
+        }
+        i += 1
+    }
+    i := 0
+    loop given < bits and i < 2 * BANDS {
+        alloc k := (i >> 1) + (i & 1) * BANDS
+        if share[k] < 16 {
+            share[k] += 1
+            given += 1
+        }
+        i += 1
+    }
+    return none
+}
+
+# The samples, each as a step between the least and the most that its band can have.
+proc write(both, loud, share, out, to, end) {
+    alloc [held, count] := [0, 0]           # bits that do not make a byte yet
+    alloc time := 0
+    loop time < TIMES {
+        alloc i := 0
+        loop i < 2 * BANDS {
+            alloc bits := share[i]
+            if bits > 0 {
+                alloc v := both[i >> 3][time * BANDS + (i & 7)]
+                alloc shift := loud[i] + 1 + FINE
+                alloc steps := (1 << bits) - 1
+                alloc n := (v + (1 << shift)) * steps >> shift + 1
+                held := held << bits | (n < 0 ? 0 : (n > steps ? steps : n))
+                count += bits
+                loop count >= 8 {
+                    count -= 8
+                    out[to] := held >> count & 255
+                    to += 1
+                }
+                held := held & 255
+            }
+            i += 1
+        }
+        time += 1
+    }
+    if count > 0 {
+        out[to] := held << 8 - count & 255
+        to += 1
+    }
+    loop to < end {
+        out[to] := 0
+        to += 1
+    }
+    return none
+}

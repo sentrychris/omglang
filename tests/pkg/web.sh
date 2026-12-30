@@ -23,8 +23,8 @@ mkdir -p "$W/project"
 section "Packages over the internet"
 
 # built at the same time; none needs another one
-"$OMG_NATIVE" --build tools/pkg/pkg.omg "$W/omg-pkg" > /dev/null 2>&1 &
-"$OMG_NATIVE" --build tests/pkg/gitfiles.omg "$W/gitfiles" > /dev/null 2>&1 &
+build_for_test tools/pkg/pkg.omg "$W/omg-pkg" > /dev/null 2>&1 &
+build_for_test tests/pkg/gitfiles.omg "$W/gitfiles" > /dev/null 2>&1 &
 wait
 [ -x "$W/omg-pkg" ] && [ -x "$W/gitfiles" ] || { fail "it builds"; finish_tests; exit 1; }
 

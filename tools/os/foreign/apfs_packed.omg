@@ -1,0 +1,133 @@
+;;;omg
+
+# tools/os/foreign/apfs_packed.omg
+#
+# Compressed files of macOS (apfs.omg). Such a file has nothing in it. An attribute, "com.apple.decmpfs", says
+# how large it is and how it is compressed, and has what is left of it if that is little. Otherwise
+# that is in another attribute, "com.apple.ResourceFork", in pieces: each gives 64 KiB, so that any place
+# in the file can be read without the ones before.
+
+import "../../lang/say.omg" as say
+import "../../lib/deflate.omg" as deflate
+import "../../lib/inflate.omg" as inflate
+import "../../lib/lzfse.omg" as lzfse
+import "disk.omg" as disk
+
+alloc u32 := disk.u32
+alloc u64 := disk.u64
+
+alloc PIECE := 65536
+alloc LARGEST := 16 * 1_048_576         # of what is all in the first attribute,
+alloc LONGEST := 65536                  # and that itself: macOS makes them no longer than 3802
+
+# {kind: [how, whether it is in pieces, the first byte of what is not compressed after all]}
+alloc KINDS := {
+    "1": ["as it is", false, -1], "3": ["zlib", false, 0x0F], "4": ["zlib", true, 0x0F], "7": ["lzvn", false, 0x06], "8": ["lzvn", true, 0x06],
+    "9": ["as it is", false, 0xCC], "10": ["as it is", true, 0xCC], "11": ["lzfse", false, 0xFF], "12": ["lzfse", true, 0xFF]
+}
+
+# Those of a volume `fs`.
+class Files {
+    proc init(fs) {
+        self.fs := fs
+        self.pieces := disk.Memory(64)
+        self.wholes := disk.Memory(2)
+    }
+
+    # Looks how large a file is, for its inode `i`.
+    proc sized(i) {
+        alloc a := self.fs.attribute(i.nr, "com.apple.decmpfs")
+        if a == none {
+            # Then it is a file as any other, but where nothing is something is missing.
+            if i.size == 0 { disk.damaged(f"the compressed file {i.nr}") }
+            return none
+        }
+        if not ("b" in a) and a.size > LONGEST { disk.damaged(f"the compressed file {i.nr}") }
+        alloc b := "b" in a ? a.b : self.fs.stream(a.stream, a.size, 0, a.size)
+        if length(b) < 16 or u32(b, 0) != 0x636D_7066 { disk.damaged(f"the compressed file {i.nr}") }
+        i.size := u64(b, 8)
+        i.packed := {kind: f"{u32(b, 4)}", b: b[16:]}
+        alloc fork := self.fs.attribute(i.nr, "com.apple.ResourceFork")
+        i.blocks := fork != none and "used" in fork ? fork.used // 512 : 0
+        return none
+    }
+
+    proc read(i, at, n) {
+        alloc p := i.packed
+        if not (p.kind in KINDS) { disk.unsupported(say.of("this file is compressed in a way that only macOS knows")) }
+        if not KINDS[p.kind][1] {
+            if i.size > LARGEST { disk.damaged(f"the compressed file {i.nr}") }
+            alloc all := self.wholes.get(f"{i.nr}") ?? self.wholes.put(f"{i.nr}", _unpacked(p.kind, p.b, i.size))
+            return all[at:at + n]
+        }
+        alloc parts := []
+        alloc end := at + n
+        loop at < end {
+            alloc k := at // PIECE
+            alloc skip := at % PIECE
+            alloc b := self.pieces.get(f"{i.nr} {k}") ?? self.pieces.put(f"{i.nr} {k}", self._piece(i, k))
+            alloc take := length(b) - skip < end - at ? length(b) - skip : end - at
+            append(parts, b[skip:skip + take])
+            at += take
+        }
+        return disk.joined(parts)
+    }
+
+    proc _piece(i, k) {
+        alloc fork := self.fs.attribute(i.nr, "com.apple.ResourceFork")
+        if fork == none { disk.damaged(f"the compressed file {i.nr}") }
+        alloc part := proc(at, n) { return "b" in fork ? (at + n > length(fork.b) ? disk.damaged(f"the compressed file {i.nr}") : fork.b[at:at + n]) : self.fs.stream(fork.stream, fork.size, at, n) }
+        alloc many := (i.size + PIECE - 1) // PIECE
+        alloc [from, size] := [0, 0]
+        if i.packed.kind == "4" {
+            # It is a real resource fork, as Macs have had them since 1984, with one resource.
+            alloc start := disk.be32(part(0, 4), 0) + 4
+            if u32(part(start, 4), 0) != many { disk.damaged(f"the compressed file {i.nr}") }
+            alloc e := part(start + 4 + k * 8, 8)
+            from := start + u32(e, 0)
+            size := u32(e, 4)
+        } else {
+            if u32(part(0, 4), 0) != (many + 1) * 4 { disk.damaged(f"the compressed file {i.nr}") }
+            alloc e := part(k * 4, 8)
+            from := u32(e, 0)
+            size := u32(e, 4) - from
+        }
+        if size < 1 or size > 2 * PIECE { disk.damaged(f"the compressed file {i.nr}") }
+        return _unpacked(i.packed.kind, part(from, size), k == many - 1 ? i.size - k * PIECE : PIECE)
+    }
+}
+
+# Whether the sum behind what zlib has packed is that of the contents. Some programs write none, and a Mac reads
+# such files, so nothing at all behind it is no damage.
+proc _has_sum(b, plain) {
+    alloc sum := deflate.adler32(plain)
+    if disk.be32(b, length(b) - 4) == sum { return true }
+    # It need not be the last there is.
+    alloc n := [0]
+    alloc rest := inflate.stream(b, 2, proc() { return to_bytes([]) }, proc(out, from, to) {
+        n[0] += to - from
+        if n[0] > length(plain) { disk.damaged("a compressed file") }
+        return none
+    })
+    if rest == false { return false }
+    alloc [more, at] := rest
+    return at == length(more) or at + 4 <= length(more) and disk.be32(more, at) == sum
+}
+
+proc _unpacked(kind, b, size) {
+    if size == 0 { return to_bytes([]) }
+    if length(b) == 0 { disk.damaged("a compressed file") }
+    alloc [how, _, mark] := KINDS[kind]
+    alloc plain := none
+    if mark < 0 { plain := b } elif mark == 0x0F ? b[0] & 15 == 15 : b[0] == mark { plain := b[1:] }
+    if plain == none {
+        if how == "zlib" {
+            # Not more than that, however much it would be.
+            alloc [out, n] := inflate.first(b, size)
+            plain := out[:n]
+            if n == size and not _has_sum(b, plain) { disk.damaged("a compressed file") }
+        } elif how == "lzvn" { return lzfse.unpack_vn(b, size) } elif how == "lzfse" { return lzfse.unpack(b, size) } else { disk.damaged("a compressed file") }
+    }
+    if length(plain) < size { disk.damaged("a compressed file") }
+    return length(plain) == size ? plain : plain[:size]
+}

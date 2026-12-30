@@ -991,7 +991,7 @@ section "OMG-OS: the filesystem"
 kernel_files() {
     cat tests/raw/lib.omg
     sed -n '/^# === String & Number Utilities/,/^# === Kernel Command Line/p' tools/os/kernel/hal.omg
-    for file in ${2:-kinds writes checksum fstree fsfree held fsents fsdisk files fs fat exfat memfs fuse fuse_change fuse_dev mount}; do
+    for file in ${2:-kinds writes checksum fstree fsfree held fsents fsattrs fsdisk files atimes fs fat exfat memfs fuse fuse_change fuse_dev mount}; do
         cat "tools/os/kernel/$file.omg"
     done
     [ -n "${2:-}" ] || cat tests/os/writer.omg
@@ -1144,7 +1144,7 @@ fi
     kernel_procs privileges CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_FSETID CAPS_LAST CAPS_ALL \
         CAPS_NOW user_can
     kernel_procs syscall O_NOATIME S_IFREG S_IFDIR S_IFLNK DIRENT_NAME DIR_VOLUMES OPEN_GO_ON dir_next dir_type \
-        dir_ino sys_open_look sys_open_locked sys_open_file file_move file_fill file_set_len file_cut stat_fill stat_time stat_give stat_entry \
+        dir_ino sys_open_look sys_open_node sys_open_locked sys_open_file file_move file_fill file_set_len file_cut stat_fill stat_time stat_give stat_entry stat_unsaved \
         dirent_put dir_look dir_read sys_fsync
     kernel_procs dev open_wants
     kernel_procs linux utimes_set

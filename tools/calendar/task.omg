@@ -1,0 +1,278 @@
+;;;omg
+
+# tools/calendar/task.omg: something to do (VTODO, RFC 5545, 3.6.2)
+#
+#     alloc t := task.open(cal)                    # a VCALENDAR of ical.omg; none: no task in it
+#     t.title, t.done, t.due, t.level              # level: 1 important, 2 usual, 3 can wait, 0 not said
+#     task.fresh({title: "Buy milk", due: d})      # a new one, as a VCALENDAR
+#     task.change(t, {title: "Buy bread"})         # these give a VCALENDAR too, and leave t alone
+#     task.tick(t, true, time_ms())                # it is done
+#     task.alarms(t, from, to)                     # the reminders between two moments
+#
+# `due` is a time of ical.omg, of a day or of an hour on it, or none. One that repeats is one
+# task and not many: it stands for the next time only, and when that is done it moves on to the
+# time after. So other programs that do not know this rule still show the right day.
+#
+# For the calendar a task with a day is like an event without a length: `o` has what a time of
+# event.omg has.
+
+import "event.omg" as event
+import "ical.omg" as ical
+import "lines.omg" as lines
+import "repeat.omg" as repeat
+import "zone.omg" as zone
+import "std/list" as lists
+import "std/str" as str
+
+alloc DAY := 86400
+alloc MOST := 5000
+
+# === Looking at one =========================================================
+
+proc open(cal) {
+    alloc list := [c for c in cal.kids if c.name == "VTODO"]
+    if list == [] { return none }
+    alloc c := none
+    # those for single times of a series are kept, and not looked at
+    for each in list { if not ical.has(each, "RECURRENCE-ID") and (c == none or event.version(each) > event.version(c)) { c := each } }
+    c := c ?? list[0]
+    alloc zones := ical.zones_of(cal)
+    alloc start := ical.at(c, "DTSTART", zones)
+    alloc due := ical.at(c, "DUE", zones)
+    if due == none and start != none {
+        alloc long := ical.duration(ical.value(c, "DURATION", ""))
+        if long != none { due := ical.later(start, long) }
+    }
+    alloc state := str.to_upper(ical.value(c, "STATUS", ""))
+    alloc part := repeat.whole(ical.value(c, "PERCENT-COMPLETE", "")) ?? 0
+    alloc when := ical.at(c, "COMPLETED", zones)
+    alloc text := ical.value(c, "RRULE", "")
+    alloc t := {
+        cal: cal, c: c, zones: zones, uid: ical.value(c, "UID", ""), title: event.title(c), start: start, due: due,
+        done: state == "COMPLETED" or state == "" and (when != none or part >= 100), off: state == "CANCELLED", when: when == none ? 0 : ical.moment(when),
+        level: level_of(repeat.whole(ical.value(c, "PRIORITY", "")) ?? 0), rule: text, over: parent_of(c), o: none
+    }
+    if due != none {
+        alloc end := due.day ? {**due, wall: due.wall + DAY} : due
+        t.o := {
+            e: {main: c, start: due, cal: cal, others: [], zones: zones}, c: c, id: due, start: due, end: end, from: ical.moment(due), to: ical.moment(end), whole: due.day,
+            again: text != "", off: t.off
+        }
+    }
+    return t
+}
+proc level_of(n) { return n < 1 or n > 9 ? 0 : n < 5 ? 1 : n == 5 ? 2 : 3 }
+# The task that this one is a part of, by its UID, or "".
+proc parent_of(c) {
+    for l in ical.all(c, "RELATED-TO") { if str.to_upper(lines.param(l, "RELTYPE", "PARENT")) == "PARENT" { return l.value } }
+    return ""
+}
+# Should it have been done by now? `now` is a wall: seconds on the clock of the user.
+proc is_late(t, now) {
+    if t.due == none or t.done or t.off { return false }
+    return t.due.day ? t.due.wall + DAY <= now : (t.due.zone == "" ? t.due.wall : zone.wall(ical.moment(t.due), "")) < now
+}
+
+# === Reminders ==============================================================
+
+# When the VALARM `a` comes, in ms, or none. One that says "before the start" of a task that has
+# no start means the time when it is due.
+proc alarm_at(t, a) {
+    alloc l := ical.first(a, "TRIGGER")
+    if a.name != "VALARM" or l == none { return none }
+    alloc d := ical.duration(l.value)
+    if d == none {
+        alloc at := ical.time_in(l.value, l, t.zones)
+        return at == none or at.day ? none : ical.moment(at)
+    }
+    alloc from := str.to_upper(lines.param(l, "RELATED", "START")) == "END" ? t.due ?? t.start : t.start ?? t.due
+    return from == none ? none : ical.moment(ical.later({**from, day: false}, d))
+}
+# {ms, o, a}, as event.due() gives them; o is none for one without a day.
+proc alarms(t, from, to) {
+    if t.done or t.off { return [] }
+    alloc out := []
+    alloc said := []
+    for a in t.c.kids {
+        alloc ms := alarm_at(t, a)
+        if ms == none { continue }
+        alloc [more, by] := event.again_of(a)
+        for i in 0..=more {
+            alloc at := ms + i * by
+            if at > from and at <= to and not (at in said) { append(said, at) append(out, {ms: at, o: t.o, a: a, task: t}) }
+        }
+    }
+    return lists.sort_by(out, proc(a, b) { return a.ms - b.ms })
+}
+# How many seconds before it is due it reminds, the longest first; less than none is after the
+# beginning of the day. Only those that show something.
+proc before_of(t) {
+    if t.due == none { return [] }
+    alloc out := []
+    for a in t.c.kids {
+        alloc s := seconds_before(t, a)
+        if s != none and not (s in out) { append(out, s) }
+    }
+    return lists.reverse(lists.sort(out))
+}
+proc seconds_before(t, a) {
+    if t.due == none or str.to_upper(ical.value(a, "ACTION", "DISPLAY")) == "EMAIL" { return none }
+    alloc ms := alarm_at(t, a)
+    if ms == none { return none }
+    alloc s := t.due.wall - zone.wall(ms, t.due.zone)
+    return s >= 0 or t.due.day and s > -DAY ? s : none
+}
+
+# === Changing ===============================================================
+
+# `what` can have: title, notes, place, link, due (none for no day), rule ("" for none), level,
+# before (seconds before it is due, for each reminder), over (the UID of what it is a part of).
+proc fresh(what) {
+    alloc cal := event.empty_calendar()
+    alloc c := ical.component("VTODO")
+    alloc now := ical.utc(time_ms())    # time of day: when it was written down
+    c.props := [lines.line("UID", has_key(what, "uid") ? what.uid : event.new_uid()), lines.line("DTSTAMP", now), lines.line("CREATED", now), lines.line("STATUS", "NEEDS-ACTION")]
+    cal.kids := [c]
+    put(cal, what)
+    return ical.add_zones(cal)
+}
+proc change(t, what) {
+    alloc cal := ical.copy(t.cal)
+    alloc c := put(cal, what)
+    # what is as it was is no new version: for a server it would be a change that wins over
+    # somebody else who has deleted it
+    if ical.write(cal) == ical.write(t.cal) { return cal }
+    event.touch(c, what)
+    return ical.add_zones(cal)
+}
+
+proc put(cal, what) {
+    alloc t := open(cal)
+    alloc c := t.c
+    event.put(c, {k: v for k, v in what if k in ["title", "place", "notes", "link"]}, t.zones)
+    if has_key(what, "level") and what.level != t.level { ical.set(c, "PRIORITY", what.level == 0 ? none : lines.line("PRIORITY", ["0", "1", "5", "9"][what.level])) }
+    if has_key(what, "over") and what.over != t.over { ical.set(c, "RELATED-TO", what.over == "" ? none : lines.line("RELATED-TO", what.over)) }
+    alloc before := has_key(what, "before") ? what.before : none
+    if has_key(what, "due") and what.due != t.due {
+        # those for a moment of their own go along, and so do those before the start
+        if before == none and t.due != none and what.due != none { before := [s for s in before_of(t) if s >= 0 or what.due.day] }
+        set_due(t, what.due)
+    }
+    if has_key(what, "rule") { ical.set(c, "RRULE", what.rule == "" ? none : lines.line("RRULE", what.rule)) }
+    # A rule counts from the start, so there has to be one. A new rule is made for the days when
+    # the task is due: it cannot count from another day.
+    alloc now := open(cal)
+    alloc other := has_key(what, "rule") and what.rule != t.rule and now.start != now.due
+    if now.rule != "" and now.due != none and (now.start == none or other) {
+        if before == none { before := before_of(now) }
+        if ical.has(c, "DURATION") {
+            ical.drop(c, "DURATION")
+            ical.set(c, "DUE", ical.time_line("DUE", now.due))
+        }
+        ical.set(c, "DTSTART", ical.time_line("DTSTART", now.due))
+    }
+    if before != none and before != before_of(open(cal)) { set_before(open(cal), before) }
+    return c
+}
+# Another day. The start stays as long before it as it was.
+proc set_due(t, due) {
+    alloc c := t.c
+    if t.due != none and ical.has(c, "DURATION") { ical.drop(c, "DURATION") }
+    ical.set(c, "DUE", due == none ? none : ical.time_line("DUE", due))
+    if due == none {
+        ical.drop(c, "RRULE")
+        # and one that began when it was due has no start of its own
+        if t.start != none and t.start == t.due { ical.drop(c, "DTSTART") }
+        return none
+    }
+    if t.start == none { return none }
+    if t.due == none or t.start.day != due.day {
+        # both have to be days, or both hours
+        if t.start.day != due.day or t.start.wall > due.wall { ical.drop(c, "DTSTART") }
+        return none
+    }
+    if t.due.day != due.day { return ical.drop(c, "DTSTART") }
+    alloc start := {**due, wall: due.wall - (t.start.zone == t.due.zone ? t.due.wall - t.start.wall : (ical.moment(t.due) - ical.moment(t.start)) // 1000)}
+    return ical.set(c, "DTSTART", ical.time_line("DTSTART", start))
+}
+proc set_before(t, list) {
+    alloc c := t.c
+    alloc kids := [k for k in c.kids if k.name != "VALARM" or seconds_before(t, k) == none]
+    for s in list {
+        alloc a := ical.component("VALARM")
+        alloc d := s % DAY == 0 and s > 0 ? {days: -(s // DAY), seconds: 0} : {days: 0, seconds: -s}
+        a.props := [lines.line("ACTION", "DISPLAY"), lines.with("TRIGGER", {RELATED: ["END"]}, ical.duration_out(d)), lines.line("DESCRIPTION", ical.text_out(t.title == "" ? "Reminder" : t.title))]
+        append(kids, a)
+    }
+    c.kids := kids
+    return none
+}
+
+# It is done, or it is not after all. `now` is in ms. One that repeats moves on to the first
+# time that is still to come: whoever waters the plants after a week away has not to do it
+# seven times. After the last time it is done like any other.
+proc tick(t, yes, now) {
+    alloc cal := ical.copy(t.cal)
+    alloc own := open(cal)
+    alloc c := own.c
+    alloc next := yes ? time_after(t, now) : none
+    if next != none {
+        alloc before := before_of(t)
+        if next.start != none { ical.set(c, "DTSTART", ical.time_line("DTSTART", next.start)) }
+        if next.due != none and not ical.has(c, "DURATION") { ical.set(c, "DUE", ical.time_line("DUE", next.due)) }
+        ical.set(c, "RRULE", lines.line("RRULE", next.rule))
+        if next.due != none and before != before_of(open(cal)) { set_before(open(cal), before) }
+        # what other programs have written about the reminder that was seen
+        for k in c.kids { if k.name == "VALARM" { ical.drop(k, "ACKNOWLEDGED") } }
+        yes := false
+    }
+    ical.set(c, "STATUS", lines.line("STATUS", yes ? "COMPLETED" : "NEEDS-ACTION"))
+    ical.set(c, "COMPLETED", yes ? lines.line("COMPLETED", ical.utc(now)) : none)
+    ical.set(c, "PERCENT-COMPLETE", yes ? lines.line("PERCENT-COMPLETE", "100") : none)
+    event.touch(c, {rule: ""})
+    return ical.add_zones(cal)
+}
+# {start, due, rule}: the next time that is still to come when this one is done, and the rule from
+# then on; none when there is none. The rule counts from the start, as RFC 5545 has it, and the
+# task is due as long after each start as it is after this one. `start` is none for one that only
+# has a day when it is due. Single times that were added (RDATE) are passed over: the rule would
+# count from them afterwards.
+proc time_after(t, now) {
+    alloc first := t.start ?? t.due
+    if t.rule == "" or first == none { return none }
+    alloc r := repeat.read(t.rule)
+    if r == none { return none }
+    # an event that begins with the task knows all about rules
+    alloc like := ical.copy(t.c)
+    like.name := "VEVENT"
+    like.kids := []
+    for name in ["DTSTART", "DUE", "DTEND", "DURATION", "RECURRENCE-ID", "RDATE"] { ical.drop(like, name) }
+    ical.set(like, "DTSTART", ical.time_line("DTSTART", first))
+    alloc e := event.open({**t.cal, kids: [*[k for k in t.cal.kids if k.name == "VTIMEZONE"], like]})
+    if e == none { return none }
+    proc due_for(start) {
+        if t.due == none { return start }
+        # of a day and an hour, one moves by whole days like the other
+        alloc by := start.wall - first.wall
+        return {**t.due, wall: t.due.wall + (t.due.day and not first.day ? (start.wall // DAY - first.wall // DAY) * DAY : by)}
+    }
+    alloc last := t.due ?? first
+    # a day that has begun counts as this time
+    alloc from := last.day ? zone.moment((zone.wall(now, "") // DAY + 1) * DAY, "") : now + 1
+    # the starts from here on can be due then
+    alloc low := from - (ical.moment(last) - ical.moment(first)) - DAY * 1000
+    alloc this := ical.moment(first)
+    if low <= this { low := this + 1 }
+    alloc o := none
+    for days in [40, 400, 4000, 40000] {
+        o := lists.find(event.between(e, low, low + days * DAY * 1000, MOST), proc(o) { return o.from > this and ical.moment(due_for(o.start)) >= from })
+        if o != none { break }
+    }
+    if o == none { return none }
+    if r.count != none {
+        # those that were left out (EXDATE) count too
+        r.count -= length(repeat.between(e.rule, first.wall, first.wall, o.start.wall, repeat.STEPS))
+        if r.count < 1 { return none }
+    }
+    return {start: t.start == none ? none : o.start, due: t.due == none ? none : due_for(o.start), rule: repeat.write(r)}
+}

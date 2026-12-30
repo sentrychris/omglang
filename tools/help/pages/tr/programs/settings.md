@@ -1,4 +1,4 @@
-<!-- Translated from English page a9a9cec5. -->
+<!-- Translated from English page f7c98521. -->
 
 # Ayarlar
 
@@ -17,6 +17,8 @@ Masaüstünün görünümü, dili, klavye, saat, ses, ağ ve kişiler için bir 
   hangisi olduğu ve hangi programların dinlediği
 - **Ağ**: bilgisayarın nasıl bağlı olduğu ve kablosuz ağlar; adres yönlendiriciden gelir ya da
   siz yazarsınız
+- **Bluetooth**: bu bilgisayarın hangi kablosuz klavyeleri, fareleri, kulaklıkları ve hoparlörleri
+  tanıdığı, ve yakındaki başkaları
 - **Güvenlik duvarı**: bu bilgisayarı kimin arayabileceği ve son zamanlarda kimin geri çevrildiği. “İçeri al…”
   bunlardan birinden bir kural yapar
 - **Uzaktan oturum açma**: başkalarının burada [ssh](../commands/ssh.md) ile oturum açıp açamayacağı, kimin, nereden ve hangi

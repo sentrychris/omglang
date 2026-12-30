@@ -41,9 +41,15 @@ alloc pr_random := false        # a proc: pr_random(n) gives 0 .. n-1
 alloc pr_in_fstring := 0        # inside f"{...}": keep to one line
 alloc pr_known := {}            # see tests/fuzz/known/
 alloc pr_in_return := false
+alloc pr_brackets := false      # may a key stand in brackets, `["a"]: 1`?
+alloc pr_yields := false        # in a proc that hands out values: `return` has none
 
 proc set_known(names) {
     pr_known := names
+}
+
+proc set_brackets(may) {
+    pr_brackets := may
 }
 
 proc set_random(below) {
@@ -135,8 +141,11 @@ proc print_format(node) {
 proc print_fstring(parts) {
     alloc text := "f\""
     pr_in_fstring += 1
+    alloc was_text := false
     for part in parts {
-        if part[0] == "str" {
+        # Two texts beside each other are one as a program: f"a{"b"}".
+        was_text := part[0] == "str" and not was_text
+        if was_text {
             text += print_chars(part[1], true)
         } else {
             alloc inner := print_expr(part[0] == "format" ? part[1][0] : part, P_EXPR)
@@ -334,17 +343,7 @@ proc print_expr(node, wanted) {
     if kind == "dot" {
         return wrap(print_base(node[1]) + "." + node[2], P_POSTFIX, wanted)
     }
-    if kind == "slice" {
-        alloc start := ""
-        if node[2] != ["num", 0, 0] or chance(50) {
-            start := print_expr(node[2], P_EXPR)
-        }
-        return wrap(print_base(node[1]) + "[" + start + ":" + print_bound(node[3]) + "]", P_POSTFIX, wanted)
-    }
-    if kind == "slice_step" {
-        alloc text := print_bound(node[2]) + ":" + print_bound(node[3]) + ":" + print_bound(node[4])
-        return wrap(print_base(node[1]) + "[" + text + "]", P_POSTFIX, wanted)
-    }
+    if kind == "slice" or kind == "slice_step" { return wrap(print_base(node[1]) + print_range(node), P_POSTFIX, wanted) }
     if kind == "list" {
         alloc texts := []
         for item in node[1] {
@@ -362,7 +361,10 @@ proc print_expr(node, wanted) {
             if length(pair) == 3 {
                 append(texts, "**" + print_expr(pair[1], P_EXPR))
             } else {
-                append(texts, print_key(pair[0]) + ": " + print_expr(pair[1], P_EXPR))
+                alloc worked_out := type_of(pair[0]) == 5 or pr_brackets and chance(20)
+                alloc key := type_of(pair[0]) == 5 ? print_expr(pair[0], P_EXPR) : worked_out ? print_expr(["str", pair[0], 0], P_EXPR) : print_key(pair[0])
+                if worked_out { key := "[" + key + "]" }
+                append(texts, key + ": " + print_expr(pair[1], P_EXPR))
             }
         }
         return comma_list(texts, "{", "}")
@@ -402,7 +404,7 @@ proc can_share_line(before, stmt) {
     if before == false or before[0] == "return" {
         return false
     }
-    return stmt[0] in ["decl", "emit", "if", "loop", "for", "assign", "try", "facts"]
+    return stmt[0] in ["decl", "emit", "if", "loop", "for", "assign", "try", "facts", "yield"]
 }
 
 proc print_stmts(stmts, indent) {
@@ -453,21 +455,39 @@ proc print_proc(name, params, body, indent, node, at) {
     if length(params) > 0 and chance(5) {
         tail := ","
     }
+    alloc around := pr_yields
+    pr_yields := yields_there(body)
+    alloc text := print_block(body, indent)
+    pr_yields := around
+    return print_head(name, params, length(node) > at ? node[at] : false, tail) + " " + text
+}
+
+proc print_head(name, params, signature, tail) {
     alloc result := ""
-    if length(node) > at {
-        alloc types := node[at][0]
-        alloc values := node[at][2]
+    if signature != false {
+        alloc types := signature[0]
+        alloc values := signature[2]
         alloc least := length(params) - length(values)
         alloc heads := []
         for i, p in params {
             append(heads, p + (has_key(types, p) ? print_type(types[p]) : "") + (i < least ? "" : " := " + print_expr(values[i - least], P_EXPR)))
         }
         params := heads
-        if node[at][1] != false {
-            result := print_type(node[at][1])
+        if signature[1] != false {
+            result := print_type(signature[1])
         }
     }
-    return "proc" + (name == "" ? "" : " " + name) + "(" + list_join(params, ", ") + tail + ")" + result + " " + print_block(body, indent)
+    return "proc" + (name == "" ? "" : " " + name) + "(" + list_join(params, ", ") + tail + ")" + result
+}
+
+# Is there a `yield` of this proc in it? (A `dict` has pairs that start with a name.)
+proc yields_there(node) {
+    if type_of(node) != 5 or length(node) == 0 or node[0] in ["func", "anon_func", "class", "dict"] { return false }
+    if node[0] == "yield" and length(node) == 3 and type_of(node[1]) == 5 { return true }
+    for part in node {
+        if yields_there(part) { return true }
+    }
+    return false
 }
 
 proc print_type(type) {
@@ -482,12 +502,8 @@ proc print_class(stmt, indent) {
     }
     text += " {\n"
     alloc inner := indent + "    "
-    for f in stmt[3] {
-        text += inner + "alloc " + f[0] + " := " + print_expr(f[1], P_EXPR) + "\n"
-    }
-    for f in stmt[4] {
-        text += inner + "static alloc " + f[0] + " := " + print_expr(f[1], P_EXPR) + "\n"
-    }
+    for f in stmt[3] { text += inner + "alloc " + print_field(f) + "\n" }
+    for f in stmt[4] { text += inner + "static alloc " + print_field(f) + "\n" }
     for m in stmt[5] {
         text += inner + print_proc(m[0], m[1], m[2], inner, m, 4) + "\n"
     }
@@ -495,6 +511,22 @@ proc print_class(stmt, indent) {
         text += inner + "static " + print_proc(m[0], m[1], m[2], inner, m, 4) + "\n"
     }
     return text + indent + "}"
+}
+
+proc print_interface(stmt, indent) {
+    alloc text := "interface " + stmt[1]
+    for i, above in stmt[2] { text += (i == 0 ? " extends " : ", ") + (above[0] == "id" ? above[1] : above[1][1] + "." + above[2]) }
+    text += " {\n"
+    alloc inner := indent + "    "
+    for f in stmt[3] { text += inner + "alloc " + f[0] + print_type(f[1]) + "\n" }
+    for m in stmt[4] { text += inner + print_head(m[0], m[1], m[2], "") + "\n" }
+    return text + indent + "}"
+}
+
+# [name, value, line], or [name, value or false, type, line].
+proc print_field(f) {
+    alloc name := length(f) > 3 ? f[0] + print_type(f[2]) : f[0]
+    return f[1] == false ? name : print_assign(name, f[1])
 }
 
 proc print_assign(target, value) {
@@ -513,6 +545,7 @@ proc print_stmt(stmt, indent) {
         return "alloc " + print_assign(name, stmt[2])
     }
     if kind == "destr_decl"  { return "alloc " + print_assign(print_target(stmt[1], length(stmt) > 4 ? stmt[4] : false), stmt[2]) }
+    if kind == "interface"   { return print_interface(stmt, indent) }
     if kind == "type"        { return "type " + stmt[1] + " := " + stmt[2][4] }
     if kind == "assign"      { return print_assign(stmt[1], stmt[2]) }
     if kind == "destr_assign" { return print_assign(print_target(stmt[1], false), stmt[2]) }
@@ -526,6 +559,7 @@ proc print_stmt(stmt, indent) {
     }
     if kind == "aug_attr_assign" { return print_aug(print_place(stmt[1]) + "." + stmt[2], stmt[3], stmt[4]) }
     if kind == "emit"        { return "emit " + print_expr(stmt[1], P_EXPR) }
+    if kind == "yield"       { return "yield " + print_expr(stmt[1], P_EXPR) }
     if kind == "facts"       { return "facts " + print_expr(stmt[1], P_EXPR) }
     if kind == "expr_stmt"   { return print_call_stmt(stmt[1]) }
     if kind == "if" {
@@ -539,7 +573,7 @@ proc print_stmt(stmt, indent) {
     }
     if kind == "break" or kind == "continue" { return kind }
     if kind == "return" {
-        if stmt[1][0] == "none" and chance(50) {
+        if stmt[1][0] == "none" and (pr_yields or chance(50)) {
             return "return"
         }
         pr_in_return := has_key(pr_known, "return-long-string")
@@ -621,6 +655,13 @@ proc print_call_stmt(node) {
     return print_expr(node, P_PIPE)
 }
 
+# `[a:b]` or `[a:b:c]`.
+proc print_range(node) {
+    if node[0] == "slice_step" { return "[" + print_bound(node[2]) + ":" + print_bound(node[3]) + ":" + print_bound(node[4]) + "]" }
+    alloc start := node[2] != ["num", 0, 0] or chance(50) ? print_expr(node[2], P_EXPR) : ""
+    return "[" + start + ":" + print_bound(node[3]) + "]"
+}
+
 proc print_callee(node) {
     if node[0] == "id" or node[0] == "self" { return print_place(node) }
     if node[0] == "dot"  { return print_callee(node[1]) + "." + node[2] }
@@ -628,6 +669,7 @@ proc print_callee(node) {
         return print_callee(node[1]) + "[" + print_expr(node[2], P_EXPR) + "]"
     }
     if node[0] == "call" { return print_callee(node[1]) + print_args(node[2]) }
+    if node[0] == "slice" or node[0] == "slice_step" { return print_callee(node[1]) + print_range(node) }
     return print_expr(node, P_POSTFIX)
 }
 

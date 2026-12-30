@@ -38,9 +38,9 @@ $(printf '%s\n' "$out" | grep -v '^ok: ')"
 }
 
 process_suite() {
-    local name label target what
+    local name label target what tasks
     section "Programs started by a program, and local sockets (tests/process)"
-    for name in process_test exec_test signals_test terminal_test address_test udp_test local_test std_test copies_test workers_test shared_test segments_test confine_test; do
+    for name in process_test exec_test signals_test terminal_test console_test address_test udp_test local_test std_test copies_test workers_test shared_test segments_test confine_test handed_test renew_test; do
         process_check "$name" "VM" "$OMG_NATIVE" --vm "$REPO_ROOT/tests/process/$name.omg"
     done
     for target in "" c; do
@@ -52,7 +52,7 @@ process_suite() {
             fi
         fi
         label="${target:+through C}"
-        for name in process_test exec_test signals_test terminal_test address_test udp_test local_test std_test copies_test workers_test shared_test segments_test confine_test; do
+        for name in tasks_test process_test exec_test signals_test terminal_test console_test address_test udp_test local_test std_test copies_test workers_test shared_test segments_test confine_test handed_test renew_test; do
             what="$PROC_W/$name$target"
             if ! "$OMG_NATIVE" --build "tests/process/$name.omg" "$what" ${target:+--target $target} >"$PROC_W/log" 2>&1; then
                 fail "$name builds (${label:-built})" "$(cat "$PROC_W/log")"
@@ -63,14 +63,47 @@ process_suite() {
         done
     done
 
+    section "Nobody reads the output any longer"
+    # A program that writes for ever ends then: by a signal, or on Windows with 1.
+    local ends=141
+    [ -n "$OMG_WINDOWS" ] && ends=1
+    cat > "$PROC_W/forever.omg" <<'EOF'
+;;;omg
+alloc on := length(args) > 1
+if on { signal_action("PIPE", "ignore") }
+alloc until := clock_ms() + (on ? 300 : 20000)
+loop clock_ms() < until { emit "a line" }
+exit(7)
+EOF
+    for target in vm "" c; do
+        [ "$target" = c ] && { [ -z "$(omg_c_compiler)" ] || [ "$(omg_default_target)" = c ]; } && continue
+        if [ "$target" = vm ]; then
+            label=VM
+            set -- "$OMG_NATIVE" --vm "$PROC_W/forever.omg"
+        else
+            label="${target:+through C}"
+            "$OMG_NATIVE" --build "$PROC_W/forever.omg" "$PROC_W/forever$target" ${target:+--target $target} >/dev/null 2>&1
+            set -- "$PROC_W/forever$target"
+        fi
+        assert_eq "a program that writes for ever ends (${label:-built})" "a line $ends" \
+            "$( { "$@" 2>/dev/null; echo $? > "$PROC_W/code"; } | head -1 | tr -d '\r') $(cat "$PROC_W/code")"
+        [ -n "$OMG_WINDOWS" ] && continue
+        # Also where the signal is ignored from the start, as systemd does for services, ...
+        assert_eq "... and where the signal is ignored (${label:-built})" "a line $ends" \
+            "$( { (trap '' PIPE; exec "$@" 2>/dev/null); echo $? > "$PROC_W/code"; } | head -1) $(cat "$PROC_W/code")"
+        # ... but not when the program itself has it ignored.
+        assert_eq "... and goes on when it ignores the signal itself (${label:-built})" "a line 7" \
+            "$( { (trap '' PIPE; exec "$@" on 2>/dev/null); echo $? > "$PROC_W/code"; } | head -1) $(cat "$PROC_W/code")"
+    done
+
     [ -n "$OMG_WINDOWS" ] && return
     section "fork and the exit codes of other children"
-    assert_stdout "a program that forks learns how others ended (VM)" $'9\n8\ntrue\n[[], [TERM]]' "$OMG_NATIVE" --vm tests/process/fork_test.omg
+    assert_stdout "a program that forks learns how others ended (VM)" $'9\n8\ntrue\n[[], ["TERM"]]' "$OMG_NATIVE" --vm tests/process/fork_test.omg
     for target in "" c; do
         [ "$target" = c ] && { [ -z "$(omg_c_compiler)" ] || [ "$(omg_default_target)" = c ]; } && continue
         label="${target:+through C}"
         "$OMG_NATIVE" --build tests/process/fork_test.omg "$PROC_W/fork$target" ${target:+--target $target} >/dev/null 2>&1
-        assert_stdout "a program that forks learns how others ended (${label:-built})" $'9\n8\ntrue\n[[], [TERM]]' "$PROC_W/fork$target"
+        assert_stdout "a program that forks learns how others ended (${label:-built})" $'9\n8\ntrue\n[[], ["TERM"]]' "$PROC_W/fork$target"
     done
 
     section "Four servers that want the same socket file"

@@ -4,12 +4,16 @@
 #
 #   workers_test DIR COMMAND...
 
+import "std/list" as list
+import "std/tasks" as tasks
 import "std/workers" as workers
 
 alloc DIR := args[1]
 alloc COMMAND := args[2:]
 alloc failed := []
 alloc ON_WINDOWS := executable_path()[1:2] == ":"
+
+alloc HOW := args[length(args) - 1]
 
 proc check(what, got, want) {
     if got == want {
@@ -37,52 +41,86 @@ proc soon(is_so) {
     return false
 }
 
-if length(args) > 1 and args[length(args) - 1] == "--long" {
+if HOW == "--serve" {
+    # A server would wait for ever.
+    workers.copies(proc(i) {
+        note(env_get("OMG_TEST_FILE") + i, "" + getpid())
+        sleep_ms(600000)
+    }, 2)
+    exit(0)
+}
+
+if HOW == "--long" {
     # Two copies that say who they are and then take a while.
-    workers.map_with(proc(i) {
+    workers.map_with([0, 1], proc(i) {
         note(env_get("OMG_TEST_FILE") + i, "" + getpid())
         sleep_ms(1000)
         return i
-    }, [0, 1], {workers: 2})
+    }, {workers: 2})
     exit(0)
 }
 
 proc test_copies() {
-    alloc pids := workers.map_with(proc(x) {
+    alloc pids := workers.map_with([i for i in 0..12], proc(x) {
         sleep_ms(30)
         return getpid()
-    }, [i for i in 0..12], {workers: 3})
+    }, {workers: 3})
     alloc seen := {}
     for pid in pids { seen[pid] := true }
     check("three copies did it", [length(seen), has_key(seen, getpid())], [3, false])
     # What they change stays with them.
     alloc shared := {n: 0}
-    workers.map_with(proc(x) { shared.n += 1 }, [1, 2, 3], {workers: 2})
+    workers.map_with([1, 2, 3], proc(x) { shared.n += 1 }, {workers: 2})
     check("nothing changed here", shared.n, 0)
-    check("one worker is this program", workers.map_with(proc(x) { return getpid() }, [1, 2], {workers: 1}), [getpid(), getpid()])
+    check("one worker is this program", workers.map_with([1, 2], proc(x) { return getpid() }, {workers: 1}), [getpid(), getpid()])
 }
 
 proc test_ends() {
     alloc said := ""
     alloc t := time_ms()
     try {
-        workers.map_with(proc(i) {
+        workers.map_with([0, 1], proc(i) {
             if i == 1 { process_kill(getpid(), true) }
             sleep_ms(i == 0 ? 60000 : 1)
             return i
-        }, [0, 1], {workers: 2})
+        }, {workers: 2})
     } except e { said := e }
     check("a copy that ends early is an error", said, "RuntimeError: items 1 to 1: the copy that had them ended")
     check("and nobody waits for the others", time_ms() - t < 20000, true)
     # A result that comes after an error is not waited for either.
     t := time_ms()
     try {
-        workers.map_with(proc(i) {
+        workers.map_with([0, 1, 2], proc(i) {
             if i == 0 { panic("at once") }
             sleep_ms(60000)
-        }, [0, 1, 2], {workers: 3})
+        }, {workers: 3})
     } except e { said := e }
     check("the error comes at once", [said, time_ms() - t < 20000], ["RuntimeError: item 0: RuntimeError: at once", true])
+}
+
+# How much a container may use: the trees of groups of both kinds, made up.
+proc test_limits() {
+    alloc top := DIR + "/groups"
+    for d in ["", "/shop", "/shop/till", "/cpu", "/cpu/shop"] { make_dir(top + d) }
+    proc write(name, text) {
+        alloc h := file_open(top + name, "w")
+        file_write(h, text)
+        file_close(h)
+    }
+    write("/new", "0::/shop/till\n")
+    write("/old", "5:memory:/shop\n4:cpu,cpuacct:/shop\n1:cpuset:/\n")
+    write("/shop/till/cpu.max", "max 100000\n")
+    check("no limit", workers._most_time(top, top + "/new"), 0)
+    write("/shop/cpu.max", "150000 100000\n")
+    check("one and a half", workers._most_time(top, top + "/new"), 2)
+    write("/shop/till/cpu.max", "50000 100000\n")
+    check("the smaller of two", workers._most_time(top, top + "/new"), 1)
+    write("/cpu/cpu.cfs_quota_us", "-1\n")
+    write("/cpu/cpu.cfs_period_us", "100000\n")
+    check("no limit, the older way", workers._most_time(top, top + "/old"), 0)
+    write("/cpu/cpu.cfs_quota_us", "300000\n")
+    check("three", workers._most_time(top, top + "/old"), 3)
+    check("nothing to be seen", workers._most_time(top + "/none", top + "/old"), 0)
 }
 
 # Is that process over? One that nobody has asked about yet is.
@@ -97,10 +135,11 @@ proc is_over(pid) {
 
 # When the program is ended, its copies end as soon as they are done with
 # what they have.
-proc test_orphans() {
-    alloc p := process_start(COMMAND + ["--long"], {env: {OMG_TEST_FILE: DIR + "/pid"}, stdout: "null", stderr: "null"})
-    check("both copies are at work", soon(proc() { return text_of(DIR + "/pid0") != "" and text_of(DIR + "/pid1") != "" }), true)
-    alloc pids := [int(text_of(DIR + "/pid" + i)) for i in 0..2]
+proc test_orphans(how) {
+    alloc base := DIR + "/pid" + how
+    alloc p := process_start(COMMAND + [how], {env: {OMG_TEST_FILE: base}, stdout: "null", stderr: "null"})
+    check("both copies are at work", soon(proc() { return text_of(base + "0") != "" and text_of(base + "1") != "" }), true)
+    alloc pids := [int(text_of(base + i)) for i in 0..2]
     process_stop(p.process, true)
     process_wait(p.process, -1)
     if ON_WINDOWS or file_exists("/bin/ps") {
@@ -110,13 +149,13 @@ proc test_orphans() {
 
 proc test_handles() {
     # A hundred times over leaves nothing open.
-    alloc first := file_open(DIR + "/one", "w")
-    file_close(first)
-    for i in 0..100 { workers.map_with(proc(x) { return x }, [1, 2], {workers: 2}) }
-    alloc second := file_open(DIR + "/one", "w")
-    file_close(second)
+    # (The lower 20 bits of a handle are its place; above them stands how often that was given away.)
+    proc places(pair) { return list.sort([h & 1048575 for h in pair]) }
+    alloc first := tcp_pair()
+    for h in first { tcp_close(h) }
+    for i in 0..100 { workers.map_with([1, 2], proc(x) { return x }, {workers: 2}) }
     alloc pair := tcp_pair()
-    check("no sockets are left over", pair[1] - pair[0], 1)
+    check("no sockets are left over", places(pair), places(first))
     tcp_write(pair[0], "over")
     check("a pair is connected", bytes_to_string(tcp_read(pair[1], 100)), "over")
     tcp_write(pair[1], "and back")
@@ -127,13 +166,99 @@ proc test_handles() {
     tcp_close(pair[1])
 }
 
+class Point {
+    proc init(x, y) {
+        self.x := x
+        self.y := y
+    }
+}
+
+proc error_of(work) {
+    try { work() } except e { return e }
+    return none
+}
+
+proc kind_of(work) {
+    alloc e := error_of(work)
+    return e == none ? none : e[:str_find(e, ":")]
+}
+
+proc test_crew() {
+    alloc c := workers.crew(proc(what) {
+        if what == "who" { return getpid() }
+        if what == "end" { exit(3) }
+        if what == "error" { raise("KeyError", "tea") }
+        if what == "for ever" { loop true { } }
+        if what == "a proc" { return test_crew }
+        if what is Point { return Point(what.y, what.x) }
+        return what + what
+    }, 2, [Point])
+    alloc first := c.ask("who")
+    check("a crew stays", [c.ask("who") for _ in 0..10], list_repeat(first, 10))
+    check("... and is not this program", first != getpid(), true)
+    alloc large := list_join(list_repeat("abcdefgh", 50000), "")
+    check("large pieces", c.ask(large) == large + large, true)
+    alloc p := c.ask(Point(1, [2]))
+    check("objects", [p.x, p.y], [[2], 1])
+    check("its errors are raised here", error_of(proc() { c.ask("error") }), "KeyError: tea")
+    check("no procs come back", kind_of(proc() { c.ask("a proc") }), "TypeError")
+    check("... and none go there", kind_of(proc() { c.ask(test_crew) }), "TypeError")
+    check("one that ends", kind_of(proc() { c.ask("end") }), "RuntimeError")
+    check("... is replaced", [c.ask(3), c.ask(4), c.ask(5)], [6, 8, 10])
+    process_kill(c.ask("who"), true)
+    check("one that was ended while it had nothing to do", soon(proc() { try { return c.map([1, 2, 3, 4]) == [2, 4, 6, 8] } except _ { return false } }), true)
+    check("map gives its errors", error_of(proc() { c.map([1, 2, "error", 4]) }), "KeyError: tea")
+    check("map goes on", c.map(["a", 1, [2]]), ["aa", 2, [2, 2]])
+    # A crew in a task, and one that is made there.
+    check("in a task", tasks.group(proc(g) { return c.ask(21) }), 42)
+    check("made in a task", tasks.group(proc(g) {
+        alloc other := workers.crew(proc(x) { return x + 1 }, 1)
+        alloc out := [other.ask(1), other.ask(2)]
+        other.close()
+        return out
+    }), [2, 3])
+    c.close()
+    check("closed", kind_of(proc() { c.ask(1) }), "ValueError")
+    c.close()
+}
+
+# Procs of a server, without the server.
+proc test_servers() {
+    alloc base := DIR + "/server"
+    workers.copies(proc(i) { note(base + i, f"{i}") }, 3)
+    check("each copy does its part", [text_of(base + i) for i in 0..3], ["0", "1", "2"])
+    # The second time it stays long enough.
+    workers.copies(proc(i) {
+        note(base + "again", "x")
+        if text_of(base + "again") == "x" { exit(5) }
+    }, 1)
+    check("another one takes its place", text_of(base + "again"), "xx")
+    alloc said := error_of(proc() { workers.copies(proc(i) { note(base + "bad", "x") raise("KeyError", "tea") }, 1) })
+    check("one that cannot begin", [said[:12], str_find(said, "KeyError: tea") > 0], ["RuntimeError", true])
+    check("... was tried five times", text_of(base + "bad"), "xxxxx")
+    said := error_of(proc() {
+        tasks.within(ON_WINDOWS ? 3000 : 500, proc() {
+            workers.copies(proc(i) {
+                try {
+                    note(base + "long" + i, "begun")
+                    sleep_ms(60000)
+                } finally { note(base + "long" + i, " and ended") }
+            }, 2)
+        })
+    })
+    check("a server with a limit", said[:12], "TimeoutError")
+    check("... ends in order", [text_of(base + "long" + i) for i in 0..2], ["begun and ended", "begun and ended"])
+    check("no copies, no work", kind_of(proc() { workers.copies(proc(i) { }, 0) }), "ValueError")
+}
+
 alloc said := ""
-if ON_WINDOWS { try { for h in tcp_pair() { tcp_close(h) } } except e { said := e[0:10] } }
+if ON_WINDOWS { try { for h in tcp_pair() { tcp_close(h) } } except e { said := e[0:str_find(e, ":")] } }
 if said != "" {
-    check("no pairs through C on Windows", said, "ValueError")
-    check("the work is done here", workers.map(proc(x) { return getpid() }, [1, 2]), [getpid(), getpid()])
+    check("no pairs through C on Windows", said, "NetError.Unsupported")
+    check("the work is done here", workers.map([1, 2], proc(x) { return getpid() }), [getpid(), getpid()])
+    check("that of a crew too", workers.crew(proc(x) { return getpid() + x }).map([1, 2]), [getpid() + 1, getpid() + 2])
 } else {
-    for test in [test_copies, test_ends, test_orphans, test_handles] {
+    for test in [test_limits, test_copies, test_ends, proc() { test_orphans("--long") }, proc() { test_orphans("--serve") }, test_handles, test_crew, test_servers] {
         try { test() } except e {
             emit "NOT OK: an error: " + e
             append(failed, e)

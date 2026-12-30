@@ -1,0 +1,24 @@
+# Programs of earlier versions
+
+What [ADR 83](../../docs/adr/0083-what-stays.md) promises, tried: `X.Y.Z.tar.gz` holds the
+conformance programs of a released version as they were, with what they had to print. `tests/run.sh kept` runs
+them with the toolchain of today.
+
+`X.Y.Z.txt` names those that do something else now, each with the reason. Whoever breaks one has two ways:
+repair the change, or add the line here and the same to the changelog, under *Can break a program*. A line for a
+program that still does the same is a mistake too, so the list stays true.
+
+The line that begins with `*:` is for all programs of the version: texts inside lists and dicts are shown in quotes since
+[ADR 103](../../docs/adr/0103-texts-in-lists-are-in-quotes.md), and nearly every program shows one. A
+program that differs is compared once more without quotes, backslashes and `none`, and needs a line of its own only when
+it differs then too. The list of a version after that decision has no such line.
+
+With each release:
+
+```sh
+git archive --format=tar vX.Y.Z tests/conformance | gzip -9n > tests/kept/X.Y.Z.tar.gz
+echo '# Programs of X.Y.Z that do something else now, with the reason.' > tests/kept/X.Y.Z.txt
+```
+
+The programs stay in their archives, so that nothing else in the repository looks at old programs, and
+nobody repairs one.

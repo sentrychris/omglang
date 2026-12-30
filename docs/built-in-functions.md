@@ -73,7 +73,7 @@ More of them, and chance: [`std/math`](std/math.md) and [`std/random`](std/rando
 | `append(list, item)` | put `item` at the end of this list. It gives nothing back |
 | `list_pop(list)` / `list_pop(list, index)` | take the last item out of the list, or the one at `index`, and give it |
 | `list_truncate(list, n)` | keep the first `n` items |
-| `list_repeat(item, n)` | a new list with `item` in it `n` times |
+| `list_repeat(item, n)` | a new list with `item` in it `n` times; SystemError.Limit when there is not so much memory |
 | `dict_keys(d)` | the keys, in the order in which they were put in |
 | `has_key(d, k)` | is there such a key? The same as `k in d` |
 | `dict_delete(d, k)` | take a key out; `true` if it was there |
@@ -88,7 +88,7 @@ emit xs                             # [1, 2]
 alloc ages := {ada: 36, grace: 45}
 emit has_key(ages, "ada")           # true
 dict_delete(ages, "ada")
-emit dict_keys(ages)                # [grace]
+emit dict_keys(ages)                # ["grace"]
 ```
 
 Sorting, searching and the rest: [`std/list`](std/list.md), [`std/dict`](std/dict.md),
@@ -99,7 +99,7 @@ A [byte list](03-language-tour.md#byte-lists) holds numbers from 0 to 255 in one
 | | |
 | --- | --- |
 | `to_bytes(x)` | a new byte list from a list of integers 0–255, from the UTF-8 bytes of a string, or a copy of a byte list |
-| `bytes_repeat(value, n)` | a new byte list holding `value` (0–255) `n` times |
+| `bytes_repeat(value, n)` | a new byte list holding `value` (0–255) `n` times; SystemError.Limit when there is not so much memory |
 | `bytes_copy(src, from, dst, to, count)` | copy `count` bytes of byte list `src`, from index `from`, into byte list `dst` at index `to` |
 | `value_to_bytes(v)` | any value as a byte list, to send or keep it; objects need `value_to_bytes(v, [Class, ...])` |
 | `bytes_to_value(b)` | the value again; `bytes_to_value(b, [Class, ...])` with the same classes |
@@ -142,8 +142,9 @@ name on the command line is in the list `args`, and [`std/cli`](std/cli.md) read
 | | |
 | --- | --- |
 | `panic(msg)` / `raise(msg)` | raise a `RuntimeError` with this text |
-| `raise(kind, msg)` | raise an error of another kind: `raise("ValueError", "too long")`. Any name will do |
+| `raise(kind, msg)` | raise an error of another kind: `raise("ValueError", "too long")`. Any name will do, also one with parts: `"ConfigError.Missing"` |
 | `raise()` | in an `except` block: raise again what was caught |
+| `traceback()` | in an `except` block: where the error came from, the text that would have been printed if nothing had caught it, without its last line |
 | `exit_with_error(msg)` | write the text to the error output and end the program with exit code 1. Nothing catches that |
 
 ```omg
@@ -154,7 +155,9 @@ try {
 }
 ```
 
-How errors are caught: [the language tour](03-language-tour.md#try--except--finally).
+How errors are caught, and [which kinds there are](03-language-tour.md#kinds-of-errors): [the
+language tour](03-language-tour.md#try--except--finally). [`std/errors`](std/errors.md) takes an
+error apart.
 
 ## Files and folders
 
@@ -166,7 +169,7 @@ For a whole file:
 | `file_exists(path)` | is there such a file or folder? |
 | `file_size(path)` | its length in bytes |
 | `file_mtime(path)` | when a file was last changed, in ms since 1970 |
-| `file_remove(path)` | delete a file or a link, but no folder; a `ValueError` if there is none |
+| `file_remove(path)` | delete a file or a link, but no folder; a `FileError.NotFound` if there is none |
 | `file_rename(old, new)` | give a file or folder another name or place. A file that has the new name already is replaced |
 
 ```omg
@@ -224,7 +227,7 @@ And the rest:
 | `file_info(path, true)` | the same for what a link leads to |
 | `file_set_mtime(path, ms)` | say when it was last changed |
 | `file_set_times(path, read, written)` | set when it was read and written last; `none` leaves one of the two |
-| `chmod(path, mode)` | set a file's permission bits (`0o755`, or `493`, is `rwxr-xr-x`); on Windows it only checks the file exists |
+| `chmod(path, mode)` | set a file's permission bits (`0o755`, or `493`, is `rwxr-xr-x`); Windows keeps one of them, whether a file may be written |
 | `umask()`, `umask(mask)` | the permission bits that new files do not get; with an argument, sets them and returns the ones before |
 | `file_set_owner(path, uid, gid)` | whom a file belongs to; `-1` leaves the user or the group as it is (not on Windows) |
 | `make_link(target, path)` | make a link at `path` that leads to `target`, which is kept as it is written and need not exist |
@@ -234,12 +237,12 @@ And the rest:
 | `disk_space(path)` | the disk that a path is on, in bytes: a dict with `total`, `used` and `free` (what this user can still write) |
 | `disk_sync()` | wait until all disks have all that was written (not on Windows) |
 
-- The path `""` names nothing: `file_exists("")` is `false`, and `read_dir("")` a `ValueError`.
+- The path `""` names nothing: `file_exists("")` is `false`, and `read_dir("")` a `FileError.NotFound`.
   The folder that the program was started in is `"."`, and its whole path is in `current_dir`.
-- What cannot be done is a `ValueError`, also when there is no more room: `file_write`,
-  `file_close`, `emit` and `print` raise one when the disk is full. (In JavaScript `emit` cannot
-  raise it. The program ends there with a message and exit code 1.) Only `read_file` is
-  different: of a file that is not there it raises a `ModuleImportError`.
+- What cannot be done is a [`FileError`](03-language-tour.md#kinds-of-errors), also when there is
+  no more room: `file_write`, `file_close`, `emit` and `print` raise `FileError.Full` when the
+  disk is full. (In JavaScript `emit` cannot raise it. The program ends there with a message and
+  exit code 1.)
 - Wherever a path stands, `[folder, name]` may stand too, with a `folder` from `open_dir`.
 
 ## Time and chance
@@ -272,7 +275,7 @@ them.
 
 | | |
 | --- | --- |
-| `subprocess([cmd, args...])` | run a program and wait for it; gives its exit code. A `ValueError` if it cannot be started |
+| `subprocess([cmd, args...])` | run a program and wait for it; gives its exit code. A `ProcessError` if it cannot be started |
 | `process_start(argv, options)` | start a program and go on, with its own streams (`stdin: "pipe"`, `stdout: ">log.txt"`, ...), directory (`dir`), environment (`env`), process group (`group`, `foreground`), as another user (`user`), a terminal of its own (`pty`) and more descriptors (`fds`); see [Starting programs](03-language-tour.md#starting-programs) |
 | `process_wait(p, ms)` | its exit code once it has ended, or `none` when `ms` have passed first |
 | `process_stop(p, force)` | ask it to end, or with `true` end it |
@@ -283,10 +286,10 @@ them.
 | `process_nice(pid[, nice])` | how much a process gives way to others, -20 to 19; with `nice`, change it (not on Windows) |
 | `process_limit(name[, now, most])` | how much of something (`"open_files"`, `"memory"`, ...) this program may have: `[now, most]`; with both, change it (not on Windows) |
 | `process_confine()` | from now on this program can only use what it has open (not on Windows) |
-| `fork()` | make a copy of this program, which goes on from here as well: 0 in the copy, and the number of the copy in the one that called it (not on Windows; [`std/workers`](std/workers.md) is easier) |
+| `fork()`, `fork(keep)` | make a copy of this program, which goes on from here as well: 0 in the copy, and the number of the copy in the one that called it, which `process_wait`, `process_event` and `process_stop` take (for the last 256 that ended; nobody has to wait for one); with a list of handles, the copy has only these of the sockets and pipes that are open; on Windows it takes as long as [starting a program](08-windows.md) ([`std/workers`](std/workers.md) is easier) |
 | `signal_action(name[, how])` | what happens when a signal comes, `"default"`, `"ignore"` or `"count"`; with `how`, change it |
 | `signals_seen()` | the names of the counted signals that came since the last call |
-| `interrupted()` | how many times the program has been asked to stop (Ctrl-C, SIGTERM); from the first call on, those are counted instead of ending it |
+| `interrupted()` | how many times the program has been asked to stop (Ctrl-C, SIGTERM; on Windows also when its console is closed or the user logs off, and then it has five seconds); from the first call on, those are counted instead of ending it |
 | `terminal_group([group])` | the process group that has the terminal, or `none`; with `group`, give it to that one |
 | `user_ids()` | who the program runs as: a dict with `uid`, `gid` and `groups` (not on Windows) |
 | `getpid()` | the number of this process |
@@ -301,7 +304,7 @@ them.
 | `stdin_read_key()` | the next byte that a key has sent, or `false` if none was pressed. It does not wait |
 | `terminal_size(t)` | `[rows, columns]` of the terminal behind stdin (0), stdout (1) or stderr (2), or `none` when it is no terminal |
 | `terminal_settings(t)`, `terminal_settings(t, changes)` | how it treats keys and output, as the system has it (Unix) |
-| `pty_spawn(argv)`, `pty_read(p)`, `pty_write(p, text)`, `pty_resize(p, rows, columns)`, `pty_close(p)` | a program in a terminal of its own, as in a terminal window (not on Windows; [more](03-language-tour.md#starting-programs)) |
+| `pty_spawn(argv)`, `pty_read(p)`, `pty_write(p, text)`, `pty_resize(p, rows, columns)`, `pty_close(p)` | a program in a terminal of its own, as in a terminal window ([more](03-language-tour.md#starting-programs)) |
 
 `examples/games/` has games that use the first two.
 
@@ -309,13 +312,13 @@ them.
 
 | | |
 | --- | --- |
-| `tcp_listen(host, port)` | a listening TCP socket at an IPv4 or IPv6 address, with the port 0 at one that is free; with the host `"unix:<path>"`, one that is a file on this machine |
+| `tcp_listen(host, port)` | a listening TCP socket at an IPv4 or IPv6 address, with the port 0 at one that is free; with the host `"unix:<path>"`, one that is a file on this machine; with `"fd:3"`, the one that whoever started this program has [handed to it](09-http-server.md#sockets-that-somebody-hands-over) (not on Windows) |
 | `tcp_accept(listener)` | the next connection to it |
-| `tcp_connect(host, port)`, `tcp_connect(host, port, ms)` | a connection to somewhere else; with `ms`, an error when nobody has answered by then |
-| `tcp_pair()` | two sockets that are connected with each other, for a program that forks. Not on Windows |
+| `tcp_connect(host, port)`, `tcp_connect(host, port, ms)` | a connection to somewhere else; with `ms`, an error when nobody has answered by then. `"fd:3"` is a connection that was handed to this program |
+| `tcp_pair()` | two sockets that are connected with each other, for a program that forks. Not through C on Windows |
 | `tcp_read(h, max)` | up to `max` bytes as a byte list; empty once the other side has closed |
 | `tcp_write(h, data)` / `tcp_write(h, data, offset)` | send a string, a byte list or a list of bytes (from `offset` on); returns the number of bytes sent |
-| `tcp_close(h)` | close a socket |
+| `tcp_close(h)` | close a socket. The number `h` is not given to another one later, so handles can be large: keep what belongs to connections in a dict and not in a list |
 | `tcp_peer(h)` | the other end's address, as `"203.0.113.9:53012"` |
 | `tcp_local(h)` | the address of this end, also of a listening socket |
 | `tcp_peer_user(h)` | who is at the other end of a local socket: a dict with `pid`, `uid` and `gid`; `none` for one over a network |
@@ -355,7 +358,7 @@ They work in programs run by `omg` or built to machine code, on Linux and Window
 ## Libraries written in C
 
 [`std/ffi`](std/ffi.md) makes this comfortable. It works on Windows, Linux and macOS, but not in
-JavaScript, and on Linux not on the interpreter (`omg --vm`).
+JavaScript, and on Linux not on the interpreter (`omg --vm`): there it is a `SystemError.Unsupported`.
 
 | | |
 | --- | --- |
@@ -375,8 +378,22 @@ JavaScript, and on Linux not on the interpreter (`omg --vm`).
 | | |
 | --- | --- |
 | `type_of(v)` | what kind of value `v` is, as an int: `0` none, `1` bool, `2` int, `3` float, `4` string, `5` list, `6` dict, `7` proc |
+| `same(a, b)` | are they one and the same list, dict, object or proc? `==` compares what is in them. Texts, numbers, Bools and `none` are the same when they are of one kind and equal |
 | `call_builtin(name, args)` | call a built-in function by its name |
 | `executable_path()` | the path of the `omg`, or of the built program, that is running; `false` in a browser |
+
+The rest are not for programs. The compiler and the standard library use them, and they may
+change with any version ([decision 76](adr/0076-tasks.md)):
+
+| | |
+| --- | --- |
+| `co_make(work)` | a coroutine: `work` on a stack of its own, not begun yet |
+| `co_run(co, value)` | begins it or lets it go on until it rests, and gives `true` while it is not over |
+| `co_fail(co, error)` | lets it go on with an error |
+| `co_value(co)`, `co_value(co, more)` | what it gave when it rested or ended; if it ended with an error, raises that, with `more` behind its text |
+| `co_rest(value)`, `co_wait(value)` | stand still until the next `co_run`, in a generator and in a task |
+| `co_ready(ms)` | waits until tasks can go on that wait for connections and the like, and gives what they were made with |
+| `error_taken(error)` | stands at the start of every `except` that a program writes |
 
 Every program also has three names that it did not make:
 
