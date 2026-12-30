@@ -1,0 +1,385 @@
+;;;omg
+
+# tools/code/editor/unicode.omg
+#
+# Letters that look like others, and those that nobody sees (editor.unicodeHighlight): an "a" of another alphabet in a name, a quote that is none.
+# They get a frame, and their hover says what they are. The rules and tables are those of VS Code: see share/unicode/README.md.
+#
+#     alloc how := unicode.rules({ambiguous: true, invisible: true, basic: false, allowed: ["ß"], locales: ["de"]})
+#     unicode.in_line(bytes, how)      [[from, to, character, reason], ...], reasons AMBIGUOUS, INVISIBLE, OTHER
+#
+# A letter that stands in a word of its own alphabet is not marked: only "p" from Cyrillic between Latin letters is strange.
+
+import "std/json" as json
+import "std/str" as str
+import "../../lib/shared.omg" as shared
+import "../../lib/utf8.omg" as utf8
+import "../../draw/canvas.omg" as canvas
+import "../../ui/core.omg" as core
+import "../../ui/theme.omg" as theme
+import "../base/uri.omg" as uris
+import "../base/util.omg" as util
+import "../work/look.omg" as look
+import "../work/prose.omg" as prose
+import "../work/tool.omg" as tool
+import "sense.omg" as sense
+
+alloc MOST := 1000                     # so many are marked; with more there is a line above the text that says so
+alloc AMBIGUOUS := 1
+alloc INVISIBLE := 2
+alloc OTHER := 4
+
+alloc tables := {}                     # "_common", "_default", languages -> [character, what it looks like, ...]; "invisible" -> [character, ...]
+alloc read := false
+proc know(): Dict {
+    if read { return tables }
+    read := true
+    for d in shared.folders("share", "tools/code/share", "omg/code") {
+        if not file_exists(d + "/unicode/lookalikes.json") { continue }
+        try {
+            tables := json.parse(read_file(d + "/unicode/lookalikes.json"))
+            break
+        } except e { continue }                  # a damaged file: nothing is marked
+    }
+    return tables
+}
+# Letters that are common in all of these languages are not strange: character -> what it looks like
+proc alike(locales: [String]): Dict {
+    alloc t := know()
+    alloc out := {}
+    alloc own := none
+    for l in locales {
+        if l[:1] == "_" or l == "invisible" or not has_key(t, l) { continue }
+        alloc here := {}
+        for i in 0..length(t[l]) // 2 { if own == none or has_key(own, t[l][i * 2]) { here[t[l][i * 2]] := t[l][i * 2 + 1] } }
+        own := here
+    }
+    for name in own == none ? ["_common", "_default"] : ["_common"] {
+        alloc list := t[name] ?? []
+        for i2 in 0..length(list) // 2 { out[list[i2 * 2]] := list[i2 * 2 + 1] }
+    }
+    if own != none { for c, other in own { out[c] := other } }
+    return out
+}
+# The names of the tables for a language of the system, as "de_DE.UTF-8" or "zh-CN"
+proc table_of(locale: String): String {
+    alloc l := ""
+    for c in locale {
+        if c in [".", "@"] { break }
+        l += c == "_" ? "-" : str.lower(c)
+    }
+    if l[:2] == "zh" { return l in ["zh-tw", "zh-hk", "zh-mo"] or l[:7] == "zh-hant" ? "zh-hant" : "zh-hans" }
+    return l == "pt-br" ? "pt-BR" : l[:2]
+}
+
+alloc kept := {}
+# {basic: true marks all that is not ASCII, ambiguous, invisible, allowed: [characters], locales: [names]}
+proc rules(how: Dict): Dict {
+    alloc key := json.stringify([how.basic, how.ambiguous, how.invisible, how.allowed, how.locales])
+    if has_key(kept, key) { return kept[key] }
+    alloc alike_to := alike(how.locales)
+    alloc low := bytes_repeat(0, 65536)          # what a character is, whether it is looked for or not
+    alloc high := {}
+    for c, _ in alike_to { if int(c) < 65536 { low[int(c)] := AMBIGUOUS } else { high[c] := AMBIGUOUS } }
+    for c2 in know()["invisible"] ?? [] { if c2 != 32 and c2 != 9 and c2 != 10 { if c2 < 65536 { low[c2] := low[c2] | INVISIBLE } else { high[c2] := (high[c2] ?? 0) | INVISIBLE } } }
+    alloc free := {}
+    for s in how.allowed { if s != "" { free[utf8.cps(s)[0]] := true } }
+    alloc out := {low: low, high: high, alike: alike_to, free: free, basic: how.basic, looked_for: (how.ambiguous ? AMBIGUOUS : 0) | (how.invisible ? INVISIBLE : 0)}
+    if length(kept) > 20 { kept := {} }
+    kept[key] := out
+    return out
+}
+proc kind_of(how: Dict, c: Int): Int { return c < 65536 ? how.low[c] : how.high[c] ?? 0 }
+proc is_basic(c: Int): Bool { return c >= 32 and c < 127 or c == 9 or c == 10 or c == 13 }
+
+# The first byte that is not of plain ASCII, or `to`
+proc strange(b: Bytes, from: Int, to: Int): Int {
+    alloc i := from
+    loop i < to {
+        alloc c := b[i]
+        if c > 126 or c < 32 and c != 9 and c != 10 and c != 13 { return i }
+        i += 1
+    }
+    return to
+}
+proc letter_at(b: Bytes, i: Int, n: Int): [Int] {
+    alloc c := b[i]
+    if c < 0x80 { return [c, i + 1] }
+    if c < 0xE0 and i + 1 < n { return [(c & 0x1F) << 6 | b[i + 1] & 0x3F, i + 2] }
+    if c < 0xF0 and i + 2 < n { return [(c & 0x0F) << 12 | (b[i + 1] & 0x3F) << 6 | b[i + 2] & 0x3F, i + 3] }
+    if i + 3 < n { return [(c & 7) << 18 | (b[i + 1] & 0x3F) << 12 | (b[i + 2] & 0x3F) << 6 | b[i + 3] & 0x3F, i + 4] }
+    return [c, n]
+}
+
+# What is looked for in a line: [[from, to, character, reason], ...]
+proc in_line(b: Bytes, how: Dict): [[Int]] {
+    alloc out := []
+    alloc n := length(b)
+    alloc i := strange(b, 0, n)
+    alloc words := none
+    alloc w := 0
+    loop i < n {
+        alloc [c, end] := letter_at(b, i, n)
+        if how.basic {
+            if not has_key(how.free, c) { append(out, [i, end, c, OTHER]) }
+        } else {
+            alloc kind := kind_of(how, c) & how.looked_for
+            if kind != 0 and not has_key(how.free, c) {
+                if words == none { words := words_of(b) }
+                loop w < length(words) and words[w][1] < i { w += 1 }
+                if not (w < length(words) and words[w][0] <= i and words[w][1] > i and is_at_home(b, words[w], how)) { append(out, [i, end, c, (kind & INVISIBLE) != 0 ? INVISIBLE : AMBIGUOUS]) }
+            }
+        }
+        i := strange(b, end, n)
+    }
+    return out
+}
+# Does a word have no letter of ASCII, and one that cannot be taken for another?
+proc is_at_home(b: Bytes, word: [Int], how: Dict): Bool {
+    alloc i := word[0]
+    alloc own := false
+    loop i < word[1] {
+        alloc [c, end] := letter_at(b, i, word[1])
+        if is_basic(c) { return false }
+        if kind_of(how, c) == 0 { own := true }
+        i := end
+    }
+    return own
+}
+proc is_digit(c: Int): Bool { return c >= 48 and c <= 57 }
+proc is_plain(c: Int): Bool { return c >= 48 and c <= 57 or c >= 65 and c <= 90 or c >= 97 and c <= 122 or c == 95 }
+proc is_sign(c: Int): Bool {
+    if c < 128 { return c <= 32 and (c == 32 or c >= 9 and c <= 13) or c > 32 and c != 127 and not is_plain(c) }
+    return c == 0xA0 or c == 0x1680 or c >= 0x2000 and c <= 0x200A or c == 0x2028 or c == 0x2029 or c == 0x202F or c == 0x205F or c == 0x3000 or c == 0xFEFF
+}
+# The words of a line as VS Code has them for any language: numbers with a point, and what stands between signs and blanks
+proc words_of(b: Bytes): [[Int]] {
+    alloc out := []
+    alloc n := length(b)
+    alloc i := 0
+    loop i < n {
+        # -12.5e3
+        alloc k := b[i] == 45 ? i + 1 : i
+        loop k < n and is_digit(b[k]) { k += 1 }
+        if k + 1 < n and b[k] == 46 and is_digit(b[k + 1]) {
+            k += 2
+            loop k < n and is_plain(b[k]) { k += 1 }
+            append(out, [i, k])
+            i := k
+            continue
+        }
+        alloc from := i
+        alloc end := i
+        loop i < n {
+            alloc [c, next] := b[i] < 128 ? [b[i], i + 1] : letter_at(b, i, n)
+            end := next
+            if is_sign(c) { break }
+            i := next
+        }
+        if i > from { append(out, [from, i]) } else { i := end }
+    }
+    return out
+}
+
+# --- in an editor -------------------------------------------------------------------------------------------------------------------------
+
+proc hex(c: Int): String {
+    alloc s := ""
+    loop c > 0 or length(s) < 4 {
+        s := "0123456789abcdef"[c & 15] + s
+        c := c >> 4
+    }
+    return "U+" + s
+}
+proc name_of(c: Int, how: Dict): String {
+    if (kind_of(how, c) & INVISIBLE) != 0 or c == 32 { return f"`{hex(c)}`" }
+    return f"`{hex(c)}` \"{c == 96 ? "`` ` ``" : "`" + utf8.char(c) + "`"}\""
+}
+
+class Unicode {
+    alloc timer := 0
+    alloc closed := false              # the line above the text has been closed
+    alloc banner := none
+    alloc how := none                  # rules(), or none when nothing is looked for
+    alloc at := 0                      # which line is looked at next,
+    alloc list := []                   # what has been found before it,
+    alloc counts := {}                 # and how many of each reason
+    alloc version := -1
+    alloc marked := false
+    proc init(wb, e) {
+        self.wb := wb
+        self.e := e
+        e.on_change.on(proc(_) { self.later(250) })
+        e.on_model.on(proc(_) {
+            self.closed := false
+            self.marked := false
+            self.banner := none
+            self.again()
+        })
+        e.on_options.on(proc(_) { self.again() })
+        alloc trust := wb["trust"] ?? none
+        if trust != none and has_key(trust, "on_change") { trust.on_change.on(proc(_) { if e.win != none { self.again() } }) }
+        self.again()
+    }
+    proc later(ms: Int) {
+        if self.e.win == none { return none }
+        if self.timer != 0 { self.e.win.cancel(self.timer) }
+        self.timer := self.e.win.after(ms, proc() {
+            self.timer := 0
+            if self.e.win != none and self.e.model != none and self.how != none { self.look() }
+            return none
+        })
+        return none
+    }
+    # The settings, or whether the folder is trusted, may be others.
+    proc again() {
+        alloc o := self.e.options
+        alloc trust := self.wb["trust"] ?? none
+        alloc doubt := trust != none and trust.ok == false
+        proc on(v): Bool { return v == "inUntrustedWorkspace" ? doubt : v == true }
+        alloc how := {
+            basic: on(o["unicodeHighlight.nonBasicASCII"]), ambiguous: o["unicodeHighlight.ambiguousCharacters"], invisible: o["unicodeHighlight.invisibleCharacters"],
+            allowed: [c for c, v in o["unicodeHighlight.allowedCharacters"] if v == true],
+            locales: [l == "_os" ? table_of(env_get("LC_ALL") ?? env_get("LC_CTYPE") ?? env_get("LANG") ?? "") : (l == "_vscode" ? "en" : l) for l, v2 in o["unicodeHighlight.allowedLocales"] if v2 == true],
+            comments: on(o["unicodeHighlight.includeComments"]), strings: on(o["unicodeHighlight.includeStrings"]),
+        }
+        if how == self.wish and self.marked { return none }
+        self.wish := how
+        self.how := how.basic or how.ambiguous or how.invisible ? rules(how) : none
+        if self.how == none { return self.show(false) }
+        return self.later(250)
+    }
+    alloc wish := none
+
+    # All lines, some milliseconds at a time.
+    proc look() {
+        alloc m := self.e.model
+        if self.version != m.version {
+            self.version := m.version
+            self.at := 0
+            self.list := []
+            self.counts := {}
+        }
+        alloc end := clock_ms() + 4
+        alloc n := m.line_count()
+        loop self.at < n and length(self.list) <= MOST {
+            if self.at % 64 == 0 and clock_ms() >= end { return self.later(12) }
+            alloc b := m.line(self.at)
+            if strange(b, 0, length(b)) < length(b) {
+                for x in in_line(b, self.how) {
+                    append(self.list, [self.at, *x])
+                    self.counts[x[3]] := (self.counts[x[3]] ?? 0) + 1
+                }
+            }
+            self.at += 1
+        }
+        self.version := -1
+        return self.show(true)
+    }
+    proc show(on: Bool) {
+        alloc e := self.e
+        alloc m := e.model
+        if m == none { return none }
+        alloc many := on and length(self.list) > MOST
+        alloc out := []
+        if on and not many {
+            for [line, from, to, c, reason] in self.list {
+                alloc kind := sense.kind_at(m, line, from)
+                if kind == sense.COMMENT and not self.wish.comments or kind == sense.STRING and not self.wish.strings { continue }
+                append(out, {range: [line, from, line, to], style: "unicode", tip: self.tip(c, reason, kind)})
+            }
+        }
+        if length(out) > 0 or self.marked {
+            self.marked := length(out) > 0
+            e.decorate("unicode", out)
+        }
+        return self.warn(many)
+    }
+    proc tip(c: Int, reason: Int, kind: Int): String {
+        alloc name := name_of(c, self.how)
+        alloc text := f"The character {name} is not a basic ASCII character."
+        if reason == INVISIBLE { text := f"The character {name} is invisible." }
+        if reason == AMBIGUOUS {
+            alloc other := self.how.alike[c]
+            text := f"The character {name} could be confused with the {other < 127 ? "ASCII " : ""}character {name_of(other, self.how)}, which is more common in source code."
+        }
+        alloc args := uris.encode(json.stringify([{code: c, reason: reason, comment: kind == sense.COMMENT, string: kind == sense.STRING}]))
+        return f"{text} [Adjust settings](command:editor.action.unicodeHighlight.showExcludeOptions?{args} \"Configure Unicode Highlight Options\")"
+    }
+
+    # --- the line above the text when there are too many ---
+
+    proc warn(on: Bool) {
+        if self.banner != none {
+            self.banner.remove()
+            self.banner := none
+        }
+        if not on or self.closed { return none }
+        alloc c := self.counts
+        alloc [a, i, o] := [c[AMBIGUOUS] ?? 0, c[INVISIBLE] ?? 0, c[OTHER] ?? 0]
+        alloc which := o >= a and o >= i ? OTHER : (a >= i ? AMBIGUOUS : INVISIBLE)
+        self.banner := self.e.zones.add({above: 0, order: -100, full: true, still: true, height: theme.px(26), widget: Banner(f"This document contains many {WHAT[which][0]} unicode characters  [{WHAT[which][1]}](off)", proc(_) { return self.wb.commands.run(WHAT[which][2], none) }, proc() {
+            self.closed := true
+            return self.warn(false)
+        })})
+        return none
+    }
+}
+alloc WHAT := {}
+WHAT[AMBIGUOUS] := ["ambiguous", "Disable Ambiguous Highlight", "editor.action.unicodeHighlight.disableHighlightingOfAmbiguousCharacters", "unicodeHighlight.ambiguousCharacters", "Disable highlighting of ambiguous characters"]
+WHAT[INVISIBLE] := ["invisible", "Disable Invisible Highlight", "editor.action.unicodeHighlight.disableHighlightingOfInvisibleCharacters", "unicodeHighlight.invisibleCharacters", "Disable highlighting of invisible characters"]
+WHAT[OTHER] := ["non-basic ASCII", "Disable Non ASCII Highlight", "editor.action.unicodeHighlight.disableHighlightingOfNonBasicAsciiCharacters", "unicodeHighlight.nonBasicASCII", "Disable highlighting of non basic ASCII characters"]
+
+# A line over the width of the editor: an icon, a text with a link, and a cross.
+class Banner extends core.Row {
+    alloc covers := true
+    alloc role := "banner"
+    proc init(text: String, on_link: Proc, close: Proc) {
+        alloc words := prose.Prose(text, {color: "banner.foreground", widest: 2000, on_link: on_link})
+        words.grow := 1
+        words.fills := [true, false]
+        super.init([core.set(core.Space(), {width: 26, grow: 0}), words, tool.Tool({icon: "close", tip: "Close Banner", size: 20, text_color: "banner.foreground", run: close})])
+        self.name := text
+    }
+    proc paint() {
+        canvas.fill(self.x, self.y, self.w, self.h, look.over(look.c["banner.background"], look.c["editor.background"]))
+        return look.sign("warning", self.x + theme.px(10), self.y + (self.h - theme.px(16)) // 2, theme.px(16), look.c["banner.iconForeground"])
+    }
+}
+
+alloc all := {}                        # the number of an editor -> its Unicode
+
+proc start(wb) {
+    wb.on_editor.on(proc(e) {
+        for id in dict_keys(all) { if all[id].e.win == none and all[id].e.model == none { dict_delete(all, id) } }
+        all[e.id] := Unicode(wb, e)
+    })
+    proc set(key, value) { return wb.settings.set("editor." + key, value, "user", "") }
+    for _, what in WHAT { wb.commands.add(what[2], {title: "", run: proc(args) { return set(what[3], false) }}) }
+    # What the hover of a letter offers: leave out this one, all of a language, or a whole kind
+    wb.commands.add("editor.action.unicodeHighlight.showExcludeOptions", {title: "", run: proc(args) {
+        alloc a := type_of(args) == 5 and length(args) > 0 ? args[0] : args
+        if type_of(a) != 6 or type_of(a["code"] ?? none) != 2 { return none }
+        alloc c := a.code
+        alloc how := rules({basic: true, ambiguous: true, invisible: true, allowed: [], locales: []})
+        alloc items := []
+        proc more(id, was, name) {
+            alloc v := {**(type_of(was) == 6 ? was : {})}
+            v[name] := true
+            return set(id, v)
+        }
+        if a["reason"] == AMBIGUOUS {
+            for l, _ in know() {
+                if l[:1] == "_" or l == "invisible" or has_key(alike(["en", l]), c) { continue }
+                alloc name := l
+                append(items, {text: f"Allow unicode characters that are more common in the language \"{l}\".", run: proc() { return more("unicodeHighlight.allowedLocales", wb.settings.inspect("editor.unicodeHighlight.allowedLocales")["user"] ?? {}, name) }})
+            }
+        }
+        append(items, {text: (kind_of(how, c) & INVISIBLE) != 0 ? f"Exclude {hex(c)} (invisible character) from being highlighted" : f"Exclude {hex(c)} \"{utf8.char(c)}\" from being highlighted", run: proc() { return more("unicodeHighlight.allowedCharacters", wb.settings.get("editor.unicodeHighlight.allowedCharacters"), utf8.char(c)) }})
+        if a["comment"] == true { append(items, {text: "Disable highlighting of characters in comments", run: proc() { return set("unicodeHighlight.includeComments", false) }}) } elif a["string"] == true { append(items, {text: "Disable highlighting of characters in strings", run: proc() { return set("unicodeHighlight.includeStrings", false) }}) }
+        alloc which := a["reason"] == AMBIGUOUS or a["reason"] == INVISIBLE ? a["reason"] : OTHER
+        append(items, {text: WHAT[which][4], run: proc() { return set(WHAT[which][3], false) }})
+        return wb.quick.pick(items, {hint: "Configure Unicode Highlight Options"}, proc(it) { return it == none ? none : it.run() })
+    }})
+    return none
+}
