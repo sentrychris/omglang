@@ -1,0 +1,418 @@
+;;;omg
+
+# std/smtp.omg: sends mails that `std/mail` writes (SMTP: RFC 5321, 6409, 8314).
+#
+#     # (not run)
+#     import "std/smtp" as smtp
+#
+#     alloc account := {user: "shop@example.org", password: env("MAIL_PASSWORD")}
+#     smtp.send("mail.example.org", {
+#         from: "Ada's shop <shop@example.org>",
+#         to: "bob@example.com",
+#         subject: "Your bill",
+#         text: "Dear Bob,\n\nhere is your bill.\n",
+#         files: [{name: "bill.pdf", data: files.read_bytes("bill.pdf")}],
+#     }, account)
+#
+# The server is the one that takes mails from you: that of your provider, or of your company. It sends them on. For many mails one
+# connection is enough:
+#
+#     # (not run)
+#     alloc s := smtp.connect("mail.example.org", account)
+#     try { for m in mails { s.send(m) } } finally { s.close() }
+#
+# | Option | Usually | What it says |
+# | --- | --- | --- |
+# | `port` | by `secure` | 465, 587 or 25 for the three ways of `secure` |
+# | `secure` | by `port` | `"tls"`: encrypted from the beginning, usual for port 465 and when neither is given. `"starttls"`: encrypted after a first word, usual for all other ports; a server that cannot do it is an error. `"none"`: not encrypted, for a server in the same computer |
+# | `user`, `password` | `none` | who you are. They are only sent encrypted, or to a server in the same computer |
+# | `token` | `none` | in place of the password: a token of OAuth 2.0, as Google and Microsoft want it (XOAUTH2) |
+# | `ca`, `trust` | `none` | which certificates are believed, as in `std/tls` |
+# | `timeout_ms`, `deadline` | 30000, `none` | as in `std/net`. When a mail was handed over the server may take 10 minutes to say yes, because it looks for viruses first and a second try would send the mail twice |
+# | `name` | `"[127.0.0.1]"` | what this computer calls itself. Some servers without a password want a real name |
+# | `trace` | `none` | a proc that gets each line that is said, `"> ..."` from here and `"< ..."` from there, without the password |
+#
+# What goes wrong is one of these, or a `NetError` of the connection:
+#
+# | Error | What it means | What to do |
+# | --- | --- | --- |
+# | `MailError.Login` | the server does not take this name with this password, or wants one and got none | ask for another one |
+# | `MailError.Refused` | it does not take this mail, or one of its people, and will not later. Nobody got it | tell who wrote it |
+# | `MailError.Later` | it does not take it now: too many mails, a full disk. Nobody got it | try again, in a quarter of an hour |
+# | `MailError.Unsure` | the connection broke after the mail was handed over and before the server said yes | nobody knows whether it was sent. A second try may send it twice; it has the same `id` if you set one |
+# | `MailError.Server` | it cannot do what is needed, as encryption, or says what makes no sense | look at `host`, `port` and `secure` |
+#
+# `except e: MailError` catches all five. JavaScript has no connections: `start` works there with an object of your own.
+
+import "dict.omg" as dict
+import "mail.omg" as mails
+import "mail/read.omg" as read
+import "mail/write.omg" as write
+import "net.omg" as net
+import "str.omg" as str
+import "tls.omg" as tls
+
+alloc _USUAL := {port: none, secure: none, user: none, password: none, token: none, ca: none, trust: none, timeout_ms: 30000, deadline: none, name: "[127.0.0.1]", trace: none}
+alloc _HERE := ["localhost", "127.0.0.1", "::1", "[::1]"]
+alloc _LAST_ANSWER := 600000
+
+proc _is_here(host: String): Bool { return str.to_lower(host) in _HERE or host[:5] == "unix:" }
+
+# The options, looked at before anybody is called.
+proc _checked(host: String, options: Dict): Dict {
+    alloc o := dict.options(options, _USUAL, "smtp")
+    if o.secure == none { o.secure := o.port == none or o.port == 465 ? "tls" : "starttls" }
+    if not o.secure in ["tls", "starttls", "none"] { raise("ValueError", f"smtp: 'secure' is \"tls\", \"starttls\" or \"none\", not {write.shown(f"{o.secure}")}") }
+    if o.port == none { o.port := o.secure == "tls" ? 465 : (o.secure == "starttls" ? 587 : 25) }
+    if type_of(o.name) != 4 or o.name == "" or not write.is_ascii(o.name) or str_find(o.name, " ") >= 0 { raise("ValueError", "smtp: 'name' is the name of a computer") }
+    for key in ["user", "password", "token"] { if o[key] != none and type_of(o[key]) != 4 { raise("TypeError", f"smtp: '{key}' is a text") } }
+    if o.password != none and o.token != none { raise("ValueError", "smtp: a password or a token, not both") }
+    if (o.user != none) != (o.password != none or o.token != none) { raise("ValueError", "smtp: 'user' needs 'password' or 'token', and they need 'user'") }
+    for key in ["user", "password", "token"] { if o[key] != none and str_find(o[key], "\0") >= 0 { raise("ValueError", f"smtp: there is a byte 0 in '{key}'") } }
+    if o.user != none and o.secure == "none" and not _is_here(host) { raise("ValueError", "smtp: a password is only sent encrypted: 'secure' has to be \"tls\" or \"starttls\"") }
+    return o
+}
+
+proc _tls_options(o: Dict): Dict {
+    alloc out := {timeout_ms: o.timeout_ms, deadline: o.deadline}
+    for key in ["ca", "trust"] { if o[key] != none { out[key] := o[key] } }
+    return out
+}
+
+# Sends one mail and closes the connection again. The options are those above, and those of `Session.send`.
+proc send(host: String, mail: Dict, options: Dict := {}): Dict {
+    alloc own := {}
+    alloc others := {}
+    for key, value in options { if key in ["bounces", "partly"] { own[key] := value } else { others[key] := value } }
+    # what is wrong with the mail is said before anybody is called
+    _people(mail)
+    alloc s := connect(host, others)
+    try { return s.send(mail, own) } finally { s.close() }
+}
+
+# A connection to a server that is ready for mails: encrypted, and with the password said.
+proc connect(host: String, options: Dict := {}): Session {
+    alloc o := _checked(host, options)
+    alloc c := o.secure == "tls" ? tls.connect(host, o.port, _tls_options(o)) : net.connect(host, o.port, {timeout_ms: o.timeout_ms, deadline: o.deadline})
+    alloc done := false
+    try {
+        alloc s := Session(c, host, o)
+        done := true
+        return s
+    } finally { if not done { c.close() } }
+}
+
+# The same on a connection that is there already: one that goes through something else, or one of a test. It needs `read(most)`,
+# `write(data)` and `close()`. With `secure: "tls"` it has to be encrypted already.
+proc start(connection, host: String, options: Dict := {}): Session { return Session(connection, host, _checked(host, options)) }
+
+# A connection to a server for mails. `connect` and `start` make it. It sends one mail at a time: tasks that send beside each other
+# need a connection each.
+#
+# `can` says what the server knows: `{SIZE: ["52428800"], PIPELINING: [], ...}`.
+class Session {
+    alloc can: Dict := {}
+
+    proc init(connection, host: String, options: Dict) {
+        alloc o := options
+        self.host := host
+        self._c := connection
+        self._trace := o.trace
+        self._name := o.name
+        self._b := to_bytes([])
+        self._from := 0
+        # Is everything answered that was said? When a connection breaks in the middle, an answer that comes late would be read as that
+        # to the next mail.
+        self._settled := false
+        self._open := true
+        self._expect(self._answer(), 220)
+        self._hello()
+        if o.secure == "starttls" {
+            if not has_key(self.can, "STARTTLS") { raise("MailError.Server", f"{host}, port {o.port} offers no encryption. If port 465 does: secure: \"tls\"") }
+            self._say("STARTTLS")
+            self._expect(self._answer(), 220)
+            # What came before the encryption was said by nobody knows whom.
+            if self._from < length(self._b) { raise("MailError.Server", f"{host} said something between STARTTLS and the encryption") }
+            self._c := tls.start(self._c, host, _tls_options(o))
+            self._hello()
+        }
+        if o.user != none { self._login(o.user, o.password, o.token) }
+        self._settled := true
+    }
+
+    # --- one line and its answer
+
+    proc _note(text: String) { if self._trace != none { self._trace(text) } }
+
+    proc _say(line: String, instead: String := "") {
+        self._note("> " + (instead == "" ? line : instead))
+        self._c.write(line + "\r\n")
+    }
+
+    # The next line, without its end.
+    proc _line(): String {
+        loop true {
+            alloc i := bytes_find(self._b, "\n", self._from)
+            if i >= 0 {
+                alloc to := i > self._from and self._b[i - 1] == 13 ? i - 1 : i
+                alloc text := read.plain(self._b[self._from:to])
+                self._from := i + 1
+                return text
+            }
+            if length(self._b) - self._from > 65536 { self._no_sense() }
+            alloc piece := self._c.read(65536)
+            if length(piece) == 0 { raise("NetError.Closed", f"{self.host}: the server has ended the connection") }
+            self._b := self._b[self._from:] + piece
+            self._from := 0
+        }
+    }
+
+    proc _no_sense() { raise("MailError.Server", f"{self.host} does not talk like a server for mails") }
+
+    # {code, lines}: "250-first", "250-second", "250 last".
+    proc _answer(): Dict {
+        alloc lines := []
+        loop true {
+            alloc t := self._line()
+            self._note("< " + t)
+            alloc code := length(t) >= 3 ? read.number_of(t[:3]) : none
+            if code == none or code < 200 or code > 599 or length(t) > 3 and t[3] != " " and t[3] != "-" or length(lines) > 1000 { self._no_sense() }
+            append(lines, write.one_line(t[4:]))
+            if length(t) == 3 or t[3] == " " { return {code: code, lines: lines} }
+        }
+    }
+
+    proc _expect(a: Dict, code: Int) { if a.code != code { _refuse(self.host, a) } }
+
+    proc _hello() {
+        self._say("EHLO " + self._name)
+        alloc a := self._answer()
+        if a.code >= 500 {
+            # a very old server
+            self._say("HELO " + self._name)
+            a := self._answer()
+            self._expect(a, 250)
+            self.can := {}
+            return none
+        }
+        self._expect(a, 250)
+        self.can := {}
+        for t in a.lines[1:] {
+            alloc words := [w for w in str.split(str.to_upper(t), " ") if w != ""]
+            if length(words) > 0 and words[0][0] != "_" { self.can[words[0]] := words[1:] }
+        }
+        return none
+    }
+
+    proc _login(user: String, password: String?, token: String?) {
+        alloc ways: [String] := self.can["AUTH"] ?? []
+        alloc a := {code: 0, lines: []}
+        if token != none {
+            if not "XOAUTH2" in ways { self._no_way(ways, "takes no token (XOAUTH2)") }
+            self._say("AUTH XOAUTH2 " + _sixty(f"user={user}\x01auth=Bearer {token}\x01\x01"), "AUTH XOAUTH2 (the name and the token)")
+            a := self._answer()
+            # it says why in an answer of its own, and wants an empty line for it
+            if a.code == 334 {
+                self._say("")
+                a := self._answer()
+            }
+        } elif "PLAIN" in ways {
+            self._say("AUTH PLAIN " + _sixty(f"\0{user}\0{password}"), "AUTH PLAIN (the name and the password)")
+            a := self._answer()
+        } elif "LOGIN" in ways {
+            self._say("AUTH LOGIN")
+            a := self._answer()
+            for x in [user, password] {
+                if a.code != 334 { break }
+                self._say(_sixty(x), "(the name or the password)")
+                a := self._answer()
+            }
+        } else { self._no_way(ways, "knows no way to say a password that is known here") }
+        if a.code == 235 { return none }
+        # 454 and 421: something is broken there, and the password can be right
+        if a.code < 500 { _refuse(self.host, a) }
+        raise("MailError.Login", f"{self.host}: {_words(a)}")
+    }
+    proc _no_way(ways: [String], why: String) { raise("MailError.Server", f"{self.host} {why} (it has {length(ways) == 0 ? "none" : list_join(ways, ", ")})") }
+
+    # --- mails
+
+    # Hands over a mail, a dict as `std/mail` has it, to all in `to`, `cc` and `bcc`.
+    #
+    # | Option | Usually | What it says |
+    # | --- | --- | --- |
+    # | `bounces` | the address in `from` | the address to which servers write when the mail cannot be delivered; `""` for nowhere |
+    # | `partly` | `false` | what happens when the server refuses some of the people. Usually nobody gets the mail then, so that it can be put right and sent once. With `true` the others get it |
+    #
+    # The answer is `{id, said, refused}`: the id of the mail, what the server said, which is often the name that the mail has in its log,
+    # and `{address: why}` for whom it refused.
+    proc send(mail: Dict, options: Dict := {}): Dict {
+        alloc to := _people(mail)
+        alloc text := mails.stringify(mail)
+        alloc from := write.people(mail.from, "smtp.send")[0].address
+        return {id: read.inside(read.header(read.head_of(to_bytes(text), 0, length(text))[0], "Message-ID")), **self.send_bytes(from, to, text, options)}
+    }
+
+    # The same for a mail that is written already: one that is sent on, or that another program has signed. `from` and `to` are only
+    # addresses, and what the mail itself says about them does not count. The answer is `{said, refused}`.
+    proc send_bytes(from: String, to: [String], data: List | String, options: Dict := {}): Dict {
+        alloc o := dict.options(options, {bounces: from, partly: false}, "smtp.send")
+        alloc sender := o.bounces == "" ? "" : write.plain_address(o.bounces, "smtp.send")
+        alloc seen := {}
+        for x in to { seen[write.plain_address(x, "smtp.send")] := true }
+        alloc people := dict_keys(seen)
+        if length(people) == 0 { raise("ValueError", "smtp.send: nobody is named who should get it") }
+        alloc b := _ready(to_bytes(data))
+        if not self._open { raise("NetError.Closed", f"{self.host}: the connection is closed") }
+        if not self._settled { raise("NetError.Closed", f"{self.host}: the connection broke with the mail before. A new one is needed") }
+        alloc more := has_key(self.can, "8BITMIME") and _is_wide(b) ? " BODY=8BITMIME" : ""
+        if has_key(self.can, "SIZE") {
+            alloc most := length(self.can.SIZE) == 0 ? 0 : read.number_of(self.can.SIZE[0]) ?? 0
+            if most > 0 and length(b) > most { raise("MailError.Refused", f"{self.host} takes mails of at most {most} bytes, and this one has {length(b)}") }
+            more += f" SIZE={length(b)}"
+        }
+        alloc refused := {}
+        alloc worst := {code: 0, lines: []}
+        # with PIPELINING many lines go at once, or a mail to 100 people takes 100 times the way there and back
+        alloc at_once := has_key(self.can, "PIPELINING") ? 100 : 1
+        alloc lines := [f"MAIL FROM:<{sender}>{more}", *[f"RCPT TO:<{x}>" for x in people]]
+        alloc at := 0
+        alloc no := none
+        self._settled := false
+        loop at < length(lines) and no == none {
+            alloc some := lines[at:at + at_once]
+            for line in some { self._note("> " + line) }
+            self._c.write(list_join(some, "\r\n") + "\r\n")
+            for i in 0..length(some) {
+                alloc a := self._answer()
+                # it closes the connection now, and nothing more comes
+                if a.code == 421 { _refuse(self.host, a) }
+                if a.code != 250 and a.code != 251 {
+                    if at + i == 0 { no := a } elif no == none {
+                        refused[people[at + i - 1]] := f"{a.code} {_words(a)}"
+                        # one that it will never take counts more than one to try later
+                        if a.code > worst.code { worst := a }
+                    }
+                }
+            }
+            at += length(some)
+        }
+        if no != none { self._give_up(no, _words(no)) }
+        if length(refused) > 0 and (not o.partly or length(refused) == length(people)) { self._give_up(worst, list_join([f"{x}: {why}" for x, why in refused], "; ")) }
+        self._say("DATA")
+        alloc a := self._answer()
+        if a.code != 354 { self._give_up(a, _words(a)) }
+        self._note(f"> ({length(b)} bytes)")
+        alloc wait := none
+        try {
+            self._c.write(_with_dots(b))
+            wait := self._c["timeout_ms"] ?? none
+            if type_of(wait) == 2 and wait < _LAST_ANSWER { self._c.timeout_ms := _LAST_ANSWER }
+            a := self._answer()
+        } except e {
+            raise("MailError.Unsure", f"{self.host}: nobody knows whether the mail was sent: {e}")
+        }
+        if type_of(wait) == 2 { self._c.timeout_ms := wait }
+        self._settled := a.code != 421
+        if a.code != 250 { _refuse(self.host, a) }
+        return {said: _words(a), refused: refused}
+    }
+
+    # Forget the mail that was begun, and say why.
+    proc _give_up(a: Dict, why: String) {
+        if a.code != 421 {
+            try {
+                self._say("RSET")
+                self._settled := self._answer().code == 250
+            } except _ { }
+        }
+        _refuse(self.host, a, why)
+    }
+
+    # Says good-bye. Closing twice is fine.
+    proc close() {
+        if not self._open { return none }
+        self._open := false
+        if not self._settled { return self._c.close() }
+        try {
+            if type_of(self._c["timeout_ms"] ?? none) == 2 { self._c.timeout_ms := 3000 }
+            self._say("QUIT")
+            self._answer()
+        } except _ { } finally { self._c.close() }
+        return none
+    }
+}
+
+# --- Small things ---------------------------------------------------------------------------------
+
+proc _sixty(text: String): String { return bytes_to_string(write.base64(string_bytes(text), false)) }
+
+proc _people(mail: Dict): [String] {
+    alloc out := mails.recipients(mail)
+    if length(out) == 0 { raise("ValueError", "smtp.send: nobody is named in 'to', 'cc' or 'bcc'") }
+    return out
+}
+
+# The error that an answer is.
+proc _refuse(host: String, a: Dict, why: String := "") {
+    if why == "" { why := _words(a) }
+    if a.code < 400 { raise("MailError.Server", f"{host} gave an answer that does not fit: {a.code} {why}") }
+    raise(a.code < 500 ? "MailError.Later" : (a.code == 530 ? "MailError.Login" : "MailError.Refused"), f"{host}: {why}")
+}
+
+# What the server says about it.
+proc _words(a: Dict): String {
+    alloc out := list_join([t for t in a.lines if t != ""], " ")
+    return out == "" ? f"it says {a.code}" : (length(out) > 1000 ? out[:1000] + "..." : out)
+}
+
+# Is there a byte above 127?
+proc _is_wide(b: Bytes): Bool {
+    for c in b { if c > 127 { return true } }
+    return false
+}
+
+# With CR LF at the end of each line, also of the last. A single CR or LF is read as the end of a line by some servers and not by others, and with
+# that a second mail could be hidden in the first.
+proc _ready(b: Bytes): Bytes {
+    alloc n: Int := length(b)
+    alloc odd: Int := 0
+    for i in 0..n { if b[i] == 10 and (i == 0 or b[i - 1] != 13) or b[i] == 13 and (i + 1 == n or b[i + 1] != 10) { odd += 1 } }
+    alloc last := n == 0 or b[n - 1] != 10 and b[n - 1] != 13 ? "\r\n" : ""
+    if odd == 0 { return last == "" ? b : b + string_bytes(last) }
+    alloc out: Bytes := bytes_repeat(0, n + odd)
+    alloc o: Int := 0
+    for i in 0..n {
+        alloc c := b[i]
+        if c == 10 and (i == 0 or b[i - 1] != 13) {
+            out[o] := 13
+            o += 1
+        }
+        out[o] := c
+        o += 1
+        if c == 13 and (i + 1 == n or b[i + 1] != 10) {
+            out[o] := 10
+            o += 1
+        }
+    }
+    return last == "" ? out : out + string_bytes(last)
+}
+
+# A line that begins with a dot gets another one, and a single dot ends the mail.
+proc _with_dots(b: Bytes): Bytes {
+    alloc n: Int := length(b)
+    alloc more: Int := 0
+    for i in 0..n { if b[i] == 46 and (i == 0 or b[i - 1] == 10) { more += 1 } }
+    if more == 0 { return b + string_bytes(".\r\n") }
+    alloc out: Bytes := bytes_repeat(0, n + more)
+    alloc o: Int := 0
+    for i in 0..n {
+        if b[i] == 46 and (i == 0 or b[i - 1] == 10) {
+            out[o] := 46
+            o += 1
+        }
+        out[o] := b[i]
+        o += 1
+    }
+    return out + string_bytes(".\r\n")
+}

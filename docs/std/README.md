@@ -93,6 +93,7 @@ this kind. In the pages a module has the name of its file: `str.trim` is `trim` 
 | [`std/http`](http.md) | A web server: pages, files and services for other programs. |
 | [`std/websocket`](websocket.md) | Connections over which both sides send messages at any time, as web pages have them (WebSockets, RFC 6455). |
 | [`std/mail`](mail.md) | Mails, written and read (RFC 5322 and MIME). |
+| [`std/smtp`](smtp.md) | Sends mails that `std/mail` writes (SMTP: RFC 5321, 6409, 8314). |
 | [`std/tls`](tls.md) | Connections that nobody on the way can read or change (TLS 1.3 and 1.2). |
 | [`std/net`](net.md) | Connections to other programs, on this computer and on others (TCP). |
 | [`std/url`](url.md) | Addresses of the web, taken apart and put together. |

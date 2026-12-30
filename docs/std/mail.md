@@ -70,7 +70,7 @@ What this module does not do: sign or encrypt mails, or write to people whose ad
 ## stringify
 
 ```omg
-mail.stringify(m: Dict, options := {}): String
+mail.stringify(mail: Dict, options := {}): String
 ```
 
 A mail as it travels: ASCII only, with lines that end in CR LF. Texts and names of other alphabets are packed in the way that
@@ -91,7 +91,7 @@ copy that one keeps.
 ## recipients
 
 ```omg
-mail.recipients(m: Dict): [String]
+mail.recipients(mail: Dict): [String]
 ```
 
 The addresses of all who get a mail, from `to`, `cc` and `bcc`, each once.
