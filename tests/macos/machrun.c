@@ -764,6 +764,18 @@ FN(socketpair) {
 FN(accept) {
     USED;
     int s = accept((int)a, NULL, NULL);
+    struct rlimit was, more;
+    if (s < 0 && errno == EMFILE && getrlimit(RLIMIT_NOFILE, &was) == 0 && was.rlim_cur < was.rlim_max) {
+        /* macOS hangs up on whoever waits, and says so then. */
+        more = was;
+        more.rlim_cur++;
+        setrlimit(RLIMIT_NOFILE, &more);
+        s = accept((int)a, NULL, NULL);
+        if (s >= 0) close(s);
+        setrlimit(RLIMIT_NOFILE, &was);
+        errno = s >= 0 ? EMFILE : errno;
+        return ret(-1);
+    }
     if (b) stop("accept with an address");
     if (s >= 0) {
         int fl = fcntl((int)a, F_GETFL);

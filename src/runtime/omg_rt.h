@@ -9344,6 +9344,13 @@ static Value omg_builtin_tcp_accept(Value h) {
     omg_sock_t client_fd;
     omg_no_waiting(e);
     for (;;) {
+#ifdef __APPLE__
+        /* With as many files open as it may have, macOS takes the connection out of the queue, hangs up,
+         * and then says so. Others leave it there for later. So ask first if there is room for one. */
+        int room = fcntl(e->fd, F_DUPFD_CLOEXEC, 0);
+        if (room < 0) omg_fail_sock("NetError", OMG_SOCK_ERROR(), "tcp_accept");
+        close(room);
+#endif
         client_fd = accept(e->fd, (struct sockaddr *)&peer, &peer_len);
         if (!OMG_SOCK_BAD(client_fd)) break;
         if (OMG_SOCK_WOULD_BLOCK() && !e->nowait) {
