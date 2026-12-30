@@ -1,0 +1,1001 @@
+;;;omg
+
+# std/image/webp.omg: a part of std/image, nothing is promised about it.
+#
+# WebP pictures turned into pixels: lossy ones (VP8), lossless ones (VP8L), with or without transparency. An animation gives its
+# first frame. decode(b, most) gives [width, height, data, harm] as png.omg says it, or false.
+#
+# The formats are described in RFC 6386 (VP8) and RFC 9649 (the file,
+# VP8L and transparency). The pixels are the same as those of libwebp,
+# which browsers use, to the last bit.
+#
+# A file that ends too early gives the rows that were read, and the
+# rest is clear.
+
+import "vp8.omg" as vp8
+
+proc le16(b, i) {
+    return b[i] | (b[i + 1] << 8)
+}
+
+proc le24(b, i) {
+    return b[i] | (b[i + 1] << 8) | (b[i + 2] << 16)
+}
+
+proc le32(b, i) {
+    return b[i] | (b[i + 1] << 8) | (b[i + 2] << 16) | (b[i + 3] << 24)
+}
+
+proc min2(a, b) {
+    return a < b ? a : b
+}
+
+proc max2(a, b) {
+    return a > b ? a : b
+}
+
+proc fail(what) {
+    raise(f"webp: {what}")
+}
+
+# --- lossy ----------------------------------------------------------------------------------
+#
+# This is a picture of a film in VP8: vp8.omg gives its samples.
+
+# One row of pixels into out[oo...]. There is one chroma sample for four
+# pixels: each pixel takes 9 parts of the nearest one, 3 of the next in
+# its row, 3 of the next above or below, and 1 of the one across. u and
+# v are worked out together in one number.
+proc colour_row(yp, yo, up, vp, near, far, out, oo, w) {
+    alloc nl := up[near] | (vp[near] << 16)
+    alloc fl := up[far] | (vp[far] << 16)
+    alloc uv := (nl * 3 + fl + 0x20002) >> 2
+    alloc x := 0
+    alloc next := 0            # what the second pixel of a pair takes
+    loop x < w {
+        if (x & 1) == 1 {
+            near += 1
+            far += 1
+            if x + 1 < w {
+                alloc nr := up[near] | (vp[near] << 16)
+                alloc fr := up[far] | (vp[far] << 16)
+                alloc sum := nl + nr + fl + fr + 0x80008
+                uv := (((sum + 2 * (nr + fl)) >> 3) + nl) >> 1
+                next := (((sum + 2 * (nl + fr)) >> 3) + nr) >> 1
+                nl := nr
+                fl := fr
+            } else {
+                uv := (nl * 3 + fl + 0x20002) >> 2
+            }
+        } elif x > 0 {
+            uv := next
+        }
+        alloc u := uv & 0xFF
+        alloc v := (uv >> 16) & 0xFF
+        alloc l := (yp[yo + x] * 19077) >> 8
+        alloc r := (l + ((v * 26149) >> 8) - 14234) >> 6
+        alloc g := (l - ((u * 6419) >> 8) - ((v * 13320) >> 8) + 8708) >> 6
+        alloc b := (l + ((u * 33050) >> 8) - 17685) >> 6
+        if (r & ~0xFF) != 0 { r := r < 0 ? 0 : 255 }
+        if (g & ~0xFF) != 0 { g := g < 0 ? 0 : 255 }
+        if (b & ~0xFF) != 0 { b := b < 0 ? 0 : 255 }
+        out[oo] := r
+        out[oo + 1] := g
+        out[oo + 2] := b
+        oo += 4
+        x += 1
+    }
+    return none
+}
+
+proc lossy(b, from, to, clear, most) {
+    alloc f := vp8.still(b, from, to, most)
+    if f == false {
+        return false
+    }
+    alloc w := f.w
+    alloc h := f.h
+    alloc rows := f.rows
+    alloc out := bytes_repeat(255, w * h * 4)
+    alloc last := (rows + 1) // 2 - 1
+    alloc y := 0
+    loop y < rows {
+        alloc near := y >> 1
+        alloc far := (y & 1) == 1 ? min2(near + 1, last) : max2(near - 1, 0)
+        colour_row(f.y, f.yo + y * f.ys, f.u, f.v, f.co + near * f.cs, f.co + far * f.cs, out, y * w * 4, w)
+        y += 1
+    }
+    if clear != false {
+        see_through(b, clear[0], clear[1], w, h, out)
+    }
+    if rows < h {
+        bytes_copy(bytes_repeat(0, (h - rows) * w * 4), 0, out, rows * w * 4, (h - rows) * w * 4)
+    }
+    return [w, h, out, rows < h ? "the file ends too early" : ""]
+}
+
+# --- lossless: reading the bits --------------------------------------------------------------------------
+#
+# VP8L is packed like a zip file: Huffman codes for pixels and for
+# pieces to repeat from further up. lv holds the next lb bits, the
+# first one lowest.
+
+alloc ld := []
+alloc lp := 0
+alloc le := 0
+alloc lv := 0
+alloc lb := 0
+
+# The next four bytes; zeros after the end.
+proc l_word() {
+    alloc p := lp
+    lp := p + 4
+    if p + 4 <= le {
+        return ld[p] | (ld[p + 1] << 8) | (ld[p + 2] << 16) | (ld[p + 3] << 24)
+    }
+    alloc v := 0
+    alloc i := 0
+    loop i < 4 {
+        if p + i < le {
+            v := v | (ld[p + i] << (i * 8))
+        }
+        i += 1
+    }
+    return v
+}
+
+# A number of n bits, 24 at most.
+proc l_bits(n) {
+    if lb < n {
+        lv := lv | (l_word() << lb)
+        lb += 32
+    }
+    alloc v := lv & ((1 << n) - 1)
+    lv := lv >> n
+    lb -= n
+    return v
+}
+
+proc l_past() {
+    return lp * 8 - lb > le * 8
+}
+
+# --- lossless: Huffman codes ---------------------------------------------------------------------------------
+#
+# All tables of a picture lie in one list. A table is asked with the
+# next bits, 8 at most, and answers with the length of the code times
+# 65536 plus the symbol. For longer codes it answers LONG plus where a
+# second table is and how many more bits that takes.
+
+alloc LONG := 1 << 40
+alloc codes := []
+
+# The table for symbols with codes of these lengths. Returns where it
+# begins and the mask for the bits to ask it with.
+proc make_codes(lens) {
+    alloc count := list_repeat(0, 16)
+    alloc n := 0
+    alloc only := 0
+    alloc s := 0
+    for l in lens {
+        if l > 0 {
+            count[l] := count[l] + 1
+            n += 1
+            only := s
+        }
+        s += 1
+    }
+    alloc at := length(codes)
+    if n == 0 {
+        fail("a code without symbols")
+    }
+    if n == 1 {
+        # it goes without saying
+        append(codes, only)
+        return [at, 0]
+    }
+    alloc deep := 15
+    loop count[deep] == 0 {
+        deep -= 1
+    }
+    # where the symbols of each length begin, and whether the codes add up
+    alloc next := list_repeat(0, 17)
+    alloc code := 0
+    alloc l := 1
+    loop l <= 15 {
+        code := code << 1
+        next[l] := code
+        code += count[l]
+        l += 1
+    }
+    if code != 1 << 15 {
+        fail("codes that do not add up")
+    }
+    alloc root := deep < 8 ? deep : 8
+    alloc more := deep - root
+    alloc mask := (1 << root) - 1
+    alloc i := 0
+    loop i <= mask {
+        append(codes, 0)
+        i += 1
+    }
+    s := 0
+    for l in lens {
+        if l > 0 {
+            # the bits of a code come from the file the other way round
+            alloc c := next[l]
+            next[l] := c + 1
+            alloc turned := 0
+            i := 0
+            loop i < l {
+                turned := (turned << 1) | (c & 1)
+                c := c >> 1
+                i += 1
+            }
+            alloc e := (l << 16) | s
+            if l <= root {
+                alloc step := 1 << l
+                loop turned <= mask {
+                    codes[at + turned] := e
+                    turned += step
+                }
+            } else {
+                alloc second := codes[at + (turned & mask)]
+                if second == 0 {
+                    second := LONG | (more << 32) | length(codes)
+                    codes[at + (turned & mask)] := second
+                    i := 0
+                    loop i < 1 << more {
+                        append(codes, 0)
+                        i += 1
+                    }
+                }
+                second := second & 0xFFFFFFFF
+                alloc step := 1 << (l - root)
+                turned := turned >> root
+                loop turned < 1 << more {
+                    codes[second + turned] := e
+                    turned += step
+                }
+            }
+        }
+        s += 1
+    }
+    return [at, mask]
+}
+
+alloc LENGTHS_ORDER := [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+# The next symbol of a table, for the few places that are not in a hurry.
+proc symbol(at, mask) {
+    if lb < 16 {
+        lv := lv | (l_word() << lb)
+        lb += 32
+    }
+    alloc e := codes[at + (lv & mask)]
+    if e >= LONG {
+        e := codes[(e & 0xFFFFFFFF) + ((lv >> 8) & ((1 << ((e >> 32) & 15)) - 1))]
+    }
+    alloc n := e >> 16
+    lv := lv >> n
+    lb -= n
+    return e & 0xFFFF
+}
+
+# Read how long the codes of n symbols are, and make their table.
+proc read_codes(n) {
+    alloc lens := bytes_repeat(0, n)
+    if l_bits(1) == 1 {
+        # one or two symbols
+        alloc two := l_bits(1)
+        alloc s := l_bits(l_bits(1) == 1 ? 8 : 1)
+        if s >= n { fail("a symbol that there is not") }
+        lens[s] := 1
+        if two == 1 {
+            s := l_bits(8)
+            if s >= n { fail("a symbol that there is not") }
+            lens[s] := 1
+        }
+        return make_codes(lens)
+    }
+    alloc first := bytes_repeat(0, 19)
+    alloc many := l_bits(4) + 4
+    alloc i := 0
+    loop i < many {
+        first[LENGTHS_ORDER[i]] := l_bits(3)
+        i += 1
+    }
+    alloc start := length(codes)
+    alloc [at, mask] := make_codes(first)
+    alloc left := n
+    if l_bits(1) == 1 {
+        left := 2 + l_bits(2 + 2 * l_bits(3))
+        if left > n { fail("too many symbols") }
+    }
+    alloc last := 8
+    i := 0
+    loop i < n and left > 0 {
+        left -= 1
+        alloc s := symbol(at, mask)
+        if s < 16 {
+            lens[i] := s
+            if s > 0 { last := s }
+            i += 1
+        } else {
+            alloc again := 0
+            alloc value := 0
+            if s == 16 {
+                again := 3 + l_bits(2)
+                value := last
+            } elif s == 17 {
+                again := 3 + l_bits(3)
+            } else {
+                again := 11 + l_bits(7)
+            }
+            if i + again > n { fail("too many symbols") }
+            loop again > 0 {
+                lens[i] := value
+                i += 1
+                again -= 1
+            }
+        }
+    }
+    if l_past() { fail("the file ends in its codes") }
+    list_truncate(codes, start)
+    return make_codes(lens)
+}
+
+# --- lossless: the pixels ----------------------------------------------------------------------------------------
+
+# How far back "the pixel above, one to the right" and other near
+# places are: rows * 16 + 8 - columns.
+alloc NEAR := vp8.table("
+    24 7 23 25 40 6 39 41 22 26 38 42 56 5 55 57 21 27 54 58 37 43 72 4 71 73 20 28 53 59
+    70 74 36 44 88 69 75 52 60 3 87 89 19 29 86 90 35 45 68 76 85 91 51 61 104 2 103 105 18 30
+    102 106 34 46 84 92 67 77 101 107 50 62 120 1 119 121 83 93 17 31 100 108 66 78 118 122 33 47 117 123
+    49 63 99 109 82 94 0 116 124 65 79 16 32 98 110 48 115 125 81 95 64 114 126 97 111 80 113 127 96 112")
+
+# Lengths and distances are written as a symbol for the size and bits
+# for the rest.
+proc large(s) {
+    if s < 4 {
+        return s + 1
+    }
+    alloc n := (s - 2) >> 1
+    return ((2 + (s & 1)) << n) + l_bits(n) + 1
+}
+
+alloc whole_rows := 0          # how many rows of pixels() are there
+
+# Read w x h numbers of 32 bits (alpha, red, green, blue). The picture
+# itself (`main`) may use other codes in each part of it, and may end
+# too early; the small ones that say how it was packed may not.
+proc pixels(w, h, main) {
+    alloc total := w * h
+    alloc cache_bits := 0
+    if l_bits(1) == 1 {
+        cache_bits := l_bits(4)
+        if cache_bits < 1 or cache_bits > 11 { fail("a cache of no size") }
+    }
+    alloc cache := list_repeat(0, 1 << cache_bits)
+    alloc cache_shift := 32 - cache_bits
+    alloc greens := 280 + (cache_bits > 0 ? 1 << cache_bits : 0)
+
+    alloc parts := false
+    alloc part_bits := 30
+    alloc part_w := 0
+    alloc groups := 1
+    if main and l_bits(1) == 1 {
+        part_bits := l_bits(3) + 2
+        part_w := (w + (1 << part_bits) - 1) >> part_bits
+        parts := pixels(part_w, (h + (1 << part_bits) - 1) >> part_bits, false)
+        alloc i := 0
+        loop i < length(parts) {
+            alloc g := (parts[i] >> 8) & 0xFFFF
+            parts[i] := g
+            if g >= groups { groups := g + 1 }
+            i += 1
+        }
+    }
+    codes := []
+    alloc tables := []
+    alloc g := 0
+    loop g < groups {
+        alloc one := [*read_codes(greens), *read_codes(256), *read_codes(256), *read_codes(256), *read_codes(40)]
+        for t in one {
+            append(tables, t)
+        }
+        g += 1
+    }
+
+    alloc out := list_repeat(0, total)
+    alloc c := codes
+    alloc v := lv
+    alloc b := lb
+    alloc at := 0
+    alloc x := 0
+    alloc y := 0
+    alloc kept := 0            # the pixels before this one are in the cache
+    alloc part_mask := (1 << part_bits) - 1
+    alloc moved := true        # look up the codes for this part of the picture
+    alloc gt := 0
+    alloc gm := 0
+    alloc rt := 0
+    alloc rm := 0
+    alloc bt := 0
+    alloc bm := 0
+    alloc xt := 0
+    alloc xm := 0
+    alloc dt := 0
+    alloc dm := 0
+    alloc good := 0
+    loop at < total {
+        if moved or (x & part_mask) == 0 {
+            moved := false
+            alloc t := parts == false ? 0 : parts[(y >> part_bits) * part_w + (x >> part_bits)] * 10
+            gt := tables[t]
+            gm := tables[t + 1]
+            rt := tables[t + 2]
+            rm := tables[t + 3]
+            bt := tables[t + 4]
+            bm := tables[t + 5]
+            xt := tables[t + 6]
+            xm := tables[t + 7]
+            dt := tables[t + 8]
+            dm := tables[t + 9]
+        }
+        if b < 32 {
+            v := v | (l_word() << b)
+            b += 32
+        }
+        alloc e := c[gt + (v & gm)]
+        if e >= LONG {
+            e := c[(e & 0xFFFFFFFF) + ((v >> 8) & ((1 << ((e >> 32) & 15)) - 1))]
+        }
+        alloc n := e >> 16
+        v := v >> n
+        b -= n
+        alloc s := e & 0xFFFF
+        if s < 256 {
+            e := c[rt + (v & rm)]
+            if e >= LONG {
+                e := c[(e & 0xFFFFFFFF) + ((v >> 8) & ((1 << ((e >> 32) & 15)) - 1))]
+            }
+            n := e >> 16
+            v := v >> n
+            b -= n
+            s := (s << 8) | ((e & 0xFF) << 16)
+            if b < 32 {
+                v := v | (l_word() << b)
+                b += 32
+            }
+            e := c[bt + (v & bm)]
+            if e >= LONG {
+                e := c[(e & 0xFFFFFFFF) + ((v >> 8) & ((1 << ((e >> 32) & 15)) - 1))]
+            }
+            n := e >> 16
+            v := v >> n
+            b -= n
+            s := s | (e & 0xFF)
+            e := c[xt + (v & xm)]
+            if e >= LONG {
+                e := c[(e & 0xFFFFFFFF) + ((v >> 8) & ((1 << ((e >> 32) & 15)) - 1))]
+            }
+            n := e >> 16
+            v := v >> n
+            b -= n
+            out[at] := s | ((e & 0xFF) << 24)
+            at += 1
+            x += 1
+        } elif s >= 280 {
+            # a pixel that was there not long ago
+            s -= 280
+            loop kept < at {
+                alloc px := out[kept]
+                cache[((px * 0x1E35A7BD) & 0xFFFFFFFF) >> cache_shift] := px
+                kept += 1
+            }
+            out[at] := cache[s]
+            at += 1
+            x += 1
+        } else {
+            # a piece from further up
+            lv := v
+            lb := b
+            alloc long := large(s - 256)
+            alloc back := large(symbol(dt, dm))
+            v := lv
+            b := lb
+            if back > 120 {
+                back -= 120
+            } else {
+                alloc near := NEAR[back - 1]
+                back := (near >> 4) * w + 8 - (near & 15)
+                if back < 1 { back := 1 }
+            }
+            if back > at or at + long > total {
+                if main and l_past() { break }
+                fail("a piece that is not in the picture")
+            }
+            alloc end := at + long
+            alloc from := at - back
+            loop at < end {
+                out[at] := out[from]
+                at += 1
+                from += 1
+            }
+            x += long
+            moved := true
+        }
+        if x >= w {
+            if lp * 8 - b > le * 8 {
+                break
+            }
+            y += x // w
+            x := x % w
+            good := y
+        }
+    }
+    lv := v
+    lb := b
+    if good < h and not main { fail("the file ends too early") }
+    whole_rows := good
+    codes := []
+    return out
+}
+
+# --- lossless: undoing what made the picture easier to pack ----------------------------------------------------
+#
+# Before packing, pixels were turned into differences from a guess,
+# red and blue into differences from green, or all colours into places
+# in a palette. The file says what was done, in order.
+
+# Two pixels added, each of the four parts for itself.
+proc plus(a, b) {
+    return (((a & 0xFF00FF00) + (b & 0xFF00FF00)) & 0xFF00FF00) | (((a & 0xFF00FF) + (b & 0xFF00FF)) & 0xFF00FF)
+}
+
+# Halfway between two pixels, rounded down.
+proc halfway(a, b) {
+    return (((a ^ b) & 0xFEFEFEFE) >> 1) + (a & b)
+}
+
+# a + b - c, each part kept within 0 to 255.
+proc slope(a, b, c) {
+    alloc out := 0
+    alloc sh := 0
+    loop sh < 32 {
+        alloc v := ((a >> sh) & 0xFF) + ((b >> sh) & 0xFF) - ((c >> sh) & 0xFF)
+        if (v & ~0xFF) != 0 { v := v < 0 ? 0 : 255 }
+        out := out | (v << sh)
+        sh += 8
+    }
+    return out
+}
+
+# a + (a - c) / 2, the same.
+proc half_slope(a, c) {
+    alloc out := 0
+    alloc sh := 0
+    loop sh < 32 {
+        alloc v := (a >> sh) & 0xFF
+        alloc d := v - ((c >> sh) & 0xFF)
+        v += (d < 0 ? d + 1 : d) >> 1
+        if (v & ~0xFF) != 0 { v := v < 0 ? 0 : 255 }
+        out := out | (v << sh)
+        sh += 8
+    }
+    return out
+}
+
+# The left pixel or the one above, whichever is nearer to
+# left + above - corner.
+proc nearer(left, above, corner) {
+    alloc sum := 0
+    alloc sh := 0
+    loop sh < 32 {
+        alloc c := (corner >> sh) & 0xFF
+        sum += abs(((left >> sh) & 0xFF) - c) - abs(((above >> sh) & 0xFF) - c)
+        sh += 8
+    }
+    return sum <= 0 ? above : left
+}
+
+# Pixels were differences from a guess. There are 14 ways to guess, and
+# each square of the picture has its own.
+proc undo_guess(px, w, rows, data, size) {
+    if rows == 0 {
+        return none
+    }
+    alloc across := (w + (1 << size) - 1) >> size
+    px[0] := plus(px[0], 0xFF000000)
+    alloc i := 1
+    loop i < w {
+        px[i] := plus(px[i], px[i - 1])
+        i += 1
+    }
+    alloc y := 1
+    loop y < rows {
+        i := y * w
+        px[i] := plus(px[i], px[i - w])
+        alloc end := i + w
+        alloc square := (y >> size) * across
+        alloc x := 1
+        i += 1
+        loop i < end {
+            alloc mode := (data[square + (x >> size)] >> 8) & 15
+            alloc stop := min2(i + (1 << size) - (x & ((1 << size) - 1)), end)
+            x += stop - i
+            alloc left := px[i - 1]
+            alloc up := i - w
+            if mode == 1 {
+                loop i < stop {
+                    left := plus(px[i], left)
+                    px[i] := left
+                    i += 1
+                }
+            } elif mode == 2 {
+                loop i < stop {
+                    px[i] := plus(px[i], px[up])
+                    i += 1
+                    up += 1
+                }
+            } elif mode == 3 {
+                loop i < stop {
+                    px[i] := plus(px[i], px[up + 1])
+                    i += 1
+                    up += 1
+                }
+            } elif mode == 4 {
+                loop i < stop {
+                    px[i] := plus(px[i], px[up - 1])
+                    i += 1
+                    up += 1
+                }
+            } elif mode == 11 {
+                loop i < stop {
+                    left := plus(px[i], nearer(left, px[up], px[up - 1]))
+                    px[i] := left
+                    i += 1
+                    up += 1
+                }
+            } elif mode == 12 {
+                loop i < stop {
+                    left := plus(px[i], slope(left, px[up], px[up - 1]))
+                    px[i] := left
+                    i += 1
+                    up += 1
+                }
+            } else {
+                loop i < stop {
+                    alloc guessed := 0xFF000000
+                    if mode == 5 {
+                        guessed := halfway(halfway(left, px[up + 1]), px[up])
+                    } elif mode == 6 {
+                        guessed := halfway(left, px[up - 1])
+                    } elif mode == 7 {
+                        guessed := halfway(left, px[up])
+                    } elif mode == 8 {
+                        guessed := halfway(px[up - 1], px[up])
+                    } elif mode == 9 {
+                        guessed := halfway(px[up], px[up + 1])
+                    } elif mode == 10 {
+                        guessed := halfway(halfway(left, px[up - 1]), halfway(px[up], px[up + 1]))
+                    } elif mode == 13 {
+                        guessed := half_slope(halfway(left, px[up]), px[up - 1])
+                    }
+                    left := plus(px[i], guessed)
+                    px[i] := left
+                    i += 1
+                    up += 1
+                }
+            }
+        }
+        y += 1
+    }
+    return none
+}
+
+# A part of a colour as a number from -128 to 127.
+proc signed(v) {
+    v := v & 0xFF
+    return v < 128 ? v : v - 256
+}
+
+# Red and blue were differences from what green, and red, let expect.
+proc undo_mix(px, w, rows, data, size) {
+    alloc across := (w + (1 << size) - 1) >> size
+    alloc i := 0
+    alloc y := 0
+    loop y < rows {
+        alloc square := (y >> size) * across
+        alloc x := 0
+        loop x < w {
+            alloc how := data[square + (x >> size)]
+            alloc green_red := signed(how)
+            alloc green_blue := signed(how >> 8)
+            alloc red_blue := signed(how >> 16)
+            alloc stop := min2(x + (1 << size), w)
+            loop x < stop {
+                alloc p := px[i]
+                alloc g := (p >> 8) & 0xFF
+                if g > 127 { g -= 256 }
+                alloc r := ((p >> 16) + ((green_red * g) >> 5)) & 0xFF
+                alloc b := p + ((green_blue * g) >> 5) + ((red_blue * (r > 127 ? r - 256 : r)) >> 5)
+                px[i] := (p & 0xFF00FF00) | (r << 16) | (b & 0xFF)
+                i += 1
+                x += 1
+            }
+        }
+        y += 1
+    }
+    return none
+}
+
+# Red and blue were what they have more than green.
+proc undo_green(px, n) {
+    alloc i := 0
+    loop i < n {
+        alloc p := px[i]
+        alloc g := (p >> 8) & 0xFF
+        px[i] := (p & 0xFF00FF00) | (((p & 0xFF00FF) + (g << 16) + g) & 0xFF00FF)
+        i += 1
+    }
+    return none
+}
+
+# Pixels were places in a palette, up to eight in one.
+proc undo_palette(px, w, rows, palette, pack) {
+    alloc out := list_repeat(0, w * rows)
+    alloc many := length(palette)
+    alloc wide := 8 >> pack    # bits for a place
+    alloc mask := (1 << wide) - 1
+    alloc last := (1 << pack) - 1
+    alloc i := 0
+    alloc o := 0
+    alloc y := 0
+    loop y < rows {
+        alloc v := 0
+        alloc x := 0
+        loop x < w {
+            if (x & last) == 0 {
+                v := (px[i] >> 8) & 0xFF
+                i += 1
+            }
+            alloc at := v & mask
+            v := v >> wide
+            if at < many {
+                out[o] := palette[at]
+            }
+            o += 1
+            x += 1
+        }
+        y += 1
+    }
+    return out
+}
+
+# The pixels from the place on that l_open was given. A list of w * h
+# numbers, or fewer if the file ends too early.
+proc vp8l(w, h) {
+    alloc steps := []
+    alloc wide := w            # of the pixels as they are packed
+    alloc seen := 0
+    loop l_bits(1) == 1 {
+        alloc kind := l_bits(2)
+        if (seen & (1 << kind)) != 0 { fail("the same step twice") }
+        seen := seen | (1 << kind)
+        if kind == 2 {
+            append(steps, [kind, wide, false, 0])
+        } elif kind == 3 {
+            alloc many := l_bits(8) + 1
+            alloc palette := pixels(many, 1, false)
+            alloc i := 1
+            loop i < many {
+                palette[i] := plus(palette[i], palette[i - 1])
+                i += 1
+            }
+            alloc pack := many <= 2 ? 3 : (many <= 4 ? 2 : (many <= 16 ? 1 : 0))
+            append(steps, [kind, wide, palette, pack])
+            wide := (wide + (1 << pack) - 1) >> pack
+        } else {
+            alloc size := l_bits(3) + 2
+            alloc add := (1 << size) - 1
+            append(steps, [kind, wide, pixels((wide + add) >> size, (h + add) >> size, false), size])
+        }
+    }
+    alloc px := pixels(wide, h, true)
+    alloc rows := whole_rows
+    alloc i := length(steps) - 1
+    loop i >= 0 {
+        alloc [kind, across, data, size] := steps[i]
+        if kind == 0 {
+            undo_guess(px, across, rows, data, size)
+        } elif kind == 1 {
+            undo_mix(px, across, rows, data, size)
+        } elif kind == 2 {
+            undo_green(px, across * rows)
+        } else {
+            px := undo_palette(px, across, rows, data, size)
+        }
+        i -= 1
+    }
+    return px
+}
+
+proc l_open(b, from, to) {
+    ld := b
+    lp := from
+    le := to
+    lv := 0
+    lb := 0
+    return none
+}
+
+proc lossless(b, from, to, most) {
+    if to - from < 5 or b[from] != 0x2F {
+        return false
+    }
+    l_open(b, from + 1, to)
+    alloc w := l_bits(14) + 1
+    alloc h := l_bits(14) + 1
+    alloc clear := l_bits(1) == 1
+    if l_bits(3) != 0 or w * h > most {
+        return false
+    }
+    alloc px := vp8l(w, h)
+    alloc n := whole_rows * w
+    alloc out := bytes_repeat(0, w * h * 4)
+    alloc i := 0
+    alloc o := 0
+    loop i < n {
+        alloc p := px[i]
+        out[o] := (p >> 16) & 0xFF
+        out[o + 1] := (p >> 8) & 0xFF
+        out[o + 2] := p & 0xFF
+        out[o + 3] := clear ? p >> 24 : 255
+        i += 1
+        o += 4
+    }
+    return n == 0 ? false : [w, h, out, whole_rows < h ? "the file ends too early" : ""]
+}
+
+# --- transparency of lossy pictures -----------------------------------------------------------------------------
+#
+# How solid each pixel is comes on its own: plain bytes, or packed as
+# the green of a lossless picture. The bytes may be differences from
+# the byte to the left, the one above, or both.
+
+proc see_through(b, from, to, w, h, out) {
+    if to - from < 2 {
+        fail("no transparency")
+    }
+    alloc how := b[from]
+    alloc n := w * h
+    alloc a := false
+    if (how & 3) == 0 {
+        if to - from - 1 < n {
+            fail("the transparency ends too early")
+        }
+        a := b[from + 1:from + 1 + n]
+    } elif (how & 3) == 1 {
+        l_open(b, from + 1, to)
+        alloc px := vp8l(w, h)
+        if whole_rows < h {
+            fail("the transparency ends too early")
+        }
+        a := bytes_repeat(0, n)
+        alloc i := 0
+        loop i < n {
+            a[i] := (px[i] >> 8) & 0xFF
+            i += 1
+        }
+    } else {
+        fail("an unknown kind of transparency")
+    }
+    alloc filter := (how >> 2) & 3
+    if filter != 0 {
+        alloc i := 1
+        loop i < w {
+            a[i] := (a[i] + a[i - 1]) & 0xFF
+            i += 1
+        }
+        alloc y := 1
+        loop y < h {
+            i := y * w
+            alloc end := i + w
+            a[i] := (a[i] + a[i - w]) & 0xFF
+            i += 1
+            if filter == 1 {
+                loop i < end {
+                    a[i] := (a[i] + a[i - 1]) & 0xFF
+                    i += 1
+                }
+            } elif filter == 2 {
+                loop i < end {
+                    a[i] := (a[i] + a[i - w]) & 0xFF
+                    i += 1
+                }
+            } else {
+                loop i < end {
+                    alloc v := a[i - 1] + a[i - w] - a[i - w - 1]
+                    if (v & ~0xFF) != 0 { v := v < 0 ? 0 : 255 }
+                    a[i] := (a[i] + v) & 0xFF
+                    i += 1
+                }
+            }
+            y += 1
+        }
+    }
+    alloc i := 0
+    alloc o := 3
+    loop i < n {
+        out[o] := a[i]
+        i += 1
+        o += 4
+    }
+    return none
+}
+
+# --- the file -----------------------------------------------------------------------------------------------------
+
+# Does a piece with this name begin at b[i]?
+proc named(b, i, name) {
+    alloc n := string_bytes(name)
+    return b[i] == n[0] and b[i + 1] == n[1] and b[i + 2] == n[2] and b[i + 3] == n[3]
+}
+
+# The first picture among the pieces of b[at:end], which are a whole file
+# or one frame of it.
+proc picture(b, at, end, most, whole) {
+    alloc clear := false       # where the transparency is
+    alloc cw := 0              # the size of an animation
+    alloc ch := 0
+    loop at + 8 <= end {
+        alloc size := le32(b, at + 4)
+        alloc from := at + 8
+        alloc to := min2(from + size, end)
+        if named(b, at, "VP8 ") {
+            return lossy(b, from, to, clear, most)
+        }
+        if named(b, at, "VP8L") {
+            return lossless(b, from, to, most)
+        }
+        if named(b, at, "ALPH") {
+            clear := [from, to]
+        } elif whole and named(b, at, "VP8X") and to - from >= 10 {
+            cw := le24(b, from + 4) + 1
+            ch := le24(b, from + 7) + 1
+        } elif whole and named(b, at, "ANMF") and to - from >= 16 {
+            alloc x := le24(b, from) * 2
+            alloc y := le24(b, from + 3) * 2
+            alloc im := picture(b, from + 16, to, most, false)
+            if im == false or (im[0] == cw and im[1] == ch) {
+                return im
+            }
+            if cw * ch > most or x + im[0] > cw or y + im[1] > ch {
+                return false
+            }
+            # the frame is smaller than the picture, and the rest is clear
+            alloc out := bytes_repeat(0, cw * ch * 4)
+            alloc row := 0
+            loop row < im[1] {
+                bytes_copy(im[2], row * im[0] * 4, out, ((y + row) * cw + x) * 4, im[0] * 4)
+                row += 1
+            }
+            return [cw, ch, out, im[3]]
+        }
+        at := from + size + (size & 1)
+    }
+    return false
+}
+
+# The picture in the bytes b: [width, height, data, harm], or false if this is not a WebP,
+# or one with more than `most` pixels. A damaged file can raise an error.
+proc decode(b, most) {
+    alloc n := length(b)
+    if n < 20 or not named(b, 0, "RIFF") or not named(b, 8, "WEBP") {
+        return false
+    }
+    return picture(b, 12, min2(n, le32(b, 4) + 8), most, true)
+}
