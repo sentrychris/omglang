@@ -47,4 +47,6 @@ So `alloc floor := floor(2.5)` still works: while the right side is worked out t
   All others, some 1,300 files with the compiler and the browser among them, compile to the same bytes as before.
 - *Can break a program*, in the changelog: "After `alloc length := length(xs)`, `length(ys)` calls the variable, which is a TypeError.
   Give the variable another name."
+- `raise`, `panic` and `traceback` are such names too. They are no words of the language, and `raise()` in an `except` calls the
+  program's own proc if it has one.
 - `omg --check` and the language server follow it. They are asked by [`cc.calls_own`](../../src/compiler.omg).
