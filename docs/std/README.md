@@ -75,6 +75,7 @@ this kind. In the pages a module has the name of its file: `str.trim` is `trim` 
 | [`std/html`](html.md) | HTML, read as a browser reads it. |
 | [`std/xml`](xml.md) | XML, read and written: feeds, maps of sites, drawings, answers of older services, and the files inside of documents. |
 | [`std/template`](template.md) | Texts with places to fill in, for web pages, mails and configuration files. |
+| [`std/tar`](tar.md) | Archives as tar makes them: folders and files in one file, for backups, packages and containers. |
 
 ## Data made smaller
 
