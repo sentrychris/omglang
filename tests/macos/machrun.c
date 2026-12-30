@@ -807,6 +807,19 @@ FN(dlsym) {
 }
 FN(dlclose) { USED; return ret(dlclose((void *)a)); }
 FN(dlerror) { USED; return (L)dlerror(); }
+FN(sysctl) {
+    USED;
+    int *mib = (int *)a;
+    if (b == 2 && mib && mib[0] == 6 && mib[1] == 24 && c && d && *(size_t *)d >= sizeof(uint64_t)) {
+        long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGE_SIZE);
+        if (pages > 0 && page > 0) {
+            *(uint64_t *)c = (uint64_t)pages * (uint64_t)page;
+            *(size_t *)d = sizeof(uint64_t);
+            return 0;
+        }
+    }
+    return ret((errno = ENOTSUP, -1));
+}
 
 static const struct { const char *name; L (*fn)(A);
 } table[] = {
@@ -827,7 +840,7 @@ static const struct { const char *name; L (*fn)(A);
                                                     T(listen) T(shutdown) T(getsockname) T(getpeername) T(sendto)
                                                         T(recvfrom) T(setsockopt) T(getsockopt) T(getpeereid)
                                                             T(getaddrinfo) T(freeaddrinfo) T(dlopen) T(dlsym)
-                                                                T(dlclose) T(dlerror)
+                                                                T(dlclose) T(dlerror) T(sysctl)
 #undef T
 };
 
