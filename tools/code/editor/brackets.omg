@@ -1,0 +1,396 @@
+;;;omg
+
+# tools/code/editor/brackets.omg
+#
+# Which bracket belongs to which, in a text of any length and right after a change.
+#
+#     alloc b := brackets.of(wb, model)
+#     b.pair_at([3, 7])                  the pair with a bracket at this place: [its range, the range of the other], or none
+#     b.around([3, 7])                   the innermost pair around it: [open, close], or none
+#     b.marks(10, 60)                    all brackets in lines 10 to 59: [{range, depth, wrong, close: range of the other or none}, ...]
+#
+# A bracket that closes nothing is wrong; one that closes something further out leaves those in between open, as in VS Code. The text is kept in
+# pieces of some hundred lines, and of each only those brackets that have not found their other half inside. So a change means one piece again.
+#
+# A bracket is [line, column, end, sign, the signs it closes or none if it opens]; a sign is "language:text".
+
+import "../base/util.omg" as util
+import "rules.omg" as rules
+import "sense.omg" as sense
+
+alloc SIZE := 256                      # lines in a piece
+
+alloc LINE := 0
+alloc FROM := 1
+alloc TO := 2
+alloc SIGN := 3
+alloc CLOSES := 4
+
+proc of(wb, m) {
+    if (m.brackets ?? none) == none { m.brackets := Brackets(wb, m) }
+    return m.brackets
+}
+proc is_before(a: [Int], b: [Int]): Bool { return a[0] < b[0] or a[0] == b[0] and a[1] < b[1] }
+
+class Brackets {
+    proc init(wb, m) {
+        self.wb := wb
+        self.m := m
+        self.pieces := []              # [lines, brackets with lines from the beginning of the piece, or none]
+        self.signs := {}               # language -> [Rules, {text: [sign, closes]}]
+        self.cut_all()
+        m.on_change.on(proc(e) { self.changed(e.changes) })
+        if m.tokens != none and (m.tokens.on_change ?? none) != none { m.tokens.on_change.on(proc(lines) { self.forget(lines) }) }
+    }
+    proc cut_all() {
+        alloc n := self.m.line_count()
+        self.pieces := []
+        loop n > 0 {
+            append(self.pieces, [n < SIZE * 3 // 2 ? n : SIZE, none])
+            n -= n < SIZE * 3 // 2 ? n : SIZE
+        }
+        return none
+    }
+    # Which piece has a line: [its number, its first line]
+    proc piece_of(line: Int): [Int] {
+        alloc at := 0
+        for i, p in self.pieces {
+            if line < at + p[0] { return [i, at] }
+            at += p[0]
+        }
+        alloc n := length(self.pieces)
+        return [n - 1, at - self.pieces[n - 1][0]]
+    }
+    proc changed(changes: [Dict]) {
+        if length(changes) > 200 { return self.cut_all() }
+        for c in changes {
+            alloc r := c.range
+            alloc [a, at] := self.piece_of(r[0])
+            alloc [b, bt] := r[2] == r[0] ? [a, at] : self.piece_of(r[2])
+            alloc lines := bt + self.pieces[b][0] - at + c.lines - (r[2] - r[0])
+            alloc new := []
+            loop lines > SIZE * 2 {
+                append(new, [SIZE, none])
+                lines -= SIZE
+            }
+            append(new, [lines, none])
+            if a == b and length(new) == 1 { self.pieces[a] := new[0] } else { self.pieces := [*self.pieces[:a], *new, *self.pieces[b + 1:]] }
+        }
+        return none
+    }
+    # The colours of these lines have changed ([first, last], none for all): what was a bracket is in a comment now
+    proc forget(lines) {
+        alloc at := 0
+        for p in self.pieces {
+            if lines == none or at <= lines[1] and lines[0] < at + p[0] { p[1] := none }
+            at += p[0]
+        }
+        return none
+    }
+    proc signs_of(language: String): List {
+        alloc r := rules.of(self.wb, language)
+        alloc one := self.signs[language] ?? none
+        if one != none and one[0] == r { return one }
+        alloc by := {}
+        for s, how in r.signs { by[s] := [language + ":" + s, how.opens ? none : [language + ":" + o for o in how.with]] }
+        one := [r, by]
+        self.signs[language] := one
+        return one
+    }
+    # The brackets of a line
+    proc in_line(line: Int, out: List) {
+        alloc b := self.m.line(line)
+        if length(b) == 0 { return out }
+        alloc from := 0
+        for p in sense.pieces(self.m, line) {
+            if p[1] == sense.CODE and p[0] > from {
+                alloc [r, by] := self.signs_of(p[2])
+                if r.finder.any {
+                    alloc hit := rules.next_sign(r.finder, b, from, p[0])
+                    loop hit != none {
+                        alloc how := by[hit[1]]
+                        alloc end := hit[0] + length(string_bytes(hit[1]))
+                        append(out, [line, hit[0], end, how[0], how[1]])
+                        hit := rules.next_sign(r.finder, b, end, p[0])
+                    }
+                }
+            }
+            from := p[0]
+        }
+        return out
+    }
+    # What is left open in piece i, and what closes something before it
+    proc rest_of(i: Int, first: Int): [List] {
+        alloc p := self.pieces[i]
+        if p[1] != none { return p[1] }
+        alloc out := []
+        for line in first..(first + p[0]) { self.in_line(line, out) }
+        # pairs are taken out as long as nothing in between could close something further out
+        alloc rest := []
+        alloc sure := 0                # how many at the end of `rest` are open ones
+        for x in out {
+            if x[CLOSES] == none {
+                append(rest, x)
+                sure += 1
+                continue
+            }
+            alloc n := length(rest)
+            alloc k := 0
+            loop k < sure and rest[n - 1 - k][SIGN] not in x[CLOSES] { k += 1 }
+            if k < sure {
+                list_truncate(rest, n - 1 - k)
+                sure -= k + 1
+                continue
+            }
+            append(rest, x)
+            sure := 0
+        }
+        for y in rest { y[LINE] -= first }
+        p[1] := rest
+        return rest
+    }
+
+    # Go through all brackets from a stack of open ones on. on(open, close, how many were left open) for each pair, wrong(bracket) for those that close
+    # nothing; when one of them returns true it stops. Whole pieces are only looked at by what is left of them, so not all pairs in them are told.
+    proc add(stack: List, x: List, on, wrong): Bool {
+        if x[CLOSES] == none {
+            append(stack, x)
+            return false
+        }
+        alloc k := length(stack) - 1
+        loop k >= 0 and stack[k][SIGN] not in x[CLOSES] { k -= 1 }
+        if k < 0 { return wrong != none ? wrong(x) == true : false }
+        alloc open := stack[k]
+        list_truncate(stack, k)
+        return on != none ? on(open, x, k) == true : false
+    }
+    proc moved(x: List, by: Int): List { return [x[LINE] + by, x[FROM], x[TO], x[SIGN], x[CLOSES]] }
+    # The open ones before a place: those that begin before it, or end there (`at_end`: that end at it do not count)
+    proc open_at(line: Int): List {
+        alloc stack := []
+        alloc at := 0
+        for i, p in self.pieces {
+            if at + p[0] > line { break }
+            for x in self.rest_of(i, at) { self.add(stack, self.moved(x, at), none, none) }
+            at += p[0]
+        }
+        for l in at..line { for y in self.in_line(l, []) { self.add(stack, y, none, none) } }
+        return stack
+    }
+    proc go_on(stack: List, line: Int, on, wrong) {
+        alloc [i, at] := self.piece_of(line)
+        for l in line..(at + self.pieces[i][0]) { for y in self.in_line(l, []) { if self.add(stack, y, on, wrong) { return none } } }
+        at += self.pieces[i][0]
+        for k in i + 1..length(self.pieces) {
+            for x in self.rest_of(k, at) { if self.add(stack, self.moved(x, at), on, wrong) { return none } }
+            at += self.pieces[k][0]
+        }
+        return none
+    }
+
+    proc pair_at(p: [Int]): List? {
+        alloc best := none
+        alloc begins := -1
+        alloc stack := self.open_at(p[0])
+        # brackets of this line that touch the place
+        alloc near := [x for x in self.in_line(p[0], []) if x[FROM] <= p[1] and p[1] <= x[TO]]
+        if length(near) == 0 { return none }
+        alloc left := length(near)
+        self.go_on(stack, p[0], proc(open, close, k) {
+            alloc [t1, t2] := [open[LINE] == p[0] and open[FROM] <= p[1] and p[1] <= open[TO], close[LINE] == p[0] and close[FROM] <= p[1] and p[1] <= close[TO]]
+            if t1 or t2 {
+                alloc from := t1 ? open[FROM] : close[FROM]
+                if from >= begins {
+                    begins := from
+                    best := [range_of(open), range_of(close)]
+                }
+            }
+            # nothing that could still come has to do with it
+            return close[LINE] > p[0] and (length(stack) == 0 or is_before([p[0], p[1]], [stack[length(stack) - 1][LINE], stack[length(stack) - 1][FROM]]) == false and stack[length(stack) - 1][LINE] < p[0])
+        }, none)
+        return best
+    }
+    proc around(p: [Int]): List? {
+        alloc best := none
+        self.go_on(self.open_at(p[0]), p[0], proc(open, close, k) {
+            if is_before([open[LINE], open[FROM]], p) and is_before(p, [close[LINE], close[TO]]) {
+                best := [range_of(open), range_of(close)]
+                return true
+            }
+            return false
+        }, none)
+        return best
+    }
+    # All pairs around a place, the innermost first
+    proc all_around(p: [Int]): List {
+        alloc out := []
+        self.go_on(self.open_at(p[0]), p[0], proc(open, close, k) {
+            if is_before([open[LINE], open[FROM]], p) and is_before(p, [close[LINE], close[TO]]) { append(out, [range_of(open), range_of(close)]) }
+            return false
+        }, none)
+        return out
+    }
+    # Where the bracket was opened that `sign` would close at a place: its range, or none
+    proc opened(sign: String, language: String, p: [Int]): [Int]? {
+        alloc how := self.signs_of(language)[1][sign] ?? none
+        if how == none or how[1] == none { return none }
+        alloc stack := self.open_at(p[0])
+        for x in self.in_line(p[0], []) { if x[TO] < p[1] or x[TO] == p[1] and x[CLOSES] == none or x[FROM] == p[1] and x[CLOSES] == none { self.add(stack, x, none, none) } }
+        for x2 in stack[::-1] { if x2[SIGN] in how[1] { return range_of(x2) } }
+        return none
+    }
+    # Is there a bracket behind a place that closes nothing and could close `sign`?
+    proc has_wrong(sign: String, language: String, p: [Int]): Bool {
+        alloc how := self.signs_of(language)[1][sign] ?? none
+        if how == none or how[1] != none { return false }
+        alloc found := false
+        self.go_on(self.open_at(p[0]), p[0], none, proc(x) {
+            if how[0] in x[CLOSES] and not is_before([x[LINE], x[FROM]], p) { found := true }
+            return found
+        })
+        return found
+    }
+    # The next bracket behind a place that has a meaning, or the last one before it: [range, opens], or none
+    proc next(p: [Int]): List? {
+        alloc stack := self.open_at(p[0])
+        for line in p[0]..self.m.line_count() {
+            for x in self.in_line(line, []) {
+                alloc fine := x[CLOSES] == none
+                for o in stack { if not fine and o[SIGN] in x[CLOSES] { fine := true } }
+                self.add(stack, x, none, none)
+                if fine and is_before(p, [x[LINE], x[TO]]) { return [range_of(x), x[CLOSES] == none] }
+            }
+        }
+        return none
+    }
+    proc last(p: [Int]): List? {
+        # piece by piece back, each from what is open where it begins
+        alloc [i, at] := self.piece_of(p[0])
+        loop i >= 0 {
+            alloc best := none
+            alloc stack := self.open_at(at)
+            for line in at..(at + self.pieces[i][0]) {
+                if line > p[0] { break }
+                for x in self.in_line(line, []) {
+                    alloc fine := x[CLOSES] == none
+                    for o in stack { if not fine and o[SIGN] in x[CLOSES] { fine := true } }
+                    self.add(stack, x, none, none)
+                    if fine and is_before([x[LINE], x[FROM]], p) { best := [range_of(x), x[CLOSES] == none] }
+                }
+            }
+            if best != none { return best }
+            i -= 1
+            if i >= 0 { at -= self.pieces[i][0] }
+        }
+        return none
+    }
+    # The pairs around a place as a growing selection takes them: each kind of bracket counted for itself, [[open, close], ...], the innermost first.
+    proc by_kinds(p: [Int], most: Int): List {
+        proc real(line, stack, out) {
+            for x in self.in_line(line, []) {
+                alloc fine := x[CLOSES] == none
+                for o in stack { if not fine and o[SIGN] in x[CLOSES] { fine := true } }
+                self.add(stack, x, none, none)
+                if fine { append(out, [x, x[CLOSES] == none ? x[SIGN] : x[CLOSES][0]]) }
+            }
+            return out
+        }
+        alloc closers := {}
+        alloc some := 0
+        alloc counts := {}
+        alloc stack := self.open_at(p[0])
+        for line in p[0]..util.least(self.m.line_count(), p[0] + most) {
+            for [x2, kind] in real(line, stack, []) {
+                if not is_before(p, [x2[LINE], x2[TO]]) { continue }
+                alloc n := counts[kind] ?? 0
+                if x2[CLOSES] == none { counts[kind] := n + 1 } else {
+                    counts[kind] := n > 0 ? n - 1 : 0
+                    if n == 0 {
+                        if not has_key(closers, kind) { closers[kind] := [] }
+                        append(closers[kind], x2)
+                        some += 1
+                    }
+                }
+            }
+        }
+        alloc out := []
+        alloc taken := {}
+        counts := {}
+        alloc [i, at] := self.piece_of(p[0])
+        loop i >= 0 and some > 0 {
+            alloc list := []
+            alloc stack2 := self.open_at(at)
+            for line2 in at..(at + self.pieces[i][0]) {
+                if line2 > p[0] { break }
+                real(line2, stack2, list)
+            }
+            for [x3, kind2] in list[::-1] {
+                if not is_before([x3[LINE], x3[FROM]], p) { continue }
+                alloc n2 := counts[kind2] ?? 0
+                if x3[CLOSES] != none { counts[kind2] := n2 + 1 } else {
+                    counts[kind2] := n2 > 0 ? n2 - 1 : 0
+                    alloc used := taken[kind2] ?? 0
+                    if n2 == 0 and has_key(closers, kind2) and used < length(closers[kind2]) {
+                        append(out, [range_of(x3), range_of(closers[kind2][used])])
+                        taken[kind2] := used + 1
+                        some -= 1
+                    }
+                }
+            }
+            i -= 1
+            if i >= 0 { at -= self.pieces[i][0] }
+        }
+        return out
+    }
+    # The brackets in lines from..to-1. depth: how many are around it; wrong: it closes nothing, or is never closed;
+    # close: for one that opens the range of the other, if that is known within `most` more lines
+    proc marks(from: Int, to: Int): [Dict] {
+        alloc stack := self.open_at(from)
+        alloc out := []
+        alloc by := {}                 # line * 65536 + column -> mark
+        if to > self.m.line_count() { to := self.m.line_count() }
+        alloc paint := {}
+        for line in from..to {
+            for x in self.in_line(line, []) {
+                if x[CLOSES] == none {
+                    alloc mark := {range: range_of(x), depth: length(stack), opens: true, wrong: false, other: none, colored: self.is_colored(x)}
+                    append(out, mark)
+                    by[f"{x[LINE]}:{x[FROM]}"] := mark
+                    append(stack, x)
+                    continue
+                }
+                alloc told := false
+                self.add(stack, x, proc(open, close, k) {
+                    append(out, {range: range_of(close), depth: k, opens: false, wrong: false, other: range_of(open), colored: self.is_colored(close)})
+                    alloc o := by[f"{open[LINE]}:{open[FROM]}"] ?? none
+                    if o != none { o.other := range_of(close) }
+                    told := true
+                    return false
+                }, none)
+                if not told { append(out, {range: range_of(x), depth: length(stack), opens: false, wrong: true, other: none, colored: true}) }
+            }
+        }
+        # those still open: closed further down, or never
+        alloc waiting := {}
+        for s in stack { waiting[f"{s[LINE]}:{s[FROM]}"] := true }
+        if to < self.m.line_count() and length(stack) > 0 {
+            self.go_on(stack, to, proc(open, close, k) {
+                alloc key := f"{open[LINE]}:{open[FROM]}"
+                if has_key(by, key) { by[key].other := range_of(close) }
+                return length(stack) == 0
+            }, none)
+        }
+        for mark2 in out { if mark2.opens and mark2.other == none { mark2.wrong := true } }
+        return out
+    }
+    proc is_colored(x: List): Bool {
+        alloc s := x[SIGN]
+        alloc at := str_find(s, ":")
+        alloc r := self.signs_of(s[:at])[0]
+        alloc text := s[at + 1:]
+        if x[CLOSES] != none { return length(r.signs[text].colored) > 0 }
+        for _, how in r.signs { if text in how.colored { return true } }
+        return false
+    }
+}
+proc range_of(x: List): [Int] { return [x[LINE], x[FROM], x[LINE], x[TO]] }

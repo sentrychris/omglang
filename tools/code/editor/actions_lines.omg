@@ -1,0 +1,582 @@
+;;;omg
+
+# tools/code/editor/actions_lines.omg
+#
+# Commands about whole lines: copying, moving, deleting, joining, sorting them, what is at their ends; and large and small letters.
+
+import "../../browser/classes.omg" as classes
+import "../../browser/js/collate.omg" as collate
+import "../../lib/utf8.omg" as utf8
+import "../base/order.omg" as order
+import "../base/util.omg" as util
+import "../text/words.omg" as words
+import "acting.omg" as acting
+import "actions_words.omg" as wording
+import "cursors.omg" as cursors
+import "indent.omg" as indent
+import "patterns.omg" as patterns
+import "sense.omg" as sense
+import "steps.omg" as steps
+import "typing.omg" as typing
+
+proc start(wb) {
+    alloc a := acting.Acts(wb)
+    a.writes("editor.action.copyLinesUpAction", "Copy Line Up", proc(e, args) { return copy_lines(e, false) })
+    a.writes("editor.action.copyLinesDownAction", "Copy Line Down", proc(e, args) { return copy_lines(e, true) })
+    a.writes("editor.action.duplicateSelection", "Duplicate Selection", proc(e, args) {
+        return acting.run(e, [cursors.is_empty(s) ? copied(e.model, s, true, false) : (proc() {
+            alloc r := cursors.range_of(s)
+            return {edits: [[[r[2], r[3], r[2], r[3]], e.model.text_in(r)]], after: "all"}
+        })() for s in e.selections])
+    })
+    a.writes("editor.action.moveLinesUpAction", "Move Line Up", proc(e, args) { return move_lines(e, false) })
+    a.writes("editor.action.moveLinesDownAction", "Move Line Down", proc(e, args) { return move_lines(e, true) })
+    a.writes("editor.action.deleteLines", "Delete Line", proc(e, args) { return delete_lines(e) })
+    a.writes("editor.action.joinLines", "Join Lines", proc(e, args) { return join_lines(e) })
+    a.writes("editor.action.sortLinesAscending", "Sort Lines Ascending", proc(e, args) { return sort_lines(e, false) })
+    a.writes("editor.action.sortLinesDescending", "Sort Lines Descending", proc(e, args) { return sort_lines(e, true) })
+    a.writes("editor.action.reverseLines", "Reverse Lines", proc(e, args) { return reverse_lines(e) })
+    a.writes("editor.action.removeDuplicateLines", "Delete Duplicate Lines", proc(e, args) { return drop_doubles(e) })
+    a.writes("editor.action.trimTrailingWhitespace", "Trim Trailing Whitespace", proc(e, args) { return trim(e, acting.arg(args, "reason", "") == "auto-save") })
+    a.writes("editor.action.insertFinalNewLine", "Insert Final New Line", proc(e, args) { return final_line(e) })
+    a.writes("editor.action.indentLines", "Indent Line", proc(e, args) { return acting.shown(e, typing.shift_all(e, false)) })
+    a.writes("editor.action.outdentLines", "Outdent Line", proc(e, args) { return acting.shown(e, typing.outdent(e)) })
+    proc letters(id, title, fn) {
+        return a.writes("editor.action.transformTo" + id, "Transform to " + title, proc(e, args) { return change_words(e, fn) })
+    }
+    letters("Uppercase", "Uppercase", upper)
+    letters("Lowercase", "Lowercase", lower)
+    letters("Titlecase", "Title Case", titled)
+    letters("Snakecase", "Snake Case", snake)
+    letters("Camelcase", "Camel Case", camel)
+    letters("Pascalcase", "Pascal Case", pascal)
+    letters("Kebabcase", "Kebab Case", kebab)
+    return none
+}
+proc text_of(m, line: Int): String { return bytes_to_string(m.line(line)) }
+# The selections in the order of the text: [[selection, its number], ...]
+proc sorted(e): [List] { return [[e.selections[i], i] for i in cursors.order([cursors.range_of(s) for s in e.selections], cursors.by_start)] }
+# Which of these begin in the line where another one ends: only one of them counts.
+proc doubles(list: [List]): [Bool] {
+    alloc out := list_repeat(false, length(list))
+    alloc k := 0
+    for i in 1..length(list) {
+        if cursors.range_of(list[k][0])[2] != cursors.range_of(list[i][0])[0] {
+            # as in VS Code, the first one is asked until it loses
+            continue
+        }
+        if list[k][1] < list[i][1] { out[i] := true } else {
+            out[k] := true
+            k := i
+        }
+    }
+    return out
+}
+# A selection that ends at the beginning of a line does not take that line in: [range, whether the end was moved]
+proc trimmed(m, r: [Int]): List {
+    return r[0] < r[2] and r[3] == 0 ? [[r[0], r[1], r[2] - 1, m.line_length(r[2] - 1)], true] : [r, false]
+}
+proc turned(r: [Int], back: Bool): [Int] { return back ? [r[2], r[3], r[0], r[1]] : r }
+
+proc copy_lines(e, down: Bool) {
+    alloc list := sorted(e)
+    alloc skip := doubles(list)
+    return acting.run(e, [copied(e.model, one[0], down, skip[i]) for i, one in list])
+}
+proc copied(m, s: [Int], down: Bool, skip: Bool): Dict {
+    alloc back := cursors.is_backward(s)
+    alloc [r, moved] := trimmed(m, cursors.range_of(s))
+    alloc text := m.text_in([r[0], 0, r[2], m.line_length(r[2])])
+    alloc more := text == "" and down ? 1 : 0
+    alloc more_end := more + (moved ? 1 : 0)
+    alloc edits := []
+    alloc n := m.line_length(r[2])
+    if skip {
+        edits := [r[2] + 1 < m.line_count() ? [[r[2], n, r[2] + 1, 0], "\n"] : [[r[2], n, r[2] + 1, 0], ""]]
+    } elif down { edits := [[[r[0], 0, r[0], 0], text + "\n"]] } else { edits := [[[r[2], n, r[2], n], "\n" + text]] }
+    alloc held := cursors.held(m, turned(r, back))
+    return {edits: edits, after: proc(_, carrier) {
+        alloc t := held(carrier)
+        if more == 0 and more_end == 0 { return t }
+        alloc q := cursors.range_of(t)
+        return turned([q[0] + more, more > 0 ? 0 : q[1], q[2] + more_end, more_end > 0 ? 0 : q[3]], back)
+    }}
+}
+
+# --- moving lines ---
+
+# A text in which lines have other places, for the rules about indentation: `map(line)` says where it is, `texts` those that are different.
+class Moved {
+    proc init(m, map: Proc, texts: Dict) {
+        self.m := m
+        self.map := map
+        self.texts := texts
+        self.language := m.language
+        self.tokens := self
+    }
+    proc line_count(): Int { return self.m.line_count() }
+    proc line(i: Int): Bytes { return has_key(self.texts, i) ? string_bytes(self.texts[i]) : self.m.line(self.map(i)) }
+    proc line_length(i: Int): Int { return length(self.line(i)) }
+    proc raw(i: Int): Bytes { return self.m.line(self.map(i)) }
+    # The language at the beginning of a line is that of the line which was there before, as in VS Code.
+    proc language_of(i: Int): String { return sense.language_at(self.m, i, 0) }
+    proc pieces(i: Int): [List] { return sense.pieces(self.m, self.map(i)) }
+}
+proc width(lead: String, tab: Int): Int {
+    alloc n := 0
+    for c in lead { n += c == "\t" ? tab : 1 }
+    return n
+}
+proc made_of(w, n: Int): String { return n <= 0 ? "" : (w.blanks ? indent.blanks_of(n) : indent.tabs_of(n // w.tab) + indent.blanks_of(n % w.tab)) }
+proc unindented(s: String): String {
+    alloc i := 0
+    loop i < length(s) and indent.is_space(s[i]) { i += 1 }
+    return s[i:]
+}
+proc move_lines(e, down: Bool) { return acting.run(e, [moved(e, s, down) for s in e.selections]) }
+proc moved(e, s: [Int], down: Bool): Dict? {
+    alloc m := e.model
+    alloc whole := cursors.range_of(s)
+    if down and whole[2] == m.line_count() - 1 or not down and whole[0] == 0 { return none }
+    alloc [r, ends_early] := trimmed(m, whole)
+    alloc back := cursors.is_backward(s) and not cursors.is_empty(r)
+    alloc edits := []
+    if r[0] == r[2] and m.line_length(r[0]) == 0 {
+        # an empty line changes places with its neighbour
+        alloc other := down ? r[0] + 1 : r[0] - 1
+        if m.line_length(other) == 0 { edits := [[[0, 0, 0, 0], none]] } else {
+            edits := [[[r[0], 0, r[0], 0], text_of(m, other)], [[other, 0, other, m.line_length(other)], ""]]
+        }
+        alloc keeps := cursors.held(m, [other, 0, other, 0])
+        return {edits: edits, after: proc(_, carrier) {
+            alloc t := keeps(carrier)
+            return ends_early ? [t[0], t[1], t[2] + 1, 0] : t
+        }}
+    }
+    alloc w := indent.Ways(e)
+    alloc shift := 0                   # how much further in the lines go
+    alloc automatic := is_automatic(w, r)
+    alloc line := down ? r[2] + 1 : r[0] - 1
+    alloc text := text_of(m, line)
+    if down {
+        append(edits, [[line - 1, m.line_length(line - 1), line, m.line_length(line)], ""])
+        if automatic {
+            alloc by := beside(w, line, r[0] - 1)
+            alloc now := indent.lead_of(m.line(line))
+            if by != none { text := made_of(w, by + width(now, w.tab)) + unindented(text) } else {
+                alloc good := with(e, Moved(m, proc(i) { return i == r[0] ? line : i }, {})).good(r[0], w.language_at([line, 0]))
+                if good != none and width(good, w.tab) != width(now, w.tab) { text := made_of(w, width(good, w.tab)) + unindented(text) }
+            }
+            append(edits, [[r[0], 0, r[0], 0], text + "\n"])
+            alloc below := beside_text(w, r[0], line, text)
+            if below != none { shift := below } else {
+                alloc texts := {}
+                texts[r[0]] := text
+                alloc fine := with(e, Moved(m, proc(i2) { return i2 == r[0] ? line : (i2 > r[0] and i2 <= r[2] + 1 ? i2 - 1 : i2) }, texts)).good(r[0] + 1, w.language_at([line, 0]))
+                if fine != none { shift := width(fine, w.tab) - width(indent.lead_of(m.line(r[0])), w.tab) }
+            }
+        } else { append(edits, [[r[0], 0, r[0], 0], text + "\n"]) }
+    } else {
+        append(edits, [[line, 0, line + 1, 0], ""])
+        append(edits, [[r[2], m.line_length(r[2]), r[2], m.line_length(r[2])], "\n" + text])
+        if automatic {
+            alloc by2 := beside(w, r[0], r[0] - 2)
+            if by2 != none { shift := by2 } else {
+                alloc good2 := with(e, Moved(m, proc(i3) { return i3 == line ? r[0] : i3 }, {})).good(line, w.language_at([r[0], 0]))
+                if good2 != none { shift := width(good2, w.tab) - width(indent.lead_of(m.line(r[0])), w.tab) }
+            }
+        }
+    }
+    alloc shrinks := false
+    if shift != 0 {
+        for k in r[0]..=r[2] {
+            alloc lead := indent.lead_of(m.line(k))
+            alloc new := made_of(w, width(lead, w.tab) + shift)
+            if new == lead { continue }
+            append(edits, [[k, 0, k, length(lead)], new])
+            if k == r[2] and r[3] <= length(lead) and new == "" { shrinks := true }
+        }
+    }
+    alloc held := cursors.held(m, turned(r, back))
+    return {edits: edits, after: proc(_, carrier) {
+        alloc q := cursors.range_of(held(carrier))
+        if ends_early { q := [q[0], q[1], q[2] + 1, 0] }
+        if shrinks and q[0] < q[2] { q := [q[0], q[1], q[2], 1] }
+        return turned(q, back)
+    }}
+}
+proc with(e, m): indent.Ways {
+    alloc w := indent.Ways(e)
+    w.m := m
+    return w
+}
+proc is_automatic(w, r: [Int]): Bool {
+    alloc one := w.language_at([r[0], 0])
+    return w.auto >= indent.FULL and one == w.language_at([r[2], 0]) and w.rules_of(one).indents != none
+}
+# How much further in a line goes when it comes after line `above`, by the rules for Enter, or none if they say nothing
+proc beside(w, line: Int, above: Int): Int? {
+    alloc k := above
+    loop k >= 0 and is_blank_line(w.m.line(k)) { k -= 1 }
+    if k < 0 or line >= w.m.line_count() { return none }
+    alloc n := w.m.line_length(k)
+    return by_enter(w, line, w.enter_action([k, n, k, n]))
+}
+proc beside_text(w, line: Int, above: Int, text: String): Int? {
+    if is_blank_line(string_bytes(text)) { return beside(w, line, line - 1) }
+    alloc n := w.m.line_length(above)
+    return by_enter(w, line, w.enter_action([above, n, above, n]))
+}
+proc is_blank_line(b: Bytes): Bool { return steps.first_sign(b) < 0 }
+proc by_enter(w, line: Int, a): Int? {
+    if a == none { return none }
+    alloc text := a.how == "outdent" ? w.unshift(a.lead) + a.add : (a.how == "indentOutdent" ? a.lead : a.lead + a.add)
+    alloc here := text_of(w.m, line)
+    if str_find(unindented(here), unindented(text)) < 0 { return none }
+    alloc lead := indent.lead_in(text)
+    alloc x := w.main().indents
+    if x != none and patterns.test(x.less, here) { lead := w.unshift(lead) }
+    return width(lead, w.tab) - width(indent.lead_in(here), w.tab)
+}
+
+# --- deleting and joining ---
+
+proc delete_lines(e) {
+    alloc m := e.model
+    if m.line_count() == 1 and m.line_length(0) == 0 { return none }
+    alloc list := []
+    for s in e.selections {
+        alloc r := cursors.range_of(s)
+        append(list, [r[0], 0, r[0] < r[2] and r[3] == 0 ? r[2] - 1 : r[2], 0, steps.units(m.line(s[2]), 0, s[3])])
+    }
+    list := [list[i] for i in cursors.order(list, cursors.by_start)]
+    alloc some := [list[0]]
+    for i2 in 1..length(list) {
+        alloc last := some[length(some) - 1]
+        if last[2] + 1 >= list[i2][0] { last[2] := list[i2][2] } else { append(some, list[i2]) }
+    }
+    alloc edits := []
+    alloc after := []
+    alloc gone := 0
+    for one in some {
+        alloc [a, z] := [one[0], one[2]]
+        alloc r2 := [a, 0, z, m.line_length(z)]
+        alloc line := a
+        if z + 1 < m.line_count() { r2 := [a, 0, z + 1, 0] } elif a > 0 {
+            line := a - 1
+            r2 := [line, m.line_length(line), z, m.line_length(z)]
+        }
+        append(edits, {range: r2, text: ""})
+        append(after, [line - gone, one[4]])
+        gone += z - a + 1
+    }
+    # a caret keeps its column, as far as there is one
+    e.model.stop()
+    e.cursors.edit(edits, none, true)
+    e.cursors.set([cursors.state_at(at_units(m, p), 0) for p in after], "edit")
+    e.model.set_after(e.selections)
+    e.model.stop()
+    return e.reveal_caret()
+}
+
+# The place that is so many letters (UTF-16, as VS Code counts) into a line, or its end
+proc at_units(m, p: [Int]): [Int] {
+    if p[0] >= m.line_count() { return m.end() }
+    alloc b := m.line(p[0])
+    return [p[0], util.least(length(b), steps.by_units(b, 0, p[1]))]
+}
+
+proc join_lines(e) {
+    alloc m := e.model
+    alloc main := e.selections[0]
+    alloc some := []
+    alloc last := none
+    for one in sorted(e) {
+        alloc s := one[0]
+        alloc r := cursors.range_of(s)
+        if last == none {
+            last := s
+            continue
+        }
+        alloc z := cursors.range_of(last)
+        if cursors.is_empty(z) and z[2] == r[0] { last := s } elif r[0] > z[2] + (cursors.is_empty(z) ? 1 : 0) {
+            append(some, last)
+            last := s
+        } else { last := [z[0], z[1], r[2], r[3]] }
+    }
+    append(some, last)
+    alloc edits := []
+    alloc rest := []
+    alloc first := main
+    alloc gone := 0
+    for t in some {
+        alloc r3 := cursors.range_of(t)
+        alloc one_line := r3[0] == r3[2]
+        alloc end := one_line ? (r3[0] + 1 < m.line_count() ? r3[0] + 1 : r3[0]) : r3[2]
+        alloc text := text_of(m, r3[0])
+        alloc added := 0
+        for k in r3[0] + 1..=end {
+            alloc b := m.line(k)
+            alloc at := steps.first_sign(b)
+            if at < 0 {
+                added := 0
+                continue
+            }
+            alloc blank := text != ""
+            if blank and (text[length(text) - 1] == " " or text[length(text) - 1] == "\t") {
+                blank := false
+                loop length(text) > 0 and indent.is_space(text[length(text) - 1]) { text := text[:length(text) - 1] }
+                text += " "
+            }
+            text += (blank ? " " : "") + bytes_to_string(b[at:])
+            added := length(b) - at + (blank ? 1 : 0)
+        }
+        alloc all := [r3[0], 0, end, m.line_length(end)]
+        if not cursors.is_empty(all) {
+            alloc to := []
+            alloc line := r3[0] - gone
+            if cursors.is_empty(r3) {
+                alloc c := length(string_bytes(text)) - added
+                to := [line, c, line, c]
+            } elif one_line { to := [line, r3[1], line, r3[3]] } else { 
+                # so far from the end as it was from the end of its line
+                alloc tb := string_bytes(text)
+                to := [line, r3[1], line, steps.by_units(tb, 0, util.most(0, steps.units(tb, 0, length(tb)) - steps.units(m.line(r3[2]), r3[3], m.line_length(r3[2]))))]
+            }
+            append(edits, {range: all, text: text})
+            alloc p := cursors.range_of(main)
+            if not (cursors.before([all[2], all[3]], [p[0], p[1]]) or cursors.before([p[2], p[3]], [all[0], all[1]])) { first := to } else { append(rest, to) }
+        }
+        gone += end - r3[0]
+    }
+    return acting.edit(e, edits, [first, *rest])
+}
+
+# --- sorting ---
+
+# What sorting and the like is about: the lines of each selection, or all lines
+proc blocks(e): [[Int]] {
+    alloc s := cursors.range_of(e.selections[0])
+    return length(e.selections) == 1 and s[0] == s[2] ? [e.model.whole()] : [cursors.range_of(t) for t in e.selections]
+}
+# The place of a sign in the order of the collation, for a tab and ASCII; small letters before large ones when all else is the same.
+alloc places := none
+proc in_order(list: [String]): [String] {
+    if places == none { places := bytes_repeat(0, 128) }
+    if places[9] == 0 {
+        places[9] := 1
+        for c in 32..127 { places[c] := order.PLACES[c] + 1 }
+    }
+    alloc keys := []
+    alloc fine := true
+    for s in list {
+        alloc b: Bytes := string_bytes(s)
+        alloc k: Bytes := bytes_repeat(0, length(b))
+        for i, c2 in b {
+            if c2 > 126 or c2 < 32 and c2 != 9 {
+                fine := false
+                break
+            }
+            k[i] := places[c2]
+        }
+        if not fine { break }
+        append(keys, [bytes_to_string(k), s])
+    }
+    if fine {
+        return [one[1] for one in order.sorted(keys, proc(x, y) {
+            if x[0] != y[0] { return x[0] < y[0] ? -1 : 1 }
+            # "a" before "A": what is alike but for that is the other way round in ASCII
+            return x[1] == y[1] ? 0 : (x[1] > y[1] ? -1 : 1)
+        })]
+    }
+    # a space that keeps words together counts as a space
+    # and pictures come where signs do, after "~"
+    alloc how := {what: "variant", numbers: false, skip: false, first: "false"}
+    proc plain(s) {
+        alloc cps := utf8.cps(s)
+        alloc out := []
+        for c in cps { if c != 0x200D and c != 0xFE0F and not (c >= 0x1F3FB and c <= 0x1F3FF) { append(out, c == 0xA0 ? 32 : (c >= 0x1F000 and c < 0x20000 or c >= 0x2190 and c < 0x2C00 ? 126 : c)) } }
+        return text_from(out)
+    }
+    alloc pairs := [[plain(x2), x2] for x2 in list]
+    pairs := order.sorted(pairs, proc(x3, y3) {
+        if x3[1] == y3[1] { return 0 }
+        alloc by := x3[0] == y3[0] ? 0 : collate.compare(x3[0], y3[0], how)
+        return by != 0 ? by : collate.compare(x3[1], y3[1], how)
+    })
+    return [p[1] for p in pairs]
+}
+proc sort_lines(e, down: Bool) {
+    alloc m := e.model
+    alloc edits := []
+    alloc held := []
+    alloc some := blocks(e)
+    for r in some {
+        alloc last := r[3] == 0 ? r[2] - 1 : r[2]
+        if r[0] >= last { return none }
+        alloc list := [text_of(m, k) for k in r[0]..=last]
+        alloc new := in_order(list)
+        if down { new := new[::-1] }
+        if new == list { return none }
+        append(edits, [[r[0], 0, last, m.line_length(last)], list_join(new, "\n")])
+    }
+    # the first selection goes with the text of the first block, and so on
+    return acting.run(e, [(proc() {
+        alloc keeps := cursors.held(m, length(some) == length(e.selections) and length(some) > 1 or cursors.range_of(s)[0] != cursors.range_of(s)[2] ? s : m.whole())
+        return {edits: [edits[i]], after: proc(_, carrier) { return keeps(carrier) }}
+    })() for i, s in e.selections])
+}
+proc drop_doubles(e) {
+    alloc m := e.model
+    if m.line_count() == 1 and m.line_length(0) == 0 { return none }
+    alloc one := cursors.range_of(e.selections[0])
+    alloc all := length(e.selections) == 1 and one[0] == one[2]
+    alloc edits := []
+    alloc after := []
+    alloc gone := 0
+    for r in blocks(e) {
+        alloc seen := {}
+        alloc list := []
+        for k in r[0]..=r[2] {
+            alloc s := text_of(m, k)
+            if has_key(seen, s) { continue }
+            seen[s] := true
+            append(list, s)
+        }
+        append(edits, {range: [r[0], 0, r[2], m.line_length(r[2])], text: list_join(list, "\n")})
+        alloc line := r[0] - gone
+        append(after, [line, 0, line + length(list) - 1, length(string_bytes(list[length(list) - 1]))])
+        gone += r[2] - r[0] + 1 - length(list)
+    }
+    # nothing was there twice: nothing for Undo
+    if gone == 0 { edits := [] }
+    return acting.edit(e, edits, all ? none : after)
+}
+proc reverse_lines(e) {
+    alloc m := e.model
+    alloc edits := []
+    alloc after := []
+    for i, r in blocks(e) {
+        alloc last := r[0] < r[2] and r[3] == 0 ? r[2] - 1 : r[2]
+        if last == m.line_count() - 1 and m.line_length(last) == 0 { last -= 1 }
+        if last < r[0] { last := r[0] }
+        append(edits, {range: [r[0], 0, last, m.line_length(last)], text: list_join([text_of(m, k) for k in r[0]..=last][::-1], "\n")})
+        alloc s := e.selections[i]
+        proc other(line) { return line <= last ? last - line + r[0] : line }
+        append(after, [other(s[0]), steps.units(m.line(s[0]), 0, s[1]), other(s[2]), steps.units(m.line(s[2]), 0, s[3])])
+    }
+    alloc done := acting.edit(e, edits, none)
+    e.cursors.set([cursors.state_of([*at_units(m, [s2[0], s2[1]]), *at_units(m, [s2[2], s2[3]])]) for s2 in after], "edit")
+    m.set_after(e.selections)
+    return done
+}
+
+# --- the ends of lines ---
+
+# Where blanks at the ends of lines go: [[line, column, line, end], ...]. carets: what is before them stays
+proc blanks_at_ends(e, carets: [[Int]], in_strings: Bool): [[Int]] {
+    alloc m := e.model
+    alloc least := {}
+    for p in carets { least[p[0]] := util.most(p[1], least[p[0]] ?? 0) }
+    alloc out := []
+    for line in 0..m.line_count() {
+        alloc b: Bytes := m.line(line)
+        alloc n := length(b)
+        if n == 0 or not (b[n - 1] == 32 or b[n - 1] == 9) or (least[line] ?? 0) == n and n > 0 { continue }
+        loop n > 0 and (b[n - 1] == 32 or b[n - 1] == 9) { n -= 1 }
+        if not in_strings and m.tokens != none {
+            alloc list := sense.pieces(m, line)
+            alloc kind := list[sense.at(list, n == 0 ? 1 : n + 1)][1]
+            if kind == sense.STRING or kind == sense.REGEX { continue }
+        }
+        append(out, [line, util.most(n, least[line] ?? 0), line, length(b)])
+    }
+    return out
+}
+proc trim(e, careful: Bool) {
+    alloc wb := e.services
+    alloc in_strings := has_key(wb, "settings") ? (wb.settings.get_for("files.trimTrailingWhitespaceInRegexAndStrings", e.model.language) ?? true) == true : true
+    alloc s := e.selections[0]
+    alloc held := cursors.held(e.model, s)
+    alloc list := [{edits: [[r, ""] for r in blanks_at_ends(e, careful ? [[t[2], t[3]] for t in e.selections] : [], in_strings)], after: proc(_, carrier) { return held(carrier) }}]
+    if length(list[0].edits) == 0 { return none }
+    return acting.run(e, list)
+}
+proc final_line(e) {
+    alloc m := e.model
+    alloc last := m.end()
+    alloc held := cursors.held(m, e.selections[0])
+    return acting.run(e, [{edits: [[[*last, *last], "\n"]], after: proc(_, carrier) { return held(carrier) }}])
+}
+
+# --- letters ---
+
+# What is selected, or the word at the caret, in other letters
+proc change_words(e, fn: Proc) {
+    alloc m := e.model
+    alloc edits := []
+    for s in e.selections {
+        alloc r := cursors.range_of(s)
+        if cursors.is_empty(r) {
+            alloc w := wording.word_at(e, r)
+            if w == none { continue }
+            r := [r[0], w[0], r[0], w[1]]
+        }
+        append(edits, {range: r, text: fn(m.text_in(r))})
+    }
+    return acting.edit(e, edits, none)
+}
+proc text_from(cps): String { return utf8.encode(cps) }
+proc upper(s: String): String { return text_from(classes.in_capitals(utf8.cps(s))) }
+proc lower(s: String): String { return text_from(classes.in_small(utf8.cps(s))) }
+alloc known := {}
+# All matches of a pattern become what `fn(text of the match, texts of its groups)` says.
+proc replaced(s: String, source: String, fn: Proc): String {
+    if not has_key(known, source) { known[source] := patterns.compile({pattern: source, flags: "mu"}) }
+    alloc p := known[source]
+    alloc out := []
+    alloc at := 0
+    alloc from := 0
+    loop from <= length(s) {
+        alloc r := patterns.find(p, s, from)
+        if r == none { break }
+        append(out, s[at:r[0]])
+        append(out, fn(s[r[0]:r[1]], [r[2 * k] < 0 ? "" : s[r[2 * k]:r[2 * k + 1]] for k in 1..length(r) // 2]))
+        at := r[1]
+        from := r[1] > r[0] ? r[1] : r[1] + 1
+    }
+    append(out, s[at:])
+    return list_join(out, "")
+}
+proc titled(s: String): String { return replaced(lower(s), "(^|[^\\p{L}\\p{N}']|((^|\\P{L})'))\\p{L}", proc(t, g) { return upper(t) }) }
+proc snake(s: String): String {
+    s := replaced(s, "(\\p{Ll})(\\p{Lu})", proc(t, g) { return g[0] + "_" + g[1] })
+    return lower(replaced(s, "(\\p{Lu}|\\p{N})(\\p{Lu})(\\p{Ll})", proc(t, g) { return g[0] + "_" + g[1] + g[2] }))
+}
+proc kebab(s: String): String {
+    s := replaced(s, "(\\S)(_)(\\S)", proc(t, g) { return g[0] + "-" + g[2] })
+    s := replaced(s, "(\\p{Ll})(\\p{Lu})", proc(t, g) { return g[0] + "-" + g[1] })
+    return lower(replaced(s, "(\\p{Lu}|\\p{N})(\\p{Lu}\\p{Ll})", proc(t, g) { return g[0] + "-" + g[1] }))
+}
+proc first_large(s: String): String { return s == "" ? "" : upper(s[0]) + s[1:] }
+proc split(s: String, source: String): [String] {
+    alloc cut := replaced(s, source, proc(t, g) { return "\u{0}" })
+    alloc out := [""]
+    for c in cut { if c == "\u{0}" { append(out, "") } else { out[length(out) - 1] += c } }
+    return out
+}
+proc camel(s: String): String {
+    alloc list := split(s, str_find(s, "\n") >= 0 ? "[_-]+" : "[_\\s-]+")
+    alloc out := replaced(list[0], "^(\\p{Lu}[^\\p{Lu}])", proc(t, g) { return lower(t) })
+    for i in 1..length(list) { out += first_large(list[i]) }
+    return out
+}
+proc pascal(s: String): String {
+    alloc out := ""
+    for w in split(replaced(s, "\\.", proc(t, g) { return ".\u{0}" }), "[_ \\t\\0-]") {
+        alloc t := first_large(w)
+        alloc all := length(t) > 1 and patterns.test(patterns.compile({pattern: "^\\p{Lu}+$", flags: "mu"}), t)
+        out += all ? t[0] + lower(t[1:]) : t
+    }
+    return out
+}

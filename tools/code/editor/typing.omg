@@ -1,0 +1,753 @@
+;;;omg
+
+# tools/code/editor/typing.omg
+#
+# What keys write: a sign at each caret, with brackets and quotes that close themselves, indentation, writing over what is there; Enter, Tab,
+# Backspace, Delete; cutting and pasting. Each proc takes the editor. tests/code/edit_test.omg has VS Code's answers.
+#
+#     typing.write(e, "(")                       as if it came from the keyboard, sign by sign
+#     typing.put_in(e, "text")                   without any of that
+#     typing.enter(e) .tab(e) .outdent(e) .erase_left(e) .erase_right(e)
+#     typing.paste(e, text, {line, parts, block})
+#     typing.cut(e)
+
+import "../text/model.omg" as models
+import "../text/words.omg" as words
+import "brackets.omg" as brackets
+import "cursors.omg" as cursors
+import "indent.omg" as indent
+import "patterns.omg" as patterns
+import "sense.omg" as sense
+import "steps.omg" as steps
+
+# Writing over what is there, instead of in front of it: for all editors, as the key Insert does.
+alloc over := false
+proc is_over(): Bool { return over }
+proc set_over(yes: Bool) {
+    over := yes
+    return none
+}
+
+proc is_quote(s: String): Bool { return s == "'" or s == "\"" or s == "`" }
+proc is_typing(kind: Int): Bool { return kind == cursors.TYPE or kind == cursors.FIRST_SPACE or kind == cursors.MORE_SPACE }
+proc kind_of(text: String, last: Int): Int {
+    if text == " " { return last == cursors.FIRST_SPACE or last == cursors.MORE_SPACE ? cursors.MORE_SPACE : cursors.FIRST_SPACE }
+    return cursors.TYPE
+}
+# Does Undo stop between these two?
+proc stops(last: Int, kind: Int): Bool {
+    if is_typing(last) and not is_typing(kind) { return true }
+    if last == cursors.FIRST_SPACE { return false }
+    return (last == cursors.MORE_SPACE ? cursors.FIRST_SPACE : last) != (kind == cursors.MORE_SPACE ? cursors.FIRST_SPACE : kind)
+}
+proc written(r: [Int], text: String, blank: Bool): Dict { return {edits: [[r, text]], after: "end", blank: blank} }
+proc over_range(m, s: [Int], text: String): [Int] {
+    alloc r := cursors.range_of(s)
+    alloc n := steps.units(string_bytes(text), 0, length(string_bytes(text))) - (cursors.is_empty(r) ? 0 : 1)
+    if n <= 0 { return r }
+    alloc b := m.line(r[2])
+    alloc c := r[3]
+    loop n > 0 and c < length(b) {
+        n -= b[c] >= 0xF0 ? 2 : 1
+        c := steps.after(b, c, length(b))
+    }
+    return [r[0], r[1], r[2], c]
+}
+proc put_over(m, s: [Int], text: String): Dict { return written(over ? over_range(m, s, text) : cursors.range_of(s), text, false) }
+
+proc write(e, text: String) {
+    if e.model == none or not e.cursors.may_write() { return none }
+    e.on_will_type.fire(text)
+    alloc b := string_bytes(text)
+    alloc i := 0
+    loop i < length(b) {
+        alloc j := steps.next(b, i)
+        if j <= i { j := i + 1 }
+        sign(e, bytes_to_string(b[i:j]))
+        i := j
+    }
+    e.reveal_caret()
+    e.on_type.fire(text)
+    return none
+}
+# One sign at each caret.
+proc sign(e, ch: String) {
+    if ch == "\n" or ch == "\r\n" { return enter(e) }
+    alloc w := indent.Ways(e)
+    alloc c := e.cursors
+    alloc m := e.model
+    alloc sels := e.selections
+    alloc r := w.main()
+    if indented(e, w, r, ch) { return none }
+    if over_closed(e, r, ch) {
+        return c.run([written([s[2], s[3], s[2], steps.after(m.line(s[2]), s[3], m.line_length(s[2]))], ch, false) for s in sels], cursors.TYPE, stops(c.last_edit, cursors.TYPE), false)
+    }
+    alloc pair := closing(e, w, r, ch)
+    if pair != none { return close_pair(e, [written(s2, ch, true) for s2 in sels], ch, pair) }
+    if surrounds(e, r, ch) {
+        alloc close := r.surrounds[ch]
+        return c.run([(proc() {
+            alloc a := cursors.range_of(s3)
+            return {edits: [[[a[0], a[1], a[0], a[1]], ch], [[a[2], a[3], a[2], a[3]], close]], after: proc(places, _) {
+                alloc p := places[0]
+                # what closes it may be nothing: "$" in front of a selection
+                if length(places) < 2 { return [p[2], p[3], a[2], a[3] + (a[2] == a[0] ? p[3] - p[1] : 0)] }
+                alloc q := places[1]
+                return [p[2], p[3], q[2], q[3] - length(string_bytes(close))]
+            }}
+        })() for s3 in sels], cursors.OTHER, true, true)
+    }
+    if length(sels) == 1 and cursors.is_empty(sels[0]) and has_key(r.electric, ch) {
+        alloc how := electric(e, w, ch, [sels[0][2], sels[0][3]])
+        if how != none { return c.run([written([sels[0][2], 0, sels[0][2], sels[0][3]], how, false)], kind_of(how, c.last_edit), false, true) }
+    }
+    alloc kind := kind_of(ch, c.last_edit)
+    return c.run([put_over(m, s4, ch) for s4 in sels], kind, stops(c.last_edit, kind), false)
+}
+# A text at each caret, as it is.
+proc put_in(e, text: String) {
+    if e.model == none or not e.cursors.may_write() { return false }
+    alloc kind := kind_of(text, e.cursors.last_edit)
+    return e.cursors.run([written(cursors.range_of(s), text, false) for s in e.selections], kind, stops(e.cursors.last_edit, kind), false)
+}
+
+# --- indentation while writing ---
+
+# `}` or `end` goes back to where it belongs. Only when that is so at each caret.
+proc indented(e, w, r: Dict, ch: String): Bool {
+    if w.auto < indent.FULL or w.main().indents == none and not is_mixed(e) { return false }
+    alloc leads := []
+    alloc sels := e.selections
+    alloc m := e.model
+    for s in sels {
+        alloc a := cursors.range_of(s)
+        alloc lead := w.typed(a, ch, has_key(r.opens_by_end, ch))
+        if lead == none { return false }
+        alloc now := indent.lead_of(m.line(a[0]))
+        if length(now) > a[1] { now := now[:a[1]] }
+        if lead == w.normal(now) { return false }
+        append(leads, lead)
+    }
+    alloc pair := closing(e, w, r, ch)
+    alloc later := pair != none and length(pair[0]) > length(ch)
+    alloc list := []
+    for i, s2 in sels {
+        alloc a2 := cursors.range_of(s2)
+        alloc b := m.line(a2[0])
+        alloc first := steps.first_sign(b)
+        alloc text := w.normal(leads[i])
+        text += before_caret(b, first, a2[1])
+        alloc place := [a2[0], 0, a2[2], a2[3]]
+        if pair != none and not later {
+            alloc n := length(string_bytes(pair[1]))
+            append(list, {edits: [[place, text + ch + pair[1]]], after: {off: [0, 0 - n]}, blank: false, close: {open: ch, close: pair[1]}})
+        } else { append(list, written(place, text + ch, true)) }
+    }
+    if later { return close_pair(e, list, ch, pair) != 0 }
+    e.cursors.run(list, cursors.TYPE, true, false)
+    return true
+}
+proc is_mixed(e): Bool {
+    for s in e.selections { if sense.language_at(e.model, s[2], s[3]) != e.model.language { return true } }
+    return false
+}
+# A bracket that closes something further up, as the first sign of its line, gets the indentation of the line where that was opened: the new
+# beginning of the line, or none.
+proc electric(e, w, ch: String, p: [Int]): String? {
+    alloc m := e.model
+    alloc b := m.line(p[0])
+    alloc list := sense.pieces(m, p[0])
+    alloc s := sense.scope(list, p[1])
+    if sense.is_text(list[sense.at(list, p[1])][1]) { return none }
+    alloc r := w.rules_of(s[2])
+    if not r.has_brackets { return none }
+    alloc text := b[s[0]:p[1]] + string_bytes(ch)
+    alloc hit := last_bracket(r, text)
+    if hit == none or r.is_bracket[hit[1]][1] { return none }
+    if not indent.all_blank(b[:s[0] + hit[0]]) { return none }
+    alloc place := [p[0], s[0] + hit[0]]
+    alloc open := brackets.of(w.wb, m).opened(hit[1], s[2], place)
+    if open == none or open[0] == p[0] { return none }
+    alloc first := steps.first_sign(b)
+    return w.normal(indent.lead_of(m.line(open[0]))) + before_caret(b, first, p[1]) + ch
+}
+# What stands between the first sign of a line and the caret, and with the caret in the indentation the blanks up to that sign, as in VS Code.
+proc before_caret(b: Bytes, first: Int, at: Int): String {
+    return first < 0 ? "" : bytes_to_string(first < at ? b[first:at] : b[at:first])
+}
+proc last_bracket(r: Dict, b: Bytes): List? {
+    alloc best := none
+    for text, _ in r.is_bracket {
+        alloc s := string_bytes(text)
+        alloc at := length(b) - length(s)
+        loop at >= 0 {
+            if (best == none or at + length(s) > best[0] + length(string_bytes(best[1])) or at + length(s) == best[0] + length(string_bytes(best[1])) and length(s) > length(string_bytes(best[1]))) and is_there(b, at, s) {
+                best := [at, text]
+                break
+            }
+            at -= 1
+        }
+    }
+    return best
+}
+proc is_there(b: Bytes, at: Int, s: Bytes): Bool {
+    for i, c in s {
+        alloc d := b[at + i]
+        if d >= 65 and d <= 90 { d += 32 }
+        if d != c { return false }
+    }
+    alloc n := at + length(s)
+    if is_name(s[0]) and at > 0 and is_name(b[at - 1]) { return false }
+    return not (is_name(s[length(s) - 1]) and n < length(b) and is_name(b[n]))
+}
+proc is_name(c: Int): Bool { return c >= 97 and c <= 122 or c >= 65 and c <= 90 or c >= 48 and c <= 57 or c == 95 }
+
+# --- what closes itself ---
+
+proc letter_at(b: Bytes, i: Int): String { return i < length(b) ? bytes_to_string(b[i:steps.after(b, i, length(b))]) : "" }
+proc begins_at(b: Bytes, i: Int, s: String): Bool {
+    alloc t := string_bytes(s)
+    if i + length(t) > length(b) or i < 0 { return false }
+    for k, c in t { if b[i + k] != c { return false } }
+    return true
+}
+
+# Is the sign typed the one that was put in for the user and stands behind each caret?
+proc over_closed(e, r: Dict, ch: String): Bool {
+    alloc how := e.options["autoClosingOvertype"] ?? "auto"
+    if how == "never" or not has_key(r.closes, ch) { return false }
+    alloc quote := is_quote(ch)
+    for s in e.selections {
+        if not cursors.is_empty(s) { return false }
+        alloc b := e.model.line(s[2])
+        if not begins_at(b, s[3], ch) { return false }
+        if quote and s[3] > 1 and b[s[3] - 1] == 92 { return false }
+        if how == "auto" and not e.cursors.is_closed_here([s[2], s[3]]) { return false }
+    }
+    return true
+}
+# What is to be put behind each caret when `ch` is typed: [the whole opening text, its closing text], or none
+proc closing(e, w, r: Dict, ch: String): [String]? {
+    alloc m := e.model
+    alloc some := r.opens_by_end[ch] ?? none
+    if some == none { return none }
+    alloc sels := e.selections
+    for s in sels { if not cursors.is_empty(s) { return none } }
+    # the longest that ends with it
+    alloc pair := none
+    for p in some {
+        if pair != none and length(p.open) <= length(pair.open) { continue }
+        alloc n := length(string_bytes(p.open)) - length(string_bytes(ch))
+        alloc fits := true
+        for s2 in sels {
+            if n > 0 and not begins_at(m.line(s2[2])[:s2[3]], s2[3] - n, p.open[:length(p.open) - length(ch)]) { fits := false }
+            if fits and p.before != none and not patterns.test(p.before, bytes_to_string(m.line(s2[2])[:s2[3]]) + ch) { fits := false }
+            if not fits { break }
+        }
+        if fits { pair := p }
+    }
+    if pair == none { return none }
+    alloc quote := is_quote(ch)
+    alloc comment := not quote and r.comments.open != "" and str_find(pair.open, r.comments.open) >= 0
+    alloc how := e.options[quote ? "autoClosingQuotes" : (comment ? "autoClosingComments" : "autoClosingBrackets")] ?? "languageDefined"
+    if how == "never" { return none }
+    alloc before := quote ? r.before_quotes : r.before_brackets
+    alloc inner := contained(r, pair)
+    alloc inner_there := true
+    alloc table := none
+    for s3 in sels {
+        alloc b := m.line(s3[2])
+        alloc c := s3[3]
+        if inner != "" and not begins_at(b, c, inner) { inner_there := false }
+        if c < length(b) {
+            alloc after := letter_at(b, c)
+            if not is_before_close(r, b, c) and not (how == "always" or how == "beforeWhitespace" and (after == " " or after == "\t") or how == "languageDefined" and after in before) { return none }
+        }
+        if not quote and not comment and how != "always" and brackets.of(w.wb, m).has_wrong(pair.open, sense.language_at(m, s3[2], c), [s3[2], c]) { return none }
+        if length(pair.open) == 1 and (ch == "'" or ch == "\"") and how != "always" and c > 0 {
+            if table == none { table := words.table(e.options["wordSeparators"] ?? words_of()) }
+            if words.class_of(table, b, steps.before(b, c)) == 0 { return none }
+        }
+        alloc list := sense.pieces(m, s3[2])
+        if not is_fine(pair, list[sense.at(list, c > sense.scope(list, c)[0] ? c - 1 : c)][1]) { return none }
+        alloc other := neutral(pair)
+        if other != "" and not is_fine(pair, sense.kind_if(m, s3[2], c, other)) { return none }
+    }
+    alloc close := pair.close
+    if inner_there and inner != "" { close := close[:length(close) - length(inner)] }
+    return [pair.open, close]
+}
+proc words_of(): String { return "`~!@#$%^&*()-=+[{]}\\|;:'\",.<>/?" }
+proc is_fine(pair: Dict, kind: Int): Bool {
+    if kind == sense.STRING { return pair.in_string }
+    if kind == sense.COMMENT { return pair.in_comment }
+    if kind == sense.REGEX { return pair.in_regex }
+    return true
+}
+proc neutral(pair: Dict): String {
+    for c in "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ" { if c not in pair.open and c not in pair.close { return c } }
+    return ""
+}
+# With ( ) and (* *): what closes the shorter one is there already when the longer one is typed.
+proc contained(r: Dict, pair: Dict): String {
+    if length(pair.open) <= 1 or pair.close == "" { return "" }
+    alloc best := none
+    for p in r.closes_by_end[pair.close[length(pair.close) - 1]] ?? [] {
+        if p.open != pair.open and str_find(pair.open, p.open) >= 0 and length(p.close) <= length(pair.close) and pair.close[length(pair.close) - length(p.close):] == p.close {
+            if best == none or length(p.open) > length(best.open) { best := p }
+        }
+    }
+    return best == none ? "" : best.close
+}
+proc is_before_close(r: Dict, b: Bytes, c: Int): Bool {
+    alloc ch := letter_at(b, c)
+    for p in r.opens_by_start[ch] ?? [] { if begins_at(b, c, p.open) { return false } }
+    for p2 in r.closes_by_start[ch] ?? [] { if begins_at(b, c, p2.close) { return true } }
+    return false
+}
+# `list` types `ch`, then the pair is closed. With an opening text of several signs Undo takes back the closing one first.
+proc close_pair(e, list: [Dict], ch: String, pair: [String]) {
+    alloc c := e.cursors
+    alloc m := e.model
+    alloc n := length(string_bytes(pair[1]))
+    if length(pair[0]) <= length(ch) {
+        return c.run([{edits: [[s, ch + pair[1]]], after: {off: [0, 0 - n]}, close: {open: ch, close: pair[1]}} for s in e.selections], cursors.TYPE, true, false)
+    }
+    if not c.run(list, cursors.TYPE, true, true) or length(e.selections) != length(list) { return true }
+    for s2 in e.selections { if not cursors.is_empty(s2) or not begins_at(m.line(s2[2]), s2[3] - length(string_bytes(ch)), ch) { return true } }
+    return c.run([{edits: [[s3, pair[1]]], after: {off: [0, 0 - n]}, close: {open: ch, close: pair[1]}} for s3 in e.selections], cursors.TYPE, false, false)
+}
+proc surrounds(e, r: Dict, ch: String): Bool {
+    alloc how := e.options["autoSurround"] ?? "languageDefined"
+    alloc quote := is_quote(ch)
+    if not has_key(r.surrounds, ch) or not (how == "languageDefined" or how == (quote ? "quotes" : "brackets")) { return false }
+    alloc m := e.model
+    for s in e.selections {
+        if cursors.is_empty(s) { return false }
+        alloc a := cursors.range_of(s)
+        alloc some := false
+        for line in a[0]..=a[2] {
+            alloc b := m.line(line)
+            for i in (line == a[0] ? a[1] : 0)..(line == a[2] ? a[3] : length(b)) { if b[i] != 32 and b[i] != 9 { some := true  break } }
+            if some { break }
+        }
+        if not some { return false }
+        if quote and a[0] == a[2] and a[3] == a[1] + 1 and is_quote(bytes_to_string(m.line(a[0])[a[1]:a[3]])) { return false }
+    }
+    return true
+}
+
+# --- Enter ---
+
+proc enter(e) {
+    alloc w := indent.Ways(e)
+    alloc list := [new_line(w, cursors.range_of(s), false) for s in e.selections]
+    return e.cursors.run(list, cursors.TYPE, true, false)
+}
+# The command for a new line in place of a range. stays: the caret does not go to it
+proc new_line(w, r: [Int], stays: Bool): Dict {
+    proc plain(text) { return {edits: [[r, "\n" + text]], after: stays ? "start" : "end", blank: true} }
+    if w.auto == indent.NONE { return plain("") }
+    alloc m := w.m
+    alloc now := indent.lead_of(m.line(r[0]))
+    if length(now) > r[1] { now := now[:r[1]] }
+    if w.auto == indent.KEEP { return plain(w.normal(now)) }
+    alloc a := w.enter_action(r)
+    if a != none {
+        if a.how == "none" or a.how == "indent" { return plain(w.normal(a.lead + a.add)) }
+        if a.how == "indentOutdent" {
+            alloc outer := w.normal(a.lead)
+            alloc inner := w.normal(a.lead + a.add)
+            return {edits: [[r, "\n" + inner + "\n" + outer]], after: stays ? "start" : {off: [-1, length(inner) - length(outer)]}, blank: true}
+        }
+        if a.how == "outdent" { return plain(w.normal(w.unshift(a.lead) + a.add)) }
+    }
+    if w.auto >= indent.FULL {
+        alloc lead := w.below(r)
+        if lead != none {
+            alloc b := m.line(r[2])
+            alloc first := steps.first_sign(b)
+            alloc text := w.normal(lead)
+            alloc column := steps.columns(b, r[3], w.tab)
+            alloc end := first < 0 ? length(b) : (first > r[3] ? first : r[3])
+            alloc off := 0
+            if r[3] <= first {
+                if not w.blanks { column := (column + w.step - 1) // w.step }
+                off := column - length(text) < 0 ? column - length(text) : 0
+            }
+            return {edits: [[[r[0], r[1], r[2], end], "\n" + text]], after: stays ? "start" : {off: [0, off]}, blank: true}
+        }
+    }
+    return plain(w.normal(now))
+}
+# A line below or above that of each caret; the caret goes there.
+proc insert_line(e, above: Bool) {
+    alloc w := indent.Ways(e)
+    alloc m := e.model
+    alloc list := []
+    for s in e.selections {
+        alloc line := above ? s[2] - 1 : s[2]
+        append(list, line < 0 ? {edits: [[[0, 0, 0, 0], "\n"]], after: "start"} : new_line(w, [line, m.line_length(line), line, m.line_length(line)], false))
+    }
+    return e.cursors.run(list, cursors.OTHER, true, false)
+}
+# A new line behind each caret, which stays where it is.
+proc break_line(e) {
+    alloc w := indent.Ways(e)
+    return e.cursors.run([new_line(w, cursors.range_of(s), true) for s in e.selections], cursors.OTHER, true, false)
+}
+
+# --- Tab ---
+
+proc tab(e) {
+    alloc w := indent.Ways(e)
+    alloc m := e.model
+    alloc list := []
+    for s in e.selections {
+        alloc r := cursors.range_of(s)
+        if cursors.is_empty(r) {
+            alloc b := m.line(r[0])
+            if indent.all_blank(b) {
+                alloc text := w.normal(good_for_blank(w, r[0]) ?? "\t")
+                if not begins_at(b, 0, text) {
+                    append(list, written([r[0], 0, r[0], length(b)], text, true))
+                    continue
+                }
+            }
+            append(list, to_stop(w, r, true))
+        } elif r[0] == r[2] and (r[1] != 0 or r[3] != m.line_length(r[0])) { append(list, to_stop(w, r, false)) } else { append(list, shift_lines(w, s, false)) }
+    }
+    return e.cursors.run(list, cursors.OTHER, true, true)
+}
+proc to_stop(w, r: [Int], blank: Bool): Dict {
+    alloc text := w.blanks ? indent.blanks_of(w.step - steps.columns(w.m.line(r[0]), r[1], w.tab) % w.step) : "\t"
+    return written(r, text, blank)
+}
+proc good_for_blank(w, line: Int): String? {
+    alloc i := w.inherited(line, false)
+    alloc lead := ""
+    if i != none {
+        lead := i.lead
+        if i.more { lead := w.normal(w.shift(lead)) }
+    } elif line > 0 {
+        alloc k := line - 1
+        loop k >= 0 and indent.all_blank(w.m.line(k)) { k -= 1 }
+        if k < 0 { return none }
+        alloc n := w.m.line_length(k)
+        alloc a := w.enter_action([k, n, k, n])
+        if a != none { lead := a.lead + a.add }
+    }
+    return lead == "" ? none : lead
+}
+# The lines of a selection one step in, or out.
+proc shift_lines(w, s: [Int], out: Bool): Dict {
+    alloc m := w.m
+    alloc r := cursors.range_of(s)
+    alloc last := r[3] == 0 and r[2] > r[0] ? r[2] - 1 : r[2]
+    alloc one := r[0] == last
+    alloc empty := cursors.is_empty(r)
+    alloc edits := []
+    alloc at_end := false
+    alloc holds := false               # the beginning of the selection stays where it is
+    alloc extra := 0
+    if w.stops { at_end := empty and indent.all_blank(m.line(r[0])) } else { at_end := not out and empty and m.line_length(r[0]) == 0 }
+    for line in r[0]..=last {
+        alloc before := extra
+        extra := 0
+        alloc b := m.line(line)
+        alloc first := first_of(b)
+        if out and (length(b) == 0 or first == 0) or not one and not out and length(b) == 0 { continue }
+        if first < 0 { first := length(b) }
+        if not w.stops {
+            if out {
+                alloc n := first < w.step ? first : w.step
+                for i in 0..n {
+                    if b[i] == 9 {
+                        n := i + 1
+                        break
+                    }
+                }
+                append(edits, [[line, 0, line, n], ""])
+            } else {
+                append(edits, [[line, 0, line, 0], w.blanks ? indent.blanks_of(w.step) : "\t"])
+                if line == r[0] and not empty { holds := r[1] == 0 }
+            }
+            continue
+        }
+        if line > 0 and steps.columns(b, first, w.tab) % w.step != 0 {
+            # it is not at a stop: perhaps because of a rule like the one for " * " in comments
+            alloc z := m.line_length(line - 1)
+            alloc a := w.enter_action([line - 1, z, line - 1, z])
+            if a != none {
+                extra := before
+                for c in a.add {
+                    if c != " " or extra >= w.step { break }
+                    extra += 1
+                }
+                if a.remove > 0 { extra := extra > a.remove ? extra - a.remove : 0 }
+                for _ in 0..extra {
+                    if first == 0 or b[first - 1] != 32 { break }
+                    first -= 1
+                }
+            }
+        }
+        if out and first == 0 { continue }
+        append(edits, [[line, 0, line, first], out ? w.unshifted(b, first) : w.shifted(b, first)])
+        if line == r[0] and not empty { holds := r[1] <= first }
+    }
+    if length(edits) == 0 { return {edits: [], after: "end"} }
+    if at_end { return {edits: edits, after: proc(places, _) { return [places[0][2], places[0][3], places[0][2], places[0][3]] }} }
+    alloc kept := cursors.keep(m, s)
+    return {edits: edits, after: proc(places, carrier) {
+        alloc t := carrier.selection(s, empty ? (kept.before ? "before" : "after") : "")
+        if holds {
+            alloc q := cursors.range_of(t)
+            if q[1] > r[1] and q[0] == r[0] { return cursors.is_backward(t) ? [q[2], q[3], q[0], r[1]] : [q[0], r[1], q[2], q[3]] }
+        }
+        return t
+    }}
+}
+proc first_of(b: Bytes): Int {
+    alloc i := steps.lead(b)
+    return i == length(b) ? -1 : i
+}
+proc shift_all(e, out: Bool) {
+    alloc w := indent.Ways(e)
+    return e.cursors.run([shift_lines(w, s, out) for s in e.selections], cursors.OTHER, true, true)
+}
+proc outdent(e) { return shift_all(e, true) }
+
+# --- erasing ---
+
+# Backspace
+proc erase_left(e) {
+    alloc c := e.cursors
+    alloc m := e.model
+    if is_pair_here(e, e.selections) { return c.run([written([s[2], s[3] - 1, s[2], s[3] + 1], "", false) for s in e.selections], cursors.ERASE_LEFT, true, false) }
+    alloc w := indent.Ways(e)
+    alloc stop := c.last_edit != cursors.ERASE_LEFT
+    alloc list := []
+    for s2 in e.selections {
+        alloc r := left_of(w, s2)
+        if r[0] != r[2] { stop := true }
+        append(list, cursors.is_empty(r) ? none : written(r, "", false))
+    }
+    return c.run(list, cursors.ERASE_LEFT, stop, false)
+}
+proc left_of(w, s: [Int]): [Int] {
+    if not cursors.is_empty(s) { return cursors.range_of(s) }
+    alloc [line, c] := [s[2], s[3]]
+    if c == 0 { return line == 0 ? [0, 0, 0, 0] : [line - 1, w.m.line_length(line - 1), line, 0] }
+    alloc b := w.m.line(line)
+    if w.stops {
+        alloc first := first_of(b)
+        if c <= (first < 0 ? length(b) : first) {
+            return [line, steps.place(b, steps.last_stop(steps.columns(b, c, w.tab), w.step), w.tab), line, c]
+        }
+    }
+    return [line, steps.last_to_erase(b, c), line, c]
+}
+# Is each of these carets between the two halves of a pair that was closed for the user?
+proc is_pair_here(e, sels: [[Int]]): Bool {
+    alloc o := e.options
+    alloc brackets_how := o["autoClosingBrackets"] ?? "languageDefined"
+    alloc quotes_how := o["autoClosingQuotes"] ?? "languageDefined"
+    alloc how := o["autoClosingDelete"] ?? "auto"
+    if brackets_how == "never" and quotes_how == "never" or how == "never" { return false }
+    alloc r := indent.Ways(e).main()
+    for s in sels {
+        alloc b := e.model.line(s[2])
+        if not cursors.is_empty(s) or s[3] < 1 or s[3] >= length(b) or b[s[3] - 1] >= 0x80 { return false }
+        alloc ch := chr(b[s[3] - 1])
+        if not has_key(r.opens_by_end, ch) or (is_quote(ch) ? quotes_how : brackets_how) == "never" { return false }
+        alloc fits := false
+        for p in r.opens_by_end[ch] { if p.open == ch and length(p.close) == 1 and begins_at(b, s[3], p.close) { fits := true } }
+        if not fits or how == "auto" and not e.cursors.is_closed_here([s[2], s[3]]) { return false }
+    }
+    return true
+}
+# Delete
+proc erase_right(e) {
+    alloc c := e.cursors
+    alloc stop := c.last_edit != cursors.ERASE_RIGHT
+    alloc list := []
+    for s in e.selections {
+        alloc r := right_of(e, s)
+        if r[0] != r[2] { stop := true }
+        append(list, cursors.is_empty(r) ? none : written(r, "", false))
+    }
+    return c.run(list, cursors.ERASE_RIGHT, stop, false)
+}
+proc right_of(e, s: [Int]): [Int] {
+    if not cursors.is_empty(s) { return cursors.range_of(s) }
+    alloc m := e.model
+    alloc [line, c] := [s[2], s[3]]
+    alloc b := m.line(line)
+    if c < length(b) {
+        if (e.options["stickyTabStops"] ?? false) and c < steps.lead(b) {
+            alloc far := steps.over_tab(b, c, indent.sizes(e).tab, false)
+            if far >= 0 { return [line, c, line, far] }
+        }
+        return [line, c, line, steps.next(b, c)]
+    }
+    if line + 1 >= m.line_count() { return [line, c, line, c] }
+    alloc to := 0
+    if e.options["trimWhitespaceOnDelete"] ?? false {
+        alloc first := first_of(m.line(line + 1))
+        if first_of(b) >= 0 and first > 0 { to := first }
+    }
+    return [line, c, line + 1, to]
+}
+
+# --- the clipboard ---
+
+# What copying gives: {text, line: it is a whole line without anything selected, parts: a text for each caret or none, block: selected by columns}
+proc copied(e): Dict {
+    alloc m := e.model
+    alloc ranges := [cursors.range_of(s) for s in e.selections]
+    ranges := [ranges[i] for i in cursors.order(ranges, cursors.by_start)]
+    alloc whole := (e.options["emptySelectionClipboard"] ?? true) == true
+    alloc block := e.cursors.columns != none
+    alloc nl := m.eol
+    alloc some := false
+    for r in ranges { if not cursors.is_empty(r) { some := true } }
+    if not some and not whole { return {text: "", line: false, parts: none, block: block} }
+    alloc parts := []
+    alloc last := -1
+    for r2 in ranges {
+        if not cursors.is_empty(r2) { append(parts, with_ends(m.text_in(r2), nl)) } elif whole and r2[0] != last { append(parts, m.line_text(r2[0]) + nl) }
+        last := r2[0]
+    }
+    return {text: list_join(parts, nl), line: whole and length(ranges) == 1 and not some, parts: length(parts) > 1 ? parts : none, block: block}
+}
+proc with_ends(s: String, nl: String): String {
+    if nl == "\n" or str_find(s, "\n") < 0 { return s }
+    alloc b := string_bytes(s)
+    alloc out := []
+    alloc from := 0
+    for i, c in b {
+        if c == 10 {
+            append(out, bytes_to_string(b[from:i]))
+            from := i + 1
+        }
+    }
+    append(out, bytes_to_string(b[from:]))
+    return list_join(out, nl)
+}
+# how: {line: it was copied without a selection, parts: a text for each caret, block: it was selected by columns}
+proc paste(e, text: String, how: Dict) {
+    if not e.cursors.may_write() { return false }
+    alloc raw := text
+    text := plain_ends(text)
+    alloc sels := e.selections
+    alloc line := how["line"] ?? false
+    alloc spread := (e.options["multiCursorPaste"] ?? "spread") == "spread"
+    if (how["block"] ?? false) and spread and length(sels) == 1 { return paste_block(e, lines_of(text)) }
+    alloc parts := none
+    if length(sels) > 1 {
+        if (how["parts"] ?? none) != none and length(how.parts) == length(sels) { parts := [plain_ends(p) for p in how.parts] } elif not line and spread {
+            alloc all := lines_of(length(text) > 0 and text[length(text) - 1] == "\n" ? text[:length(text) - 1] : text)
+            if length(all) == length(sels) { parts := all }
+        }
+    }
+    alloc overs := over and (e.options["overtypeOnPaste"] ?? true)
+    alloc m := e.model
+    # as much is written over as the text is long, with "\r\n" as two signs
+    proc one(s, t) { return written(overs ? over_range(m, s, parts == none ? raw : t) : cursors.range_of(s), t, false) }
+    if parts != none {
+        # the first text goes to the first caret in the text
+        alloc sorted := [sels[i] for i in cursors.order([cursors.range_of(s) for s in sels], cursors.by_start)]
+        return e.cursors.run([one(s2, parts[i2]) for i2, s2 in sorted], cursors.OTHER, true, true)
+    }
+    if line and str_find(text, "\n") != length(text) - 1 { line := false }
+    alloc list := []
+    for s3 in sels {
+        if line and not cursors.is_empty(s3) { line := false }
+        append(list, line ? {edits: [[[s3[2], 0, s3[2], 0], text]], after: cursors.keep(m, s3), force: true} : one(s3, text))
+    }
+    return e.cursors.run(list, cursors.OTHER, true, true)
+}
+proc plain_ends(s: String): String {
+    if str_find(s, "\r") < 0 { return s }
+    return bytes_to_string(models.plain_lines(string_bytes(s))[0])
+}
+proc lines_of(s: String): [String] {
+    alloc b := string_bytes(s)
+    alloc out := []
+    alloc from := 0
+    for i, c in b {
+        if c == 10 {
+            append(out, bytes_to_string(b[from:i]))
+            from := i + 1
+        }
+    }
+    append(out, bytes_to_string(b[from:]))
+    return out
+}
+# Lines that were selected by columns go below each other again, from the caret on.
+proc paste_block(e, lines: [String]) {
+    alloc w := indent.Ways(e)
+    alloc m := e.model
+    alloc s := cursors.range_of(e.selections[0])
+    alloc x := steps.columns(m.line(s[0]), s[1], w.tab)
+    alloc pad := indent.blanks_of(x)
+    alloc widths := []
+    alloc most := x
+    for t in lines {
+        alloc b := string_bytes(pad + t)
+        alloc n := steps.columns(b, length(b), w.tab)
+        append(widths, n)
+        if n > most { most := n }
+    }
+    alloc overs := over and (e.options["overtypeOnPaste"] ?? true)
+    alloc edits := []
+    for i, t2 in lines {
+        t2 += indent.blanks_of(most - widths[i])
+        alloc line := s[2] + i
+        if line >= m.line_count() {
+            alloc end := m.end()
+            alloc rest := "\n" + pad + t2
+            for k in i + 1..length(lines) { rest += "\n" + pad + lines[k] + indent.blanks_of(most - widths[k]) }
+            append(edits, [[*end, *end], rest])
+            break
+        }
+        alloc r := s
+        if i > 0 {
+            alloc b2 := m.line(line)
+            alloc c := steps.place(b2, x, w.tab)
+            r := [line, c, line, c]
+            if c == length(b2) {
+                alloc y := steps.columns(b2, c, w.tab)
+                if y < x { t2 := indent.blanks_of(x - y) + t2 }
+            }
+        }
+        append(edits, [overs ? over_range(m, r, t2) : r, t2])
+    }
+    return e.cursors.run([{edits: edits, after: proc(places, _) {
+        alloc p := places[length(places) - 1]
+        return [p[2], p[3], p[2], p[3]]
+    }}], cursors.OTHER, true, true)
+}
+# What was copied goes away: the selections, or without any the lines of the carets.
+proc cut(e) {
+    alloc m := e.model
+    alloc whole := (e.options["emptySelectionClipboard"] ?? true) == true
+    alloc c := e.cursors
+    if not c.may_write() { return false }
+    alloc last := -1
+    alloc list := []
+    for i in cursors.order([cursors.range_of(s) for s in e.selections], cursors.by_start) {
+        alloc r := cursors.range_of(e.selections[i])
+        if cursors.is_empty(r) {
+            if not whole {
+                append(list, none)
+                continue
+            }
+            alloc line := r[0]
+            if line + 1 < m.line_count() { r := [line, 0, line + 1, 0] } elif line > 0 and last != line { r := [line - 1, m.line_length(line - 1), line, m.line_length(line)] } else { r := [line, 0, line, m.line_length(line)] }
+            last := r[2]
+        }
+        append(list, cursors.is_empty(r) ? none : written(r, "", false))
+    }
+    return c.run(list, cursors.OTHER, true, true)
+}

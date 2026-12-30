@@ -1,0 +1,489 @@
+;;;omg
+
+# tools/code/editor/actions_move.omg
+#
+# Moving the carets and selecting: signs, words, lines, pages, by columns, with the mouse, scrolling. Up and down go by rows as they are seen:
+# folded lines are left out, wrapped ones have several. The names and all that they do are those of VS Code.
+
+import "../../draw/font.omg" as letters
+import "../base/util.omg" as util
+import "../text/words.omg" as words
+import "acting.omg" as acting
+import "cursors.omg" as cursors
+import "indent.omg" as indent
+import "steps.omg" as steps
+
+# --- rows as they are seen ---
+
+# The row with a place: [line, from, to, how many blanks are put before it]. hung: the place is the end of a row, not the beginning of the next one
+proc row_of(e, p: [Int], hung: Bool): [Int] {
+    alloc n := e.model.line_length(p[0])
+    alloc lines := e.lines ?? none
+    alloc how := lines == none ? none : lines.breaks(p[0])
+    if how == none { return [p[0], 0, n, 0] }
+    alloc from := 0
+    for at in how.at {
+        if p[1] < at or hung and p[1] == at { return [p[0], from, at, from == 0 ? 0 : how.indent] }
+        from := at
+    }
+    return [p[0], from, n, how.indent]
+}
+proc shown(e, line: Int, by: Int): Int {
+    alloc lines := e.lines ?? none
+    line += by
+    if lines != none { loop line >= 0 and line < e.model.line_count() and lines.is_hidden(line) { line += by } }
+    return line
+}
+proc next_row(e, row: [Int], down: Bool): [Int]? {
+    if down {
+        if row[2] < e.model.line_length(row[0]) { return row_of(e, [row[0], row[2]], false) }
+        alloc line := shown(e, row[0], 1)
+        return line >= e.model.line_count() ? none : row_of(e, [line, 0], false)
+    }
+    if row[1] > 0 { return row_of(e, [row[0], row[1] - 1], false) }
+    alloc above := shown(e, row[0], -1)
+    return above < 0 ? none : row_of(e, [above, e.model.line_length(above)], false)
+}
+proc text_of(e, row: [Int]): Bytes {
+    alloc b := e.model.line(row[0])
+    if row[1] > 0 or row[2] < length(b) { b := b[row[1]:row[2]] }
+    return row[3] > 0 ? bytes_repeat(32, row[3]) + b : b
+}
+# Between a column of the screen and one of the text
+proc x_in(e, row: [Int], c: Int, tab: Int): Int { return steps.columns(text_of(e, row), c - row[1] + row[3], tab) }
+proc c_in(e, row: [Int], x: Int, tab: Int): Int {
+    alloc c := steps.place(text_of(e, row), x, tab) - row[3]
+    return row[1] + (c < 0 ? 0 : c)
+}
+
+# Up or down by so many rows: [line, column, how much further the caret wants to be, 1 when it is at the end of a row and not at the beginning
+# of the next one]. hung: so it was before. at_edge: beyond the first and the last row it goes to the very beginning and end.
+proc vertical(e, p: [Int], hung: Bool, left: Int, by: Int, at_edge: Bool): [Int] {
+    alloc tab := indent.sizes(e).tab
+    alloc row := row_of(e, p, hung)
+    alloc x := x_in(e, row, p[1], tab) + left
+    alloc edge := by < 0 ? p[0] == 0 and p[1] == 0 : p[1] == e.model.line_length(p[0]) and shown(e, p[0], 1) >= e.model.line_count()
+    alloc to := row
+    alloc over := false
+    for _ in 0..(by < 0 ? 0 - by : by) {
+        alloc next := next_row(e, to, by > 0)
+        if next == none {
+            over := true
+            break
+        }
+        to := next
+    }
+    alloc c := 0
+    if over { c := at_edge ? (by < 0 ? to[1] : to[2]) : util.least(to[2], to[1] + p[1] - row[1]) } else { c := c_in(e, to, x, tab) }
+    return [to[0], c, edge ? 0 : x - x_in(e, to, c, tab), c == to[2] and c < e.model.line_length(to[0]) ? 1 : 0]
+}
+# The same by lines of the text, whatever is seen of them.
+proc by_lines(e, p: [Int], left: Int, by: Int, at_edge: Bool): [Int] {
+    alloc m := e.model
+    alloc tab := indent.sizes(e).tab
+    alloc x := steps.columns(m.line(p[0]), p[1], tab) + left
+    alloc edge := by < 0 ? p[0] == 0 and p[1] == 0 : p[0] == m.line_count() - 1 and p[1] == m.line_length(p[0])
+    alloc line := p[0] + by
+    alloc c := 0
+    if line < 0 {
+        line := 0
+        if not at_edge { c := util.least(m.line_length(line), p[1]) }
+    } elif line >= m.line_count() {
+        line := m.line_count() - 1
+        c := m.line_length(line)
+        if not at_edge { c := util.least(c, p[1]) }
+    } else { c := steps.place(m.line(line), x, tab) }
+    return [line, c, edge ? 0 : x - steps.columns(m.line(line), c, tab)]
+}
+
+# --- one caret ---
+
+proc left(e, p: [Int], tab: Int): [Int] {
+    alloc b := e.model.line(p[0])
+    if p[1] > 0 {
+        if tab > 0 and p[1] <= steps.lead(b) {
+            alloc c := steps.over_tab(b, p[1], tab, true)
+            if c >= 0 { return [p[0], c] }
+        }
+        return [p[0], steps.last(b, p[1])]
+    }
+    alloc line := shown(e, p[0], -1)
+    return line < 0 ? p : [line, e.model.line_length(line)]
+}
+proc right(e, p: [Int], tab: Int): [Int] {
+    alloc b := e.model.line(p[0])
+    if p[1] < length(b) {
+        if tab > 0 and p[1] < steps.lead(b) {
+            alloc c := steps.over_tab(b, p[1], tab, false)
+            if c >= 0 { return [p[0], c] }
+        }
+        return [p[0], steps.next(b, p[1])]
+    }
+    alloc line := shown(e, p[0], 1)
+    return line >= e.model.line_count() ? p : [line, 0]
+}
+proc soft_tab(e): Int { return e.options["stickyTabStops"] ?? false ? indent.sizes(e).tab : 0 }
+proc sideways(e, c: Dict, selecting: Bool, count: Int, to_left: Bool): Dict {
+    alloc p := c.at
+    if not selecting and cursors.has_selection(c) {
+        alloc r := cursors.range_of(cursors.selection_of(c))
+        alloc q0 := to_left ? r[:2] : r[2:]
+        return cursors.move_seen(c, false, q0, 0, cursors.same(q0, p) ? c.hang ?? false : c.start_hang ?? false)
+    }
+    if count > 1 {
+        alloc b := e.model.line(p[0])
+        if to_left {
+            alloc u := steps.units(b, 0, p[1]) - (count - 1)
+            p := [p[0], u <= 0 ? 0 : steps.by_units(b, 0, u)]
+        } else { p := [p[0], steps.by_units(b, p[1], count - 1)] }
+    }
+    return cursors.move_seen(c, selecting, to_left ? left(e, p, soft_tab(e)) : right(e, p, soft_tab(e)), 0, false)
+}
+proc up_down(e, c: Dict, selecting: Bool, by: Int, lines: Bool): Dict {
+    alloc p := c.at
+    alloc hung := c.hang ?? false
+    if not selecting and cursors.has_selection(c) {
+        alloc r := cursors.range_of(cursors.selection_of(c))
+        p := by < 0 ? r[:2] : r[2:]
+        hung := cursors.same(p, c.at) ? c.hang ?? false : c.start_hang ?? false
+    }
+    if lines {
+        alloc at := by_lines(e, p, c.left, by, true)
+        return cursors.move(c, selecting, at[:2], at[2])
+    }
+    alloc to := vertical(e, p, hung, c.left, by, true)
+    return cursors.move_seen(c, selecting, to[:2], to[2], to[3] == 1)
+}
+proc home(e, c: Dict, selecting: Bool): Dict {
+    alloc p := c.at
+    alloc row := row_of(e, p, c.hang ?? false)
+    alloc b := e.model.line(p[0])
+    if row[1] > 0 {
+        # the first sign of the row, and from there that of the line
+        alloc first := typing_first(b[row[1]:row[2]])
+        if first < 0 or p[1] != row[1] + first { return cursors.move_seen(c, selecting, [p[0], row[1] + (first < 0 ? 0 : first)], 0, false) }
+    }
+    alloc f := typing_first(b)
+    if f < 0 { f := 0 }
+    return cursors.move(c, selecting, [p[0], p[1] == f ? 0 : f], 0)
+}
+proc typing_first(b: Bytes): Int {
+    alloc i := steps.lead(b)
+    return i == length(b) ? -1 : i
+}
+proc end(e, c: Dict, selecting: Bool, sticky: Bool): Dict {
+    alloc row := row_of(e, c.at, c.hang ?? false)
+    alloc n := e.model.line_length(row[0])
+    # the end of the row, and from there that of the line
+    alloc to := row[2] < n and c.at[1] != row[2] ? row[2] : n
+    alloc far := sticky ? cursors.FAR - 1 - steps.units(e.model.line(row[0]), row[1], to) - row[3] : 0
+    return to < n ? cursors.move_seen(c, selecting, [row[0], to], far, true) : cursors.move(c, selecting, [row[0], to], far)
+}
+proc is_blank_line(m, line: Int): Bool { return typing_first(m.line(line)) < 0 }
+
+# cursorMove with its arguments: {to, by, value, select}
+proc move_by(e, c: Dict, how: Dict): Dict? {
+    alloc to := how["to"] ?? ""
+    alloc by := how["by"] ?? ""
+    alloc n := type_of(how["value"] ?? none) == 2 and how.value != 0 ? how.value : 1
+    alloc sel := (how["select"] ?? false) == true
+    alloc m := e.model
+    alloc p := c.at
+    proc go(q) { return cursors.move(c, sel, q, 0) }
+    if to == "left" or to == "right" {
+        if by == "halfLine" {
+            alloc row := row_of(e, p, c.hang ?? false)
+            n := round_up(steps.units(text_of(e, row), 0, row[2] - row[1] + row[3]))
+        }
+        return sideways(e, c, sel, n, to == "left")
+    }
+    if to == "up" or to == "down" {
+        if by == "foldedLine" { return up_down_folds(e, c, sel, to == "up" ? 0 - n : n) }
+        return up_down(e, c, sel, to == "up" ? 0 - n : n, by != "wrappedLine")
+    }
+    if to == "prevBlankLine" or to == "nextBlankLine" {
+        alloc d := to == "prevBlankLine" ? -1 : 1
+        alloc last := d < 0 ? 0 : m.line_count() - 1
+        alloc line := p[0]
+        loop line != last and is_blank_line(m, line) { line += d }
+        loop line != last and not is_blank_line(m, line) { line += d }
+        return go([line, 0])
+    }
+    alloc r := row_of(e, p, c.hang ?? false)
+    alloc b := m.line(p[0])
+    alloc breaks := r[2] < length(b)
+    proc go_in(col) { return cursors.move_seen(c, sel, [p[0], col], 0, breaks and col == r[2]) }
+    if to == "wrappedLineStart" { return go_in(r[1]) }
+    if to == "wrappedLineEnd" { return go_in(r[2]) }
+    if to == "wrappedLineFirstNonWhitespaceCharacter" {
+        alloc f := typing_first(b[r[1]:r[2]])
+        return go_in(r[1] + (f < 0 ? 0 : f))
+    }
+    if to == "wrappedLineLastNonWhitespaceCharacter" { return go_in(r[1] + steps.end_of_signs(b[r[1]:r[2]], r[2] - r[1])) }
+    if to == "wrappedLineColumnCenter" { return go_in(r[1] + steps.by_units(b[r[1]:r[2]], 0, round_up(steps.units(b, r[1], r[2])))) }
+    return none
+}
+# Half of n as JavaScript rounds
+proc round_up(n: Int): Int { return (n + 1) // 2 }
+proc up_down_folds(e, c: Dict, sel: Bool, by: Int): Dict {
+    alloc p := c.at
+    if not sel and cursors.has_selection(c) {
+        alloc r := cursors.range_of(cursors.selection_of(c))
+        p := by < 0 ? r[:2] : r[2:]
+    }
+    alloc line := p[0]
+    for _ in 0..(by < 0 ? 0 - by : by) {
+        alloc next := shown(e, line, by < 0 ? -1 : 1)
+        if next < 0 or next >= e.model.line_count() { break }
+        line := next
+    }
+    return line == p[0] ? c : up_down(e, c, sel, line - p[0], true)
+}
+# Lines that can be seen whole: [first, last]
+proc window(e): [Int] {
+    alloc h := e.row_h()
+    alloc first := e.place_at(e.x + e.w // 2, e.y)[0]
+    alloc last := e.place_at(e.x + e.w // 2, e.y + util.most(e.h - 1, 0))[0]
+    if e.top % h != 0 and first < last { first := shown(e, first, 1) }
+    if (e.top + e.h) % h != 0 and last > first and e.top + e.h < e.full_h() { last := shown(e, last, -1) }
+    return [first, last]
+}
+proc to_window(e, args: Dict) {
+    alloc m := e.model
+    alloc to := args.to
+    alloc n := type_of(args["value"] ?? none) == 2 and args.value != 0 ? args.value : 1
+    alloc sel := (args["select"] ?? false) == true
+    alloc [first, last] := window(e)
+    if to == "viewPortIfOutside" { return acting.put(e, [inside(e, c, first, last, sel) for c in e.cursors.states], true) }
+    alloc line := first
+    if to == "viewPortTop" { line := util.least(last, first + n - 1) } elif to == "viewPortBottom" { line := util.most(first, last - n + 1) } elif to == "viewPortCenter" { line := (first + last + 3) // 2 - 1 } else { return none }
+    alloc f := typing_first(m.line(line))
+    return acting.put(e, [cursors.move(e.cursors.states[0], sel, [line, f < 0 ? 0 : f], 0)], true)
+}
+proc inside(e, c: Dict, first: Int, last: Int, sel: Bool): Dict {
+    alloc line := c.at[0]
+    if line >= first and line <= last { return c }
+    alloc tab := indent.sizes(e).tab
+    alloc x := steps.columns(e.model.line(line), c.at[1], tab) + c.left
+    alloc to := line < first ? first : last
+    alloc col := steps.place(e.model.line(to), x, tab)
+    return cursors.move(c, sel, [to, col], x - steps.columns(e.model.line(to), col, tab))
+}
+
+# --- by columns ---
+
+# The block that is selected by columns: {from_line, from_x, to_line, to_x}
+proc block_of(e): Dict {
+    if e.cursors.columns != none { return e.cursors.columns }
+    alloc c := e.cursors.states[0]
+    alloc tab := indent.sizes(e).tab
+    return {from_line: c.start[0], from_x: steps.columns(e.model.line(c.start[0]), c.start[1], tab), to_line: c.at[0], to_x: steps.columns(e.model.line(c.at[0]), c.at[1], tab)}
+}
+proc select_block(e, b: Dict) {
+    alloc m := e.model
+    alloc tab := indent.sizes(e).tab
+    alloc out := []
+    alloc d := b.to_line < b.from_line ? -1 : 1
+    alloc line := b.from_line
+    loop true {
+        if (e.lines ?? none) == none or not e.lines.is_hidden(line) {
+            alloc t := m.line(line)
+            alloc a := steps.place(t, b.from_x, tab)
+            alloc z := steps.place(t, b.to_x, tab)
+            alloc xa := steps.columns(t, a, tab)
+            alloc xz := steps.columns(t, z, tab)
+            alloc out_of := b.from_x < b.to_x ? xa > b.to_x or xz < b.from_x : b.from_x > b.to_x and (xz > b.from_x or xa < b.to_x)
+            if not out_of { append(out, cursors.state_of([line, a, line, z])) }
+        }
+        if line == b.to_line { break }
+        line += d
+    }
+    if length(out) == 0 {
+        line := b.from_line
+        loop true {
+            append(out, cursors.state_of([line, m.line_length(line), line, m.line_length(line)]))
+            if line == b.to_line { break }
+            line += d
+        }
+    }
+    e.model.stop()
+    e.cursors.set(out, "keyboard")
+    e.cursors.columns := b
+    e.show_place([b.to_line, steps.place(m.line(b.to_line), b.to_x, tab)], "near")
+    return none
+}
+proc widen_block(e, dx: Int, dy: Int) {
+    alloc b := {**block_of(e)}
+    alloc m := e.model
+    alloc tab := indent.sizes(e).tab
+    if dx < 0 and b.to_x > 0 { b.to_x -= 1 }
+    if dx > 0 {
+        alloc most := 0
+        for line in util.least(b.from_line, b.to_line)..=util.most(b.from_line, b.to_line) { most := util.most(most, steps.columns(m.line(line), m.line_length(line), tab)) }
+        if b.to_x < most { b.to_x += 1 }
+    }
+    for _ in 0..(dy < 0 ? 0 - dy : dy) {
+        alloc next := shown(e, b.to_line, dy < 0 ? -1 : 1)
+        if next < 0 or next >= m.line_count() { break }
+        b.to_line := next
+    }
+    return select_block(e, b)
+}
+
+# --- scrolling ---
+
+proc scroll(e, how: Dict) {
+    alloc h := e.row_h()
+    alloc to := how["to"] ?? ""
+    alloc by := how["by"] ?? "wrappedLine"
+    alloc n := type_of(how["value"] ?? none) == 2 or type_of(how["value"] ?? none) == 3 ? floor(how.value) : 1
+    if n == 0 { n := 1 }
+    if to == "left" or to == "right" {
+        if by == "column" { e.roll_x(e.left + (to == "left" ? 0 - n : n) * column_w(e)) }
+        return none
+    }
+    if to != "up" and to != "down" or by == "column" { return none }
+    alloc d := to == "up" ? -1 : 1
+    alloc top := e.top
+    alloc page := page_rows(e)
+    if by == "line" {
+        alloc line := util.between(window(e)[0] + d * n, 0, e.model.line_count() - 1)
+        top := top_of(e, line)
+    } elif by == "editor" { top := d < 0 ? 0 : top_of(e, util.most(0, e.model.line_count() - page - 1)) } else {
+        if by == "page" { n := page * n } elif by == "halfPage" { n := round_up(page) * n }
+        top := e.top + d * n * h
+    }
+    top := util.between(top, 0, util.most(0, e.full_h() - e.h))
+    if (how["revealCursor"] ?? false) == true {
+        alloc first := (top + h - 1) // h
+        alloc last := util.most(first, (top + e.h) // h - 1)
+        # rows, not lines: the caret goes up or down as many as it takes
+        alloc row := (e.spot_of(e.caret())[1] - e.y + e.top) // h
+        alloc c := e.cursors.states[0]
+        if row < first or row > last {
+            alloc q := vertical(e, c.at, c.hang ?? false, c.left, (row < first ? first : last) - row, false)
+            e.model.stop()
+            e.cursors.set([cursors.move(c, (how["select"] ?? false) == true, q[:2], q[2])], "keyboard")
+        }
+    }
+    e.roll_to(top)
+    return none
+}
+proc top_of(e, line: Int): Int { return e.spot_of([line, 0])[1] - e.y + e.top }
+proc column_w(e): Int { return util.most(1, ceil(letters.advance(e.font(), 48))) }
+proc page_rows(e): Int {
+    if (e.page_rows ?? none) != none { return e.page_rows() }
+    return util.most(1, e.h // e.row_h() - 2)
+}
+
+proc start(wb) {
+    alloc a := acting.Acts(wb)
+    # Two commands: `id` moves the caret, `idSelect` takes the selection along. fn(e, state, selecting, args) -> state
+    proc both(id, fn) {
+        a.on(id, "", proc(e, args) { return acting.put(e, [fn(e, c, false, args) for c in e.cursors.states], true) })
+        a.on(id + "Select", "", proc(e, args) { return acting.put(e, [fn(e, c, true, args) for c in e.cursors.states], true) })
+        return none
+    }
+    both("cursorLeft", proc(e, c, sel, args) { return sideways(e, c, sel, 1, true) })
+    both("cursorRight", proc(e, c, sel, args) { return sideways(e, c, sel, 1, false) })
+    both("cursorUp", proc(e, c, sel, args) { return up_down(e, c, sel, -1, false) })
+    both("cursorDown", proc(e, c, sel, args) { return up_down(e, c, sel, 1, false) })
+    both("cursorPageUp", proc(e, c, sel, args) { return up_down(e, c, sel, 0 - acting.arg(args, "pageSize", page_rows(e)), false) })
+    both("cursorPageDown", proc(e, c, sel, args) { return up_down(e, c, sel, acting.arg(args, "pageSize", page_rows(e)), false) })
+    both("cursorHome", proc(e, c, sel, args) { return home(e, c, sel) })
+    both("cursorEnd", proc(e, c, sel, args) { return end(e, c, sel, acting.arg(args, "sticky", false)) })
+    both("cursorLineStart", proc(e, c, sel, args) { return cursors.move(c, sel, [c.at[0], 0], 0) })
+    both("cursorLineEnd", proc(e, c, sel, args) { return cursors.move(c, sel, [c.at[0], e.model.line_length(c.at[0])], 0) })
+    both("cursorTop", proc(e, c, sel, args) { return cursors.move(c, sel, [0, 0], 0) })
+    both("cursorBottom", proc(e, c, sel, args) { return cursors.move(c, sel, e.model.end(), 0) })
+    a.on("cursorMove", "", proc(e, args) {
+        if type_of(args) != 6 or type_of(args["to"] ?? none) != 4 { return none }
+        if args.to[:8] == "viewPort" { return to_window(e, args) }
+        alloc out := [move_by(e, c, args) for c in e.cursors.states]
+        return none in out ? none : acting.put(e, out, true)
+    })
+
+    # words
+    proc word(id, usual_signs, fn) {
+        proc go(sel) {
+            return proc(e, args) {
+                alloc t := words.table(usual_signs ? words.USUAL : e.options["wordSeparators"] ?? words.USUAL)
+                alloc several := length(e.selections) > 1
+                alloc out := []
+                for s in e.selections {
+                    alloc p := fn(e.model, [s[2], s[3]], t, several)
+                    append(out, sel ? [s[0], s[1], *p] : [*p, *p])
+                }
+                return acting.put_selections(e, out, length(out) == 1)
+            }
+        }
+        a.on(id, "", go(false))
+        a.on(id + "Select", "", go(true))
+        return none
+    }
+    for w in [["Start", "start"], ["End", "end"], ["", "fast"], ["Accessibility", "accessible"]] {
+        word(f"cursorWord{w[0]}Left", w[1] == "accessible", proc(m, p, t, several) { return words.left(m, p, w[1], t, several) })
+        word(f"cursorWord{w[0]}Right", w[1] == "accessible", proc(m, p, t, several) { return words.right(m, p, w[1] == "fast" ? "end" : w[1], t) })
+    }
+    word("cursorWordPartLeft", false, proc(m, p, t, several) { return words.part_left(m, p, t, several) })
+    word("cursorWordPartRight", false, proc(m, p, t, several) { return words.part_right(m, p, t) })
+    wb.commands.alias("cursorWordPartStartLeft", "cursorWordPartLeft")
+    wb.commands.alias("cursorWordPartStartLeftSelect", "cursorWordPartLeftSelect")
+
+    # by columns
+    for d in [["Left", -1, 0], ["Right", 1, 0], ["Up", 0, -1], ["Down", 0, 1]] {
+        a.on(f"cursorColumnSelect{d[0]}", "", proc(e, args) { return widen_block(e, d[1], d[2]) })
+        if d[2] != 0 { a.on(f"cursorColumnSelectPage{d[0]}", "", proc(e, args) { return widen_block(e, 0, d[2] * page_rows(e)) }) }
+    }
+    a.on("editor.action.toggleColumnSelection", "Toggle Column Selection Mode", proc(e, args) {
+        wb.settings.set("editor.columnSelection", not (e.options["columnSelection"] ?? false))
+        return none
+    })
+
+    # selections
+    a.on("editor.action.selectAll", "Select All", proc(e, args) { return acting.put_selections(e, [e.model.whole()], false) })
+    a.on("cancelSelection", "", proc(e, args) {
+        alloc c := e.cursors.states[0]
+        return acting.put(e, [cursors.has_selection(c) ? cursors.state_at(c.at, 0) : c], true)
+    })
+    a.on("removeSecondaryCursors", "", proc(e, args) { return acting.put(e, [e.cursors.states[0]], true) })
+    a.on("expandLineSelection", "Expand Line Selection", proc(e, args) {
+        alloc m := e.model
+        return acting.put_selections(e, [(proc() {
+            alloc r := cursors.range_of(s)
+            return r[2] + 1 < m.line_count() ? [r[0], 0, r[2] + 1, 0] : [r[0], 0, r[2], m.line_length(r[2])]
+        })() for s in e.selections], true)
+    })
+    a.on("cursorUndo", "Cursor Undo", proc(e, args) { return e.cursors.go_back(false) })
+    a.on("cursorRedo", "Cursor Redo", proc(e, args) { return e.cursors.go_back(true) })
+    a.on("setSelection", "", proc(e, args) {
+        alloc s := selection_from(e, acting.arg(args, "selection", none))
+        return s == none ? none : acting.put_selections(e, [s], false)
+    })
+
+    # scrolling
+    a.on("editorScroll", "", proc(e, args) { return type_of(args) == 6 ? scroll(e, args) : none })
+    for s in [["scrollLineUp", "up", "wrappedLine", 1], ["scrollLineDown", "down", "wrappedLine", 1], ["scrollPageUp", "up", "page", 1], ["scrollPageDown", "down", "page", 1], ["scrollEditorTop", "up", "editor", 1], ["scrollEditorBottom", "down", "editor", 1], ["scrollLeft", "left", "column", 2], ["scrollRight", "right", "column", 2]] {
+        a.on(s[0], "", proc(e, args) { return scroll(e, {to: s[1], by: s[2], value: s[3]}) })
+    }
+    a.on("revealLine", "", proc(e, args) {
+        alloc n := acting.arg(args, "lineNumber", 0)
+        if type_of(n) == 4 { try { n := int(n) } except { return none } }
+        n := util.between(n, 0, e.model.line_count() - 1)
+        alloc at := acting.arg(args, "at", "")
+        if at == "bottom" { return e.roll_to(top_of(e, n) + e.row_h() - e.h) }
+        return e.show_place([n, 0], at == "top" or at == "center" ? at : "near")
+    })
+    return none
+}
+# A range or selection as extensions write it, lines and columns from 1: {startLineNumber, startColumn, endLineNumber, endColumn} or with selectionStartLineNumber ...
+proc selection_from(e, s): [Int]? {
+    if type_of(s) != 6 { return none }
+    proc place(line, column) {
+        alloc i := util.between(line - 1, 0, e.model.line_count() - 1)
+        return [i, steps.by_units(e.model.line(i), 0, util.most(0, column - 1))]
+    }
+    if has_key(s, "selectionStartLineNumber") { return [*place(s.selectionStartLineNumber, s.selectionStartColumn), *place(s.positionLineNumber, s.positionColumn)] }
+    if has_key(s, "startLineNumber") { return [*place(s.startLineNumber, s.startColumn), *place(s.endLineNumber, s.endColumn)] }
+    return none
+}

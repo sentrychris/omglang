@@ -1,0 +1,680 @@
+;;;omg
+
+# tools/code/editor/cursors.omg
+#
+# The carets of an editor: where each one is and where its selection began, which column it wants when it goes up and down, and what happens to
+# them when the text changes. `e.selections` of the editor is what all others see of it; here is what a selection alone does not say.
+#
+#     e.cursors.states                                  # [{start, kind, start_left, at, left}, ...], the main one first
+#     e.cursors.set([...], "keyboard")                  # they are put in order first: carets that meet become one
+#     e.cursors.run(commands, cursors.OTHER, true, false)
+#
+# A COMMAND is what one caret does to the text, all commands of a key are carried out at once:
+#
+#     {edits: [[range, text], ...],         places in the text as it is now
+#      after: where the caret is then: "end" of the first new text (if nothing is said), its "start", "all" of it selected,
+#             {off: [lines, bytes]} beside its end, {keep: selection, before: Bool} to go with the text, or proc(ranges of the new texts, keep) -> selection
+#      blank: true when it writes blanks that go again if nothing follows them (Enter, Tab)
+#      force: true when what is kept goes behind a text that is put in where it is
+#      close: {open, close}: a pair was closed, see `closed`}
+#
+# A caret whose command is none stays where it is. When two commands want the same piece of text, the later caret loses, and is gone.
+
+import "../text/model.omg" as models
+import "../text/buffer.omg" as buffer
+import "steps.omg" as steps
+
+# What was done to the text last. Between two of different kinds Undo stops.
+alloc OTHER := 0
+alloc ERASE_LEFT := 2
+alloc ERASE_RIGHT := 3
+alloc TYPE := 4
+alloc FIRST_SPACE := 5
+alloc MORE_SPACE := 6
+
+# How the start of a selection was made: with the caret, a double click, a triple click. The mouse goes on by words or lines.
+alloc SIMPLE := 0
+alloc WORD := 1
+alloc LINE := 2
+alloc FAR := 1073741824                # the wanted column of a caret that stays at the ends of lines
+
+proc before(a: [Int], b: [Int]): Bool { return a[0] < b[0] or a[0] == b[0] and a[1] < b[1] }
+proc same(a: [Int], b: [Int]): Bool { return a[0] == b[0] and a[1] == b[1] }
+proc is_empty(r: [Int]): Bool { return r[0] == r[2] and r[1] == r[3] }
+# A selection as a range: what comes first in the text first.
+proc range_of(s: [Int]): [Int] { return s[2] < s[0] or s[2] == s[0] and s[3] < s[1] ? [s[2], s[3], s[0], s[1]] : s }
+proc is_backward(s: [Int]): Bool { return s[2] < s[0] or s[2] == s[0] and s[3] < s[1] }
+
+# --- one caret ---
+
+proc state_at(p: [Int], left: Int): Dict { return {start: [p[0], p[1], p[0], p[1]], kind: SIMPLE, start_left: left, at: p, left: left} }
+proc state_of(s: [Int]): Dict { return {start: [s[0], s[1], s[0], s[1]], kind: SIMPLE, start_left: 0, at: [s[2], s[3]], left: 0} }
+proc selection_of(c: Dict): [Int] {
+    alloc r := c.start
+    alloc p := c.at
+    # with a word or a line as its start the selection keeps all of that
+    if is_empty(r) or before([r[0], r[1]], p) { return [r[0], r[1], p[0], p[1]] }
+    return [r[2], r[3], p[0], p[1]]
+}
+# Move the caret, and the start of the selection along with it unless `selecting`.
+proc move(c: Dict, selecting: Bool, p: [Int], left: Int): Dict {
+    return selecting ? {start: c.start, kind: c.kind, start_left: c.start_left, at: p, left: left} : state_at(p, left)
+}
+# hang: at the end of a row of a broken line, not at the beginning of the next row, which is the same place in the text.
+proc hanging(c: Dict, yes: Bool): Dict {
+    if yes { c.hang := true }
+    return c
+}
+# The same for what goes by rows as they are seen: also the start of the selection keeps its row. hung: the caret is at the end of its row now
+proc move_seen(c: Dict, selecting: Bool, p: [Int], left: Int, hung: Bool): Dict {
+    alloc out := move(c, selecting, p, left)
+    if selecting and (is_empty(selection_of(c)) ? c.hang ?? false : c.start_hang ?? false) { out.start_hang := true }
+    return hanging(out, hung)
+}
+# For `after` of a command: the selection goes with the text. An empty one stays before what is put in where it is if it is at the end of its line.
+proc keep(m, s: [Int]): Dict { return {keep: s, before: is_empty(s) and s[1] == m.line_length(s[0])} }
+# The same as a proc that says where the selection is after a change: held(m, s)(carrier)
+proc held(m, s: [Int]): Proc {
+    alloc k := keep(m, s)
+    return proc(carrier) { return carrier.selection(s, is_empty(s) ? (k.before ? "before" : "after") : "") }
+}
+proc has_selection(c: Dict): Bool { return not is_empty(c.start) or c.start[0] != c.at[0] or c.start[1] != c.at[1] }
+
+# --- in the order of the text ---
+
+proc by_start(a: [Int], b: [Int]): Bool {
+    if a[0] != b[0] { return a[0] < b[0] }
+    if a[1] != b[1] { return a[1] < b[1] }
+    if a[2] != b[2] { return a[2] < b[2] }
+    return a[3] < b[3]
+}
+proc by_end(a: [Int], b: [Int]): Bool {
+    if a[2] != b[2] { return a[2] < b[2] }
+    if a[3] != b[3] { return a[3] < b[3] }
+    if a[0] != b[0] { return a[0] < b[0] }
+    return a[1] < b[1]
+}
+# The numbers of these ranges in order. What is alike stays as it was.
+proc order(ranges: [[Int]], less: Proc): [Int] {
+    alloc n := length(ranges)
+    alloc list := [i for i in 0..n]
+    alloc fine := true
+    for i in 1..n {
+        if less(ranges[i], ranges[i - 1]) {
+            fine := false
+            break
+        }
+    }
+    if fine { return list }
+    alloc size := 1
+    alloc other := list[:]
+    loop size < n {
+        alloc from := 0
+        loop from < n {
+            alloc mid := from + size < n ? from + size : n
+            alloc to := mid + size < n ? mid + size : n
+            alloc [i, j, k] := [from, mid, from]
+            loop k < to {
+                if i < mid and (j >= to or not less(ranges[list[j]], ranges[list[i]])) {
+                    other[k] := list[i]
+                    i += 1
+                } else {
+                    other[k] := list[j]
+                    j += 1
+                }
+                k += 1
+            }
+            from := to
+        }
+        [list, other] := [other, list]
+        size *= 2
+    }
+    return list
+}
+
+# --- places that go with the text ---
+
+# How places move when texts are put in place of others. ops: [{range, old, text, at, force}, ...] in the order of the text: `old` are the bytes that
+# were in `range`, `text` those that are there now, in `at`.
+# eol: how many signs the end of a line counts for, 2 with "\r\n". Inside a text that is replaced a place keeps its distance from the beginning, counted as VS Code does.
+class Carrier {
+    alloc eol := 1
+    proc init(ops: [Dict]) { self.ops := ops }
+    proc of(m): Carrier {
+        self.eol := (m.eol ?? "\n") == "\r\n" ? 2 : 1
+        return self
+    }
+    # The last one that begins at p or before, or -1
+    proc last_before(p: [Int]): Int {
+        alloc a := 0
+        alloc b := length(self.ops)
+        loop a < b {
+            alloc m := (a + b) // 2
+            alloc r := self.ops[m].range
+            if r[0] < p[0] or r[0] == p[0] and r[1] <= p[1] { a := m + 1 } else { b := m }
+        }
+        return a - 1
+    }
+    # stays: a place where a text is put in is before that text then
+    proc move(p: [Int], stays: Bool): [Int] {
+        alloc k := self.last_before(p)
+        if k < 0 { return p }
+        loop k >= 0 {
+            alloc o := self.ops[k]
+            alloc r := o.range
+            if before([r[2], r[3]], p) { return p[0] == r[2] ? [o.at[2], p[1] - r[3] + o.at[3]] : [p[0] + o.at[2] - r[2], p[1]] }
+            alloc d := length(o.old)
+            alloc n := length(o.text)
+            alloc i := distance(o.old, p[0] - r[0], p[1] - (p[0] == r[0] ? r[1] : 0))
+            if d > 0 and n > 0 and not o.force {
+                i := self.signs(o.old, i)
+                d := self.signs(o.old, d)
+                n := self.signs(o.text, n)
+            }
+            if i == 0 and not o.force and (d > 0 or stays) {
+                # before this one, but what ends here may still move it
+                if k > 0 and same([self.ops[k - 1].range[2], self.ops[k - 1].range[3]], p) {
+                    k -= 1
+                    continue
+                }
+                return [o.at[0], o.at[1]]
+            }
+            alloc common := d < n ? d : n
+            if common > 0 and not o.force and (i < common or i == common and (d > n or stays)) { return self.place_in(o.at, o.text, i) }
+            # what is only taken away draws it to its beginning, where something may have been put in
+            if n == 0 and not o.force and k > 0 and same([self.ops[k - 1].range[2], self.ops[k - 1].range[3]], [r[0], r[1]]) {
+                p := [r[0], r[1]]
+                k -= 1
+                continue
+            }
+            return [o.at[2], o.at[3]]
+        }
+        return p
+    }
+    proc signs(b: Bytes, to: Int): Int {
+        alloc n := 0
+        for i in 0..to { if b[i] < 128 { n += b[i] == 10 ? self.eol : 1 } elif b[i] >= 0xC0 { n += b[i] >= 0xF0 ? 2 : 1 } }
+        return n
+    }
+    # The place in a text that begins at `at`, so many signs behind its beginning.
+    proc place_in(at: [Int], b: Bytes, count: Int): [Int] {
+        alloc [line, col, i, n] := [at[0], at[1], 0, length(b)]
+        loop count > 0 and i < n {
+            alloc wide := b[i] == 10 ? self.eol : (b[i] >= 0xF0 ? 2 : 1)
+            if wide > count { break }
+            count -= wide
+            alloc j := steps.after(b, i, n)
+            if b[i] == 10 {
+                line += 1
+                col := 0
+            } else { col += j - i }
+            i := j
+        }
+        return [line, col]
+    }
+    # A selection. grows: "" when it takes in nothing that is written at its edges, "both", "before" or "after"; for an empty one: before or after what is put in
+    proc selection(s: [Int], grows: String): [Int] {
+        alloc r := range_of(s)
+        alloc a := self.move([r[0], r[1]], grows == "both" or grows == "before")
+        alloc b := self.move([r[2], r[3]], grows == "" or grows == "before")
+        if before(b, a) { b := a }
+        return is_backward(s) ? [*b, *a] : [*a, *b]
+    }
+}
+# How many bytes of a text are before the place that is so many lines below its beginning.
+proc distance(b: Bytes, lines: Int, col: Int): Int {
+    alloc i := 0
+    loop lines > 0 {
+        loop b[i] != 10 { i += 1 }
+        i += 1
+        lines -= 1
+    }
+    return i + col
+}
+proc column_of(m, line: Int, units: Int): Int { return line < m.line_count() ? steps.by_units(m.line(line), 0, units) : 0 }
+# What a model says about a change, for the same.
+proc carrier_of(changes: [Dict]): Carrier { return Carrier([{range: c.range, old: c.old, text: c.text, at: c.at, force: false} for c in changes[::-1]]) }
+
+class Cursors {
+    alloc last_added := 0
+    alloc columns := none              # the block that is being selected by columns: see actions_move.omg
+    alloc last_edit := 0               # what was done to the text last
+    alloc busy := false                # the text is being changed here: nobody else has to move the carets
+    alloc mine := false
+    alloc closed := []                 # [{ends: [range], pairs: [range]}, ...]: brackets that were closed for the user, while the carets are in them
+    proc init(e) {
+        self.e := e
+        self.states := [state_at([0, 0], 0)]
+    }
+    proc selections(): [[Int]] { return [selection_of(c) for c in self.states] }
+
+    # Somebody else has set the selections. Returns them as they are then.
+    proc take(list: [[Int]]): [[Int]] {
+        if self.mine {
+            self.mine := false
+            return list
+        }
+        alloc hung := self.e.next_hang
+        self.put([hanging(state_of(s), hung != none and s[2] == hung[0] and s[3] == hung[1]) for s in list])
+        alloc out := self.selections()
+        self.remember(out)
+        return out
+    }
+    # The editor shows another text now.
+    proc new_text() {
+        self.seen := -1
+        self.e.growing := none
+        self.last_edit := OTHER
+        self.columns := none
+        self.closed := []
+        return none
+    }
+    proc set(states: [Dict], reason: String) {
+        self.put(states)
+        return self.show(reason)
+    }
+    proc show(reason: String) {
+        alloc list := self.selections()
+        self.remember(list)
+        self.mine := true
+        alloc hung := [c.at for c in self.states if c.hang ?? false]
+        self.e.next_hang := length(hung) == 0 ? none : (length(hung) == 1 ? hung[0] : hung)
+        self.e.set_selections(list, reason)
+        self.mine := false
+        return none
+    }
+    # Where the carets were, for Ctrl+U: as long as the text is the same.
+    alloc were := []                   # [{at: selections, top, left}, ...]
+    alloc later := []
+    alloc seen := 0                    # the version of the text that this is about; -1: another text
+    alloc back := false
+    proc remember(list: [[Int]]) {
+        alloc e := self.e
+        alloc c := e.context
+        c.editorHasMultipleSelections := length(list) > 1
+        c.editorHasSelection := false
+        for s in list { if s[0] != s[2] or s[1] != s[3] { c.editorHasSelection := true } }
+        if e.model == none { return none }
+        if self.seen != e.model.version {
+            self.seen := e.model.version
+            self.were := []
+            self.later := []
+            return none
+        }
+        if self.back or list == e.selections or length(self.were) > 0 and self.were[length(self.were) - 1].at == e.selections { return none }
+        append(self.were, {at: e.selections, top: e.top, left: e.left})
+        self.later := []
+        if length(self.were) > 50 { self.were := self.were[1:] }
+        return none
+    }
+    # Ctrl+U: the carets go back to where they were, or forth again.
+    proc go_back(forth: Bool) {
+        alloc e := self.e
+        alloc from := forth ? self.later : self.were
+        if length(from) == 0 or e.model == none or self.seen != e.model.version { return none }
+        append(forth ? self.were : self.later, {at: e.selections, top: e.top, left: e.left})
+        alloc one := from[length(from) - 1]
+        list_truncate(from, length(from) - 1)
+        self.back := true
+        self.set([state_of(s) for s in one.at], "command")
+        self.back := false
+        e.roll_to(one.top)
+        e.roll_x(one.left)
+        return none
+    }
+    proc put(states: [Dict]) {
+        alloc most := self.e.options.multiCursorLimit ?? 10000
+        if length(states) > most { states := states[:most] }
+        alloc n := length(self.states)
+        if length(states) > n { self.last_added := length(states) - 1 } elif self.last_added >= length(states) { self.last_added := length(states) - 1 }
+        self.states := states
+        self.columns := none
+        self.merge()
+        self.check_closed()
+        return none
+    }
+
+    # Carets that meet become one, and so do selections that lie over each other; those that only touch stay.
+    proc merge() {
+        alloc n := length(self.states)
+        if n == 1 or (self.e.options.multiCursorMergeOverlapping ?? true) == false { return none }
+        alloc sels := self.selections()
+        alloc ranges := [range_of(s) for s in sels]
+        alloc list := order(ranges, by_start)
+        alloc gone := bytes_repeat(0, n)
+        alloc any := false
+        alloc k := 0                   # the place in `list` of the one that takes the next in
+        for j in 1..n {
+            alloc one := list[k]
+            alloc two := list[j]
+            alloc a := ranges[one]
+            alloc b := ranges[two]
+            alloc meet := is_empty(a) or is_empty(b) ? not before([a[2], a[3]], [b[0], b[1]]) : before([b[0], b[1]], [a[2], a[3]])
+            if not meet {
+                k := j
+                continue
+            }
+            any := true
+            alloc stays := one < two ? one : two
+            alloc goes := one < two ? two : one
+            alloc now := sels[stays]
+            if sels[stays] != sels[goes] {
+                # it points to where the caret that was added last does
+                alloc back := is_backward(sels[stays])
+                if goes == self.last_added {
+                    back := is_backward(sels[goes])
+                    self.last_added := stays
+                }
+                alloc end := before([a[2], a[3]], [b[2], b[3]]) ? [b[2], b[3]] : [a[2], a[3]]
+                now := back ? [*end, a[0], a[1]] : [a[0], a[1], *end]
+                self.states[stays] := state_of(now)
+                sels[stays] := now
+                ranges[stays] := range_of(now)
+            }
+            gone[goes] := 1
+            # when it goes, the one before it counts as the last
+            if goes == self.last_added { loop gone[self.last_added] == 1 { self.last_added -= 1 } }
+            list[j] := stays
+            k := j
+        }
+        if any {
+            alloc last := self.last_added
+            for i in 0..last { if gone[i] == 1 { self.last_added -= 1 } }
+            self.states := [c for i, c in self.states if gone[i] == 0]
+        }
+        return none
+    }
+
+    # The text was changed by somebody else, another editor that shows it perhaps.
+    proc carry(changes: [Dict], reason: String) {
+        alloc c := carrier_of(changes)
+        self.last_edit := OTHER
+        self.carry_closed(c)
+        alloc out := []
+        for s in self.selections() {
+            alloc t := c.selection(s, "both")
+            # a caret does not begin to select because something was written where it is
+            append(out, state_of(is_empty(s) and not is_empty(t) ? (proc() {
+                alloc r := range_of(t)
+                return [r[2], r[3], r[2], r[3]]
+            })() : t))
+        }
+        return self.set(out, reason)
+    }
+
+    # --- brackets that were closed for the user ---
+
+    proc carry_closed(c) {
+        for a in self.closed {
+            a.ends := [c.selection(r, "") for r in a.ends]
+            a.pairs := [c.selection(r, "") for r in a.pairs]
+        }
+        return none
+    }
+    # They count for as long as each caret is in a pair of its own.
+    proc check_closed() {
+        if length(self.closed) == 0 { return none }
+        alloc ranges := [range_of(s) for s in self.selections()]
+        alloc sorted := [ranges[i] for i in order(ranges, by_start)]
+        alloc rest := []
+        for a in self.closed {
+            alloc pairs := [a.pairs[i] for i in order(a.pairs, by_start)]
+            alloc fine := length(sorted) <= length(pairs)
+            for p in pairs { if p[0] != p[2] { fine := false } }
+            if fine { for i2, s in sorted { if not (before([pairs[i2][0], pairs[i2][1]], [s[0], s[1]]) and before([s[2], s[3]], [pairs[i2][2], pairs[i2][3]])) { fine := false } } }
+            if fine { append(rest, a) }
+        }
+        self.closed := rest
+        return none
+    }
+    proc is_closed_here(p: [Int]): Bool {
+        for a in self.closed { for r in a.ends { if r[0] == p[0] and r[1] == p[1] { return true } } }
+        return false
+    }
+
+    # --- changing the text ---
+
+    proc may_write(): Bool { return not (self.e.model.readonly or (self.e.options.readOnly ?? false)) }
+
+    # Carry out a command for each caret. kind: what this is, stop, stop_after: whether Undo stops before it and behind it.
+    # Returns whether anything has changed.
+    proc run(commands: List, kind: Int, stop: Bool, stop_after: Bool): Bool {
+        if not self.may_write() { return false }
+        alloc m := self.e.model
+        if stop { m.stop() }
+        alloc done := self.carry_out(commands)
+        if done {
+            self.last_edit := kind
+            alloc ends := []
+            alloc pairs := []
+            for c in commands {
+                if c != none and has_key(c, "made") {
+                    append(ends, c.made[0])
+                    append(pairs, c.made[1])
+                }
+            }
+            if length(ends) > 0 { append(self.closed, {ends: ends, pairs: pairs}) }
+        }
+        if stop_after { m.stop() }
+        self.check_closed()
+        if done { self.show("edit") }
+        return done
+    }
+    proc carry_out(commands: List): Bool {
+        alloc m := self.e.model
+        alloc were := self.selections()
+        alloc ops := []                # {who, range, text}, those of a caret in the order of its command
+        for i, c in commands {
+            if c == none { continue }
+            for e in c.edits {
+                # none as the text: nothing changes, but the caret goes where the command says
+                if e[1] == none {
+                    append(ops, {who: i, range: range_of(e[0]), text: models.bytes_of(""), force: false, blank: false})
+                    continue
+                }
+                alloc b := type_of(e[1]) == 4 ? models.bytes_of(e[1]) : e[1]
+                alloc r := range_of(e[0])
+                if length(b) == 0 and is_empty(r) { continue }
+                append(ops, {who: i, range: r, text: b, force: c.force ?? false, blank: c.blank ?? false})
+            }
+        }
+        if length(ops) == 0 { return false }
+        alloc lost := self.losers(ops)
+        if lost != none {
+            if has_key(lost, "0") { return false }
+            ops := [o for o in ops if not has_key(lost, o.who)]
+        }
+        alloc keeps := false
+        for c2 in commands { if c2 != none and (type_of(c2.after ?? "") == 6 and has_key(c2.after, "keep") or type_of(c2.after ?? "") == 7) { keeps := true } }
+        for o4 in ops { if o4.range[2] >= m.line_count() { o4.range := m.valid_range(o4.range) } }
+        # carets that change nothing stay at the same column, counted as VS Code does
+        alloc others := {}
+        for o3 in ops { others[o3.who] := true }
+        alloc stay := {}
+        if length(others) < length(were) { for k3, s3 in were { if not has_key(others, k3) { stay[k3] := [steps.units(m.line(s3[0]), 0, s3[1]), steps.units(m.line(s3[2]), 0, s3[3])] } } }
+        alloc places := self.change(ops, were, keeps or length(self.closed) > 0)
+        alloc carrier := keeps or length(self.closed) > 0 ? Carrier(self.sorted_ops).of(self.e.model) : none
+        if length(self.closed) > 0 { self.carry_closed(carrier) }
+        # where the carets are now
+        alloc mine := {}
+        for k, o2 in ops {
+            if not has_key(mine, o2.who) { mine[o2.who] := [] }
+            append(mine[o2.who], places[k])
+        }
+        alloc out := []
+        for i2, s in were {
+            if lost != none and has_key(lost, i2) { continue }
+            alloc t := has_key(mine, i2) ? self.after(commands[i2], mine[i2], carrier) : s
+            if has_key(stay, i2) { t := [s[0], column_of(m, s[0], stay[i2][0]), s[2], column_of(m, s[2], stay[i2][1])] }
+            append(out, state_of([*m.valid([t[0], t[1]]), *m.valid([t[2], t[3]])]))
+        }
+        m.set_after([selection_of(c3) for c3 in out])
+        self.put(out)
+        return true
+    }
+    # Change the text: ops as above. Blanks that were only put in for what never came go now.
+    proc change(ops: [Dict], were: [[Int]], keeps: Bool): [[Int]] {
+        alloc m := self.e.model
+        alloc trims := self.trims(ops, were)
+        alloc all := length(trims) == 0 ? ops : [*ops, *[{who: -1, range: r, text: bytes_repeat(0, 0), force: false, blank: false} for r in trims]]
+        alloc ranges := [o.range for o in all]
+        alloc list := order(ranges, by_end)
+        # which lines will have blanks that nobody wrote
+        alloc blanks := []
+        for i, o2 in all {
+            if o2.blank and is_empty(o2.range) {
+                alloc b := m.line(o2.range[0])
+                append(blanks, [i, steps.first_sign(b) < 0 ? b : none])
+            }
+        }
+        alloc olds := keeps ? [m.bytes_in(r2) for r2 in ranges] : none
+        self.busy := true
+        alloc places := list_repeat(none, length(all))
+        try {
+            alloc given := m.edit([{range: ranges[k], text: all[k].text} for k in list], {before: were, join: true})
+            for n, k2 in list { places[k2] := given[n] }
+        } finally { self.busy := false }
+        if keeps { self.sorted_ops := [{range: ranges[k3], old: olds[k3], text: all[k3].text, at: places[k3], force: all[k3].force} for k3 in list] }
+        alloc lines := []
+        for [i2, was] in blanks {
+            for l in places[i2][0]..=places[i2][2] {
+                if l == places[i2][0] and was == none { continue }
+                alloc now := m.line(l)
+                if length(now) > 0 and steps.first_sign(now) < 0 and not (l == places[i2][0] and now == was) { append(lines, l) }
+            }
+        }
+        m.blanks := {version: m.version, lines: lines}
+        return places
+    }
+    alloc sorted_ops := []
+    proc trims(ops: [Dict], were: [[Int]]): [[Int]] {
+        alloc m := self.e.model
+        alloc last := m.blanks ?? none
+        if last == none or last.version != m.version or length(last.lines) == 0 or (self.e.options.trimAutoWhitespace ?? true) == false { return [] }
+        # not when the text is changed elsewhere than at the carets
+        for s in were {
+            alloc near := false
+            alloc r := range_of(s)
+            for o in ops {
+                if o.range[0] <= r[2] and r[0] <= o.range[2] {
+                    near := true
+                    break
+                }
+            }
+            if not near { return [] }
+        }
+        alloc out := []
+        alloc seen := {}
+        for l in last.lines {
+            if has_key(seen, l) or l >= m.line_count() { continue }
+            seen[l] := true
+            alloc end := m.line_length(l)
+            alloc fine := end > 0
+            for o2 in ops {
+                alloc r2 := o2.range
+                if l < r2[0] or l > r2[2] { continue }
+                alloc n := length(o2.text)
+                if l == r2[0] and is_empty(r2) and n > 0 and (r2[1] == end and o2.text[0] == 10 or r2[1] == 0 and o2.text[n - 1] == 10) { continue }
+                fine := false
+                break
+            }
+            if fine { append(out, [l, 0, l, end]) }
+        }
+        return out
+    }
+    proc after(c: Dict, places: [[Int]], carrier): [Int] {
+        alloc how := c.after ?? "end"
+        alloc p := places[0]
+        alloc out := [p[2], p[3], p[2], p[3]]
+        if type_of(how) == 7 { return how(places, carrier) }
+        if type_of(how) == 6 {
+            if has_key(how, "keep") {
+                alloc s := how.keep
+                alloc grows := ""
+                if is_empty(s) {
+                    grows := how.before ? "before" : "after"
+                }
+                return carrier.selection(s, grows)
+            }
+            out := [p[2] + how.off[0], p[3] + how.off[1], p[2] + how.off[0], p[3] + how.off[1]]
+            alloc line := out[0]
+            if out[1] < 0 or how.off[0] != 0 { out := (proc() {
+                alloc q := self.e.model.valid([line, out[1]])
+                return [*q, *q]
+            })() }
+        } elif how == "start" { out := [p[0], p[1], p[0], p[1]] } elif how == "all" { out := p }
+        if has_key(c, "close") {
+            alloc n := length(string_bytes(c.close.close))
+            alloc whole := length(places) > 1 ? places[length(places) - 1] : p
+            c.made := [[whole[0], whole[3] - n, whole[2], whole[3]], [whole[0], whole[3] - n - length(string_bytes(c.close.open)), whole[2], whole[3]]]
+        }
+        return out
+    }
+    # Which carets lose because they want text that another one changes: {number: true}, or none
+    proc losers(ops: [Dict]): Dict? {
+        alloc list := order([o.range for o in ops], by_end)[::-1]
+        alloc fine := true
+        for i in 1..length(list) {
+            alloc a := ops[list[i - 1]].range
+            alloc b := ops[list[i]].range
+            if before([a[0], a[1]], [b[2], b[3]]) {
+                fine := false
+                break
+            }
+        }
+        if fine { return none }
+        alloc lost := {}
+        alloc rest := [ops[k] for k in list]
+        alloc i2 := 1
+        loop i2 < length(rest) {
+            alloc one := rest[i2 - 1]
+            alloc two := rest[i2]
+            if before([one.range[0], one.range[1]], [two.range[2], two.range[3]]) {
+                alloc who := one.who > two.who ? one.who : two.who
+                lost[who] := true
+                alloc removed := 0
+                for k2 in 0..i2 { if rest[k2].who == who { removed += 1 } }
+                rest := [o2 for o2 in rest if o2.who != who]
+                i2 := i2 - removed
+                if i2 > 0 { i2 -= 1 }
+            }
+            i2 += 1
+        }
+        return lost
+    }
+
+    proc undo() { return self.back_to(self.e.model.undo()) }
+    proc redo() { return self.back_to(self.e.model.redo()) }
+    proc back_to(selections) {
+        self.last_edit := OTHER
+        if selections != none { self.set([state_of(s) for s in selections], "undo") }
+        return self.e.reveal_caret()
+    }
+
+    # Changes that belong to no caret: formatting, renaming, a suggestion. after: the selections then, or none: they go with the text.
+    # join: part of the step that Undo takes back.
+    proc edit(edits: [Dict], after, join: Bool): Bool {
+        if not self.may_write() { return false }
+        alloc m := self.e.model
+        if not join { m.stop() }
+        alloc were := self.selections()
+        alloc ops := [{who: -1, range: m.valid_range(d.range), text: models.bytes_of(d.text), force: d.force ?? false, blank: false} for d in edits]
+        ops := [o for o in ops if length(o.text) > 0 or not is_empty(o.range)]
+        if length(ops) > 0 {
+            self.change(ops, were, true)
+            alloc c := Carrier(self.sorted_ops).of(self.e.model)
+            self.carry_closed(c)
+            self.last_edit := OTHER
+            if after == none {
+                after := []
+                for s in were {
+                    alloc t := range_of(c.selection(s, "both"))
+                    append(after, is_empty(s) ? [t[2], t[3], t[2], t[3]] : (is_backward(s) ? [t[2], t[3], t[0], t[1]] : t))
+                }
+            }
+        }
+        if after != none { self.set([state_of([*m.valid([s2[0], s2[1]]), *m.valid([s2[2], s2[3]])]) for s2 in after], "edit") }
+        if length(ops) > 0 { m.set_after(self.selections()) }
+        return true
+    }
+}

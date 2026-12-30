@@ -1,0 +1,407 @@
+;;;omg
+
+# tools/code/editor/indent.omg
+#
+# How far a line is indented: what tab stops make of it, what the rules of the language say about the line below, above or being written.
+# The same answers as VS Code, compared with it by tests/code/edit_test.omg.
+#
+#     alloc w := indent.Ways(e)                 the settings and the rules that count for this editor now
+#     w.shift("  ") w.unshift("    ")           one step more, one less
+#     w.enter([4, 9, 4, 9], ...)                see typing.omg
+#
+# Indentations are strings of blanks and tabs. Places are [line, column in bytes].
+
+import "../text/buffer.omg" as buffer
+import "patterns.omg" as patterns
+import "rules.omg" as rules
+import "sense.omg" as sense
+import "steps.omg" as steps
+
+# editor.autoIndent
+alloc NONE := 0
+alloc KEEP := 1
+alloc BRACKETS := 2
+alloc ADVANCED := 3
+alloc FULL := 4
+alloc NAMES := {"none": NONE, "keep": KEEP, "brackets": BRACKETS, "advanced": ADVANCED, "full": FULL}
+
+proc blanks_of(n: Int): String { return bytes_to_string(bytes_repeat(32, n)) }
+proc tabs_of(n: Int): String { return bytes_to_string(bytes_repeat(9, n)) }
+proc is_blank(c: Int): Bool { return c == 32 or c >= 9 and c <= 13 }
+proc lead_of(b: Bytes): String { return bytes_to_string(b[:steps.lead(b)]) }
+proc all_blank(b: Bytes): Bool {
+    for c in b {
+        if is_blank(c) { continue }
+        if c < 0x80 { return false }
+        for x in bytes_to_string(b) { if not is_space(x) { return false } }
+        return true
+    }
+    return true
+}
+proc lead_in(s: String): String {
+    alloc i := 0
+    loop i < length(s) and (s[i] == " " or s[i] == "\t") { i += 1 }
+    return s[:i]
+}
+
+# The size of a step, and whether it is made of blanks: what the user has set for this text (`model.indent`), or what is found in it if
+# editor.detectIndentation says so, or the settings.
+proc sizes(e): Dict {
+    alloc m := e.model
+    alloc own := m == none ? {} : (m.indent ?? {})
+    alloc tab := e.options["tabSize"] ?? 4
+    if type_of(tab) != 2 or tab < 1 { tab := 4 }
+    alloc step := e.options["indentSize"] ?? "tabSize"
+    alloc blanks := (e.options["insertSpaces"] ?? true) == true
+    if m != none and (e.options["detectIndentation"] ?? true) == true and not (has_key(own, "tab") and has_key(own, "blanks")) {
+        # looked for once, unless the settings change: writing does not change it
+        alloc known := m.found_indent ?? none
+        if known == none or known.tab != tab or known.blanks != blanks {
+            known := {tab: tab, blanks: blanks, found: detect(m, tab, blanks)}
+            m.found_indent := known
+        }
+        tab := known.found.tab
+        if known.found.tab != known.tab { step := "tabSize" }
+        blanks := known.found.blanks
+    }
+    tab := own["tab"] ?? tab
+    step := own["step"] ?? step
+    if type_of(step) != 2 or step < 1 { step := tab }
+    return {tab: tab, step: step, blanks: own["blanks"] ?? blanks}
+}
+
+class Ways {
+    proc init(e) {
+        self.e := e
+        self.m := e.model
+        self.wb := e.services
+        alloc s := sizes(e)
+        self.tab := s.tab
+        self.step := s.step
+        self.blanks := s.blanks
+        self.auto := NAMES[e.options["autoIndent"] ?? "full"] ?? FULL
+        self.stops := e.options["useTabStops"] ?? true
+        self.swap_line := -1           # a line that is read as if it were already changed
+        self.swap_text := ""
+    }
+    proc rules_of(language: String): Dict { return has_key(self.wb, "languages") ? rules.of(self.wb, language) : plain() }
+    proc main(): Dict { return self.rules_of(self.m.language) }
+
+    # --- steps ---
+
+    proc shift(lead: String): String { return self.shifted(string_bytes(lead), length(lead)) }
+    proc unshift(lead: String): String { return self.unshifted(string_bytes(lead), length(lead)) }
+    # The indentation one step further than what is before column `to` of a line
+    proc shifted(b: Bytes, to: Int): String {
+        alloc x := steps.columns(b, to, self.tab)
+        return self.blanks ? blanks_of(steps.stop(x, self.step)) : tabs_of(steps.stop(x, self.tab) // self.tab)
+    }
+    proc unshifted(b: Bytes, to: Int): String {
+        alloc x := steps.columns(b, to, self.tab)
+        return self.blanks ? blanks_of(steps.last_stop(x, self.step)) : tabs_of(steps.last_stop(x, self.tab) // self.tab)
+    }
+    # An indentation written the way this file is: with blanks, or with as many tabs as fit
+    proc normal(s: String): String {
+        alloc n := 0
+        alloc i := 0
+        loop i < length(s) and (s[i] == " " or s[i] == "\t") {
+            n := s[i] == "\t" ? steps.stop(n, self.step) : n + 1
+            i += 1
+        }
+        return (self.blanks ? blanks_of(n) : tabs_of(n // self.step) + blanks_of(n % self.step)) + s[i:]
+    }
+
+    # --- lines as the rules see them: without brackets in strings and comments ---
+
+    proc text(line: Int): String { return line == self.swap_line ? self.swap_text : bytes_to_string(self.m.line(line)) }
+    proc seen(line: Int): String {
+        if line == self.swap_line { return self.swap_text }
+        return self.seen_part(line, 0, length(self.raw(line)))
+    }
+    # A line as its pieces have it: in a text of moved lines (actions_lines.omg) that is the line as it was.
+    proc raw(line: Int): Bytes { return (self.m.raw ?? none) == none ? self.m.line(line) : self.m.raw(line) }
+    proc seen_part(line: Int, from: Int, to: Int): String {
+        alloc b := self.raw(line)
+        if to <= from { return "" }
+        alloc list := sense.pieces(self.m, line)
+        alloc i := sense.at(list, from)
+        alloc language := list[i][2]
+        alloc f := none
+        alloc out := ""
+        alloc a := from
+        alloc plain := from
+        loop i < length(list) and a < to {
+            alloc z := list[i][0] < to ? list[i][0] : to
+            if sense.is_text(list[i][1]) {
+                if f == none { f := self.rules_of(language).finder }
+                if rules.next_sign(f, b, a, z) != none {
+                    out += bytes_to_string(b[plain:a] + rules.without(f, b[a:z]))
+                    plain := z
+                }
+            }
+            a := z
+            i += 1
+        }
+        return plain == from ? bytes_to_string(b[from:to]) : out + bytes_to_string(b[plain:to])
+    }
+    proc language_at(p: [Int]): String { return (self.m.language_of ?? none) == none ? sense.language_at(self.m, p[0], p[1]) : self.m.language_of(p[0]) }
+    # Is it in another language than its line began with, and not at its beginning?
+    proc is_inside(p: [Int]): Bool {
+        alloc list := sense.pieces(self.m, p[0])
+        alloc s := sense.scope(list, p[1])
+        return s[0] != 0 and list[0][2] != s[2]
+    }
+    # What is around a range: [the line before, the text before it, the text behind it]
+    proc around(r: [Int]): [String] {
+        alloc list := sense.pieces(self.m, r[0])
+        alloc s := sense.scope(list, r[1])
+        alloc before := self.seen_part(r[0], self.is_inside([r[0], r[1]]) ? s[0] : 0, r[1])
+        alloc z := sense.scope(sense.pieces(self.m, r[2]), r[3])
+        alloc behind := self.seen_part(r[2], r[3], z[1])
+        alloc last := ""
+        if r[0] > 0 and s[0] == 0 {
+            alloc n := self.m.line_length(r[0] - 1)
+            alloc y := sense.scope(sense.pieces(self.m, r[0] - 1), n)
+            if y[2] == s[2] { last := self.seen_part(r[0] - 1, y[0], y[1]) }
+        }
+        return [last, before, behind]
+    }
+
+    # --- what the language says about Enter ---
+
+    # {how: "none" | "indent" | "indentOutdent" | "outdent", add, remove}, or none
+    proc on_enter(r: Dict, last: String, before: String, behind: String): Dict? {
+        if not r.has_enter { return none }
+        if self.auto >= ADVANCED {
+            for x in r.on_enter {
+                if x.before != none and not patterns.test(x.before, before) { continue }
+                if x.has_after and not patterns.test(x.after, behind) { continue }
+                if x.has_last and not patterns.test(x.last, last) { continue }
+                return {how: x.indent, add: x.add, remove: x.remove}
+            }
+        }
+        if self.auto >= BRACKETS and before != "" {
+            alloc opens := false
+            for x2 in r.enter_brackets {
+                if ends_open(before, x2[0]) {
+                    opens := true
+                    if behind != "" and begins_closed(behind, x2[1]) { return {how: "indentOutdent", add: "", remove: 0} }
+                }
+            }
+            if opens { return {how: "indent", add: "", remove: 0} }
+        }
+        return none
+    }
+    # What Enter does in place of a range: {how, add, remove, lead}
+    proc enter_action(r: [Int]): Dict? {
+        alloc [last, before, behind] := self.around(r)
+        alloc a := self.on_enter(self.rules_of(self.language_at([r[0], r[1]])), last, before, behind)
+        if a == none { return none }
+        alloc add := a.add
+        if add == "" { add := a.how == "indent" or a.how == "indentOutdent" ? "\t" : "" } elif a.how == "indent" { add := "\t" + add }
+        alloc b := self.m.line(r[0])
+        alloc n := steps.lead(b)
+        alloc lead := bytes_to_string(b[:n < r[1] ? n : r[1]])
+        if a.remove > 0 { lead := lead[:length(lead) > a.remove ? length(lead) - a.remove : 0] }
+        return {how: a.how, add: add, remove: a.remove, lead: lead}
+    }
+
+    # --- the rules about indentation ---
+
+    # The line above that says how far this one is in: {lead, more: Bool, line} (line -1: there is none), or none if nothing can be said.
+    # meant: an indentation that nobody asked for is what the user wants
+    proc inherited(line: Int, meant: Bool): Dict? {
+        if self.auto < FULL { return none }
+        alloc x := self.main().indents
+        if x == none { return none }
+        if line < 1 { return {lead: "", more: false, line: -1} }
+        alloc k := line - 1
+        loop k >= 0 and self.text(k) == "" { k -= 1 }
+        if k < 0 { return {lead: "", more: false, line: -1} }
+        # the next line above that is not blank and not left out
+        alloc language := self.language_at([line < self.m.line_count() ? line : self.m.line_count() - 1, 0])
+        alloc near := -1
+        k := line - 1
+        loop k >= 0 {
+            if self.language_at([k, 0]) != language { break }
+            if not patterns.test(x.skip, self.seen(k)) and not all_blank(string_bytes(self.text(k))) {
+                near := k
+                break
+            }
+            k -= 1
+        }
+        if near < 0 {
+            # what was passed over before the other language began counts as a line
+            if k >= 0 and k < line - 1 { near := k + 1 } else { return none }
+        }
+        alloc text := self.seen(near)
+        if patterns.test(x.more, text) or patterns.test(x.next, text) { return {lead: lead_in(self.text(near)), more: true, line: near} }
+        if patterns.test(x.less, text) or near == 0 { return {lead: lead_in(self.text(near)), more: false, line: near} }
+        alloc above := self.text(near - 1)
+        if not patterns.test(x.more, above) and not patterns.test(x.less, above) and patterns.test(x.next, above) {
+            # this one was only further in because of the line above it
+            alloc stop := -1
+            alloc i := near - 2
+            loop i >= 0 and patterns.test(x.next, self.seen(i)) { i -= 1 }
+            if i >= 0 { stop := i }
+            return {lead: lead_in(self.text(stop + 1)), more: false, line: stop + 1}
+        }
+        if meant { return {lead: lead_in(self.text(near)), more: false, line: near} }
+        alloc i2 := near
+        loop i2 >= 0 {
+            alloc t := self.seen(i2)
+            if patterns.test(x.more, t) { return {lead: lead_in(self.text(i2)), more: true, line: i2} }
+            if patterns.test(x.next, t) { return {lead: lead_in(self.text(0)), more: false, line: 0} }
+            if patterns.test(x.less, t) { return {lead: lead_in(self.text(i2)), more: false, line: i2} }
+            i2 -= 1
+        }
+        return {lead: lead_in(self.text(0)), more: false, line: 0}
+    }
+    # How far a line should be in, or none.
+    proc good(line: Int, language: String): String? {
+        if self.auto < FULL { return none }
+        alloc r := self.rules_of(language)
+        if r.indents == none { return none }
+        alloc i := self.inherited(line, true)
+        if i == none { return none }
+        if i.line >= 0 {
+            alloc near := true
+            for k in i.line..(line - 1) { if not all_blank(string_bytes(self.text(k))) { near := false } }
+            if near {
+                alloc a := self.on_enter(r, "", self.text(i.line), "")
+                if a != none {
+                    alloc lead := lead_in(self.text(i.line))
+                    if a.remove > 0 { lead := lead[:length(lead) > a.remove ? length(lead) - a.remove : 0] }
+                    if a.how == "indent" or a.how == "indentOutdent" { lead := self.shift(lead) } elif a.how == "outdent" { lead := self.unshift(lead) }
+                    if patterns.test(r.indents.less, self.seen(line)) { lead := self.unshift(lead) }
+                    return lead_in(lead + a.add)
+                }
+            }
+        }
+        if patterns.test(r.indents.less, self.seen(line)) { return i.more ? i.lead : self.unshift(i.lead) }
+        return i.more ? self.shift(i.lead) : i.lead
+    }
+    # For Enter in place of a range: the indentation of the line below, or none
+    proc below(r: [Int]): String? {
+        if self.auto < FULL { return none }
+        alloc x := self.rules_of(self.language_at([r[0], r[1]])).indents
+        if x == none { return none }
+        alloc [_, before, behind] := self.around(r)
+        alloc inside := self.is_inside([r[0], r[1]])
+        alloc now := lead_of(self.m.line(r[0]))
+        self.swap_line := r[0]
+        self.swap_text := before
+        alloc i := self.inherited(r[0] + 1, true)
+        self.swap_line := -1
+        if i == none { return inside ? now : lead_in(before) }
+        alloc lead := inside ? now : i.lead
+        if i.more { lead := self.shift(lead) }
+        if patterns.test(x.less, behind) { lead := self.unshift(lead) }
+        return lead
+    }
+    # When `text` is written in place of a range: the indentation that the line gets, or none if it stays
+    proc typed(r: [Int], text: String, closes: Bool): String? {
+        if self.auto < FULL or self.is_inside([r[0], r[1]]) { return none }
+        alloc x := self.rules_of(self.language_at([r[0], r[1]])).indents
+        if x == none { return none }
+        alloc [_, before, behind] := self.around(r)
+        if not patterns.test(x.less, before + behind) and patterns.test(x.less, before + text + behind) {
+            alloc i := self.inherited(r[0], false)
+            if i == none { return none }
+            return i.more ? i.lead : self.unshift(i.lead)
+        }
+        if r[0] == r[2] and r[1] == r[3] and r[0] > 0 {
+            if patterns.test(x.next, self.text(r[0] - 1)) and patterns.test(x.more, before + text + behind) {
+                alloc i2 := self.inherited(r[0], false)
+                if i2 != none {
+                    if self.shift(i2.lead) == lead_of(self.m.line(r[0])) and all_blank(string_bytes(before + behind)) and closes { return i2.lead }
+                }
+            }
+        }
+        return none
+    }
+}
+alloc no_rules := none
+proc plain(): Dict {
+    if no_rules == none { no_rules := rules.make(rules.PLAIN) }
+    return no_rules
+}
+
+proc is_space(c: String): Bool { return c == " " or c >= "\t" and c <= "\r" or c == "\u{a0}" or c == "\u{3000}" or c == "\u{feff}" or c >= "\u{2000}" and c <= "\u{200a}" or c == "\u{2028}" or c == "\u{2029}" }
+proc is_letter(c: String): Bool { return c >= "a" and c <= "z" or c >= "A" and c <= "Z" or c >= "0" and c <= "9" or c == "_" }
+proc ends_open(s: String, sign: String): Bool {
+    alloc n := length(s)
+    loop n > 0 and is_space(s[n - 1]) { n -= 1 }
+    alloc i := n - length(sign)
+    if i < 0 or sign == "" or s[i:n] != sign { return false }
+    return not is_letter(sign[0]) or i == 0 or not is_letter(s[i - 1])
+}
+proc begins_closed(s: String, sign: String): Bool {
+    alloc i := 0
+    loop i < length(s) and is_space(s[i]) { i += 1 }
+    alloc n := i + length(sign)
+    if n > length(s) or sign == "" or s[i:n] != sign { return false }
+    return not is_letter(sign[length(sign) - 1]) or n == length(s) or not is_letter(s[n])
+}
+
+# --- found in the text ---
+
+# How a text is indented: {blanks: Bool, tab: Int}, or what is given when nothing can be seen in it.
+proc detect(m, tab: Int, blanks: Bool): Dict {
+    alloc lines := m.line_count()
+    if lines > 10000 { lines := 10000 }
+    alloc with_tabs := 0
+    alloc with_blanks := 0
+    alloc last := bytes_repeat(0, 0)
+    alloc last_lead := 0
+    alloc score := list_repeat(0, 9)
+    for i in 0..lines {
+        alloc b := m.line(i)
+        alloc n := length(b)
+        alloc some := n > 65536 ? 65536 : n
+        alloc k := 0
+        alloc spaces := 0
+        alloc tabs := 0
+        loop k < some and (b[k] == 32 or b[k] == 9) {
+            if b[k] == 9 { tabs += 1 } else { spaces += 1 }
+            k += 1
+        }
+        if k == some { continue }
+        if tabs > 0 { with_tabs += 1 } elif spaces > 1 { with_blanks += 1 }
+        alloc d := difference(last, last_lead, b, k)
+        if d[1] and not (blanks and tab == d[0]) { continue }
+        if d[0] <= 8 { score[d[0]] += 1 }
+        last := b
+        last_lead := k
+    }
+    alloc by := blanks
+    if with_tabs != with_blanks { by := with_tabs < with_blanks }
+    if by {
+        alloc best := 0
+        for s in [2, 4, 6, 8, 3, 5, 7] {
+            if score[s] > best {
+                best := score[s]
+                tab := s
+            }
+        }
+        # steps of two make steps of four, too, where lines are deep in others
+        if tab == 4 and score[4] > 0 and score[2] > 0 and score[2] * 3 >= score[4] * 2 { tab := 2 }
+    }
+    return {blanks: by, tab: tab}
+}
+# [the difference in blanks between two indentations, whether it looks like things put below each other]
+proc difference(a: Bytes, n: Int, b: Bytes, m: Int): List {
+    alloc i := 0
+    loop i < n and i < m and a[i] == b[i] { i += 1 }
+    alloc [sa, ta, sb, tb] := [0, 0, 0, 0]
+    for k in i..n { if a[k] == 32 { sa += 1 } else { ta += 1 } }
+    for k2 in i..m { if b[k2] == 32 { sb += 1 } else { tb += 1 } }
+    if sa > 0 and ta > 0 or sb > 0 and tb > 0 { return [0, false] }
+    alloc tabs := ta > tb ? ta - tb : tb - ta
+    alloc blanks := sa > sb ? sa - sb : sb - sa
+    if tabs == 0 {
+        alloc aligned := blanks > 0 and sb - 1 >= 0 and sb - 1 < length(a) and sb < length(b) and b[sb] != 32 and a[sb - 1] == 32 and a[length(a) - 1] == 44
+        return [blanks, aligned]
+    }
+    return blanks % tabs == 0 ? [blanks // tabs, false] : [0, false]
+}
