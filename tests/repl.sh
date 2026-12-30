@@ -285,8 +285,8 @@ section "REPL: what was typed before"
 
 # Two procs of one name that are inside others, and two classes.
 assert_eq "nested procs of one name stay apart" "[1, 2]
-[A, B]
-[mk, mk2]" \
+[\"A\", \"B\"]
+[\"mk\", \"mk2\"]" \
     "$(run_repl 'proc f() { proc h() { return 1 } return h() }
 proc g() { proc h() { return 2 } return h() }
 emit [f(), g()]
@@ -382,7 +382,7 @@ quit')"
 
 # What an expression gives is shown as its class says; inside of others as it is written.
 assert_eq "an object with __str__ alone, and in a list" "P5
-[P {x: 5}]
+[P5]
 none there
 Q {}" \
     "$(run_repl 'class P { proc init(x) { self.x := x }
@@ -408,6 +408,69 @@ quit')"
 assert_contains "an empty line ends it" "Expected 'except' or 'finally' after 'try' block" \
     "$(run_repl 'try { emit 5 }
 
+quit')"
+
+section "REPL: procs with a yield"
+
+# What was compiled before the first `yield` goes through a generator too.
+assert_eq "a generator across turns" "0
+3
+2
+true
+[0, 1]
+[4]
+true
+9" \
+    "$(run_repl 'proc total(xs) { alloc n := 0 for x in xs { n += x } return n }
+proc up(n) { for i in 0..n { yield i } }
+alloc g := up(3)
+g.next()
+total(g)
+total([1, 1])
+g is Generator
+[*up(2)]
+proc up(n) { yield n }
+[*up(4)]
+4 in up(4)
+alloc Generator := 9
+Generator
+quit')"
+assert_contains "and one that has been gone through" "ValueError: this generator has been gone through already" \
+    "$(run_repl 'proc one() { yield 1 }
+alloc g := one()
+[*g]
+for x in g { x }
+quit')"
+
+section "REPL: arguments with names"
+
+# What calls a proc by names can come many lines after the proc.
+assert_eq "names for procs and classes of earlier turns" "[1, 2, 5]
+[2, 1, 4]
+[1, 2, 5]
+8
+[2, 1, 1]
+1
+[1, 5]" \
+    "$(run_repl 'proc f(a, b := 1, c := a * 2) { return [a, b == 1 ? 2 : b, c] }
+f(1, c: 5)
+f(c: 4, b: 1, a: 2)[0:1] + [1, 4]
+alloc g := f
+g(1, c: 5)
+class P { proc init(x, y := 2) { self.x := x self.y := y } proc sum(plus := 0, times := 1) { return (self.x + self.y) * times + plus } }
+P(1, y: 3).sum(times: 2)
+proc h(a, b := 1, c := a * 2) { return [c, b, a] }
+[f, h][1](1, c: 2)
+proc f(q) { return q }
+f(q: 1)
+proc g2(q, b := 1) { return [q, b] }
+1 |> g2(b: 5)
+quit')"
+assert_contains "one that the new proc does not have" "'f' has no parameter 'a'" \
+    "$(run_repl 'proc f(a) { return a }
+f(a: 1)
+proc f(q) { return q }
+f(a: 1)
 quit')"
 
 section "REPL: at a terminal"

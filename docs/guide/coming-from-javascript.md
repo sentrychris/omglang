@@ -35,6 +35,7 @@ Take Five: 5.4
 | `while (c) { }` | `loop c { }` |
 | `for (let i = 0; i < 5; i++) { }` | `for i in 0..5 { }` |
 | `for (const x of xs) { }` | `for x in xs { }` |
+| `function* f() { yield 1 }`, `g.next().value` | `proc f() { yield 1 }`, `g.next()`, which is `none` at the end |
 | `for (const [k, v] of Object.entries(o)) { }` | `for k, v in o { }` |
 | `switch (x) { case 1: ...; break; default: ... }` | `match x { case 1 { ... } else { ... } }` |
 | `!a`, `a && b`, `a \|\| b` | `not a`, `a and b`, `a or b` |
@@ -47,6 +48,7 @@ Take Five: 5.4
 | `const [a, b] = pair` | `alloc [a, b] := pair` |
 | `[...a, ...b]`, `{...a, x: 1}` | `[*a, *b]`, `{**a, x: 1}` |
 | `{name, age}` | `{name: name, age: age}` |
+| `{[key]: 1}` | `{[key]: 1}` |
 | `throw new Error("no")` | `raise("no")`, or `raise("ValueError", "no")` |
 | `try { } catch (e) { } finally { }` | `try { } except e { } finally { }` |
 | `import * as util from "./util.js"` | `import "util.omg" as util` |
@@ -102,6 +104,8 @@ emit [3, 20, 100] == [100, 20, 3]       # false
   not `undefined`, and `xs[9]` in a short list is an IndexError. `o.nam ?? "nobody"` and
   `xs[9] ?? 0` take the other value then; only the last step may be missing, as if it were
   `o?.nam`.
+- In place of a last parameter with options there are arguments with names: `resize(photo, sharp: false)` for
+  `proc resize(photo, width := 800, sharp := true)`. A misspelt one is an error.
 - **`==` compares what is inside**, for lists and dicts too, and never turns a text into a
   number: `1 == "1"` is false.
 - `and` and `or` give `true` or `false`, not one of the values. For a default there is `??`.

@@ -1,4 +1,4 @@
-<!-- Translated from English page a6ddd951. -->
+<!-- Translated from English page 4783ea64. -->
 
 # Ayarlar
 
@@ -19,6 +19,7 @@ parolanızı sorar.
 - **Bilgisayara başka bir ad**: “Bu bilgisayar” sayfası. Ağdaki başkaları onu bu adla bulur.
 - **Burada başka bir bilgisayardan çalışmak**: “Uzaktan oturum açma” sayfası.
 - **Buradaki bir programa başkaları ulaşacaksa**: “Güvenlik duvarı” sayfası. Bakınız: [Ağ](network.md).
+- **Kablosuz bir klavye, fare veya kulaklık**: “Bluetooth” sayfası onu bulur ve bağlar.
 - **Ağ yok**: bakınız: [Bir şey ters gittiğinde](trouble.md).
 - **Ekran kilitlenir**: parolası olan kişilerde, on dakika hiçbir tuşa basılmayınca. “Görünüm” sayfasında bu henüz
   değiştirilemez: aşağıdaki dosyaya yarım saat için `lock = 30`, hiçbir zaman için `0` yazın.

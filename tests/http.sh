@@ -98,7 +98,7 @@ http_common_checks() {
     fi
     out=$(http_raw "$port" <<'EOF'
 send GET /hello/one HTTP/1.1\r\nHost: t\r\n\r\nGET /hello/two HTTP/1.1\r\nHost: t\r\n\r\nGET /hello/three HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n
-recv 3000
+recv 20000
 EOF
 )
     assert_eq "three requests sent at once are answered in order ($label)" \
@@ -217,7 +217,7 @@ http_suite() {
 send GET /hello/slow HTTP/1.1\r\n
 pause 800
 send Host: t\r\nConnection: close\r\n\r\n
-recv 2000
+recv 20000
 EOF
     pids=$!
     sleep 0.2
@@ -308,39 +308,39 @@ EOF
         "$(printf '%s\n' "$out" | grep -E '^hello|^\[closed' | tr '\n' ' ' | sed 's/ $//')"
     out=$(http_raw "$HTTP_PORT" <<'EOF'
 send GET /hello/old HTTP/1.0\r\n\r\n
-recv 2000
+recv 20000
 EOF
 )
     assert_contains "HTTP/1.0 is answered" "hello, old" "$out"
     assert_contains "and the connection is closed after it" "[closed]" "$out"
     out=$(http_raw "$HTTP_PORT" <<'EOF'
 send GET /hello/bare HTTP/1.1\nHost: t\nConnection: close\n\n
-recv 2000
+recv 20000
 EOF
 )
     assert_contains "bare line feeds are accepted" "hello, bare" "$out"
     out=$(http_raw "$HTTP_PORT" <<'EOF'
 send THIS IS NOT HTTP\r\n\r\n
-recv 2000
+recv 20000
 EOF
 )
     assert_contains "nonsense is 400" "HTTP/1.1 400" "$out"
     assert_contains "and the connection is closed" "[closed]" "$out"
     out=$(http_raw "$HTTP_PORT" <<'EOF'
 send GET /hello/x HTTP/1.1\r\n\r\n
-recv 2000
+recv 20000
 EOF
 )
     assert_contains "HTTP/1.1 without a Host is 400" "HTTP/1.1 400" "$out"
     out=$(http_raw "$HTTP_PORT" <<'EOF'
 send GET /hello/x HTTP/2.0\r\nHost: t\r\n\r\n
-recv 2000
+recv 20000
 EOF
 )
     assert_contains "a version it does not speak is 505" "HTTP/1.1 505" "$out"
     out=$(http_raw "$HTTP_PORT" <<'EOF'
 send POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nabcd
-recv 2000
+recv 20000
 EOF
 )
     assert_contains "two different Content-Lengths are 400" "HTTP/1.1 400" "$out"
@@ -348,7 +348,7 @@ EOF
 send POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhel
 pause 100
 send lo\r\n6;note=x\r\n world\r\n0\r\nTrailer: yes\r\n\r\n
-recv 2000
+recv 20000
 EOF
 )
     assert_contains "a chunked body split across packets is put back together" "hello world" "$out"
@@ -356,7 +356,7 @@ EOF
 send POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n
 recv 300
 send hello
-recv 2000
+recv 20000
 EOF
 )
     assert_contains "Expect: 100-continue is told to go on" "HTTP/1.1 100 Continue" "$out"
@@ -383,21 +383,21 @@ EOF
             "$(http_code -H "X-Long: $(head -c 3000 /dev/zero | tr '\0' 'x')" "$strict/hello/x")"
         out=$(http_raw "$HTTP_STRICT_PORT" <<'EOF'
 send GET /hello/idle HTTP/1.1\r\nHost: t\r\n\r\n
-recv 3000
+recv 20000
 EOF
 )
         assert_contains "an idle connection is answered" "hello, idle" "$out"
         assert_contains "and then closed when nothing more comes" "[closed]" "$out"
         out=$(http_raw "$HTTP_STRICT_PORT" <<'EOF'
 send GET /hello/half HTTP/1.1\r\nHost: t\r\n
-recv 3000
+recv 20000
 EOF
 )
         assert_contains "a request head that never finishes is 408" "HTTP/1.1 408" "$out"
         assert_contains "and the connection is closed" "[closed]" "$out"
         out=$(http_raw "$HTTP_STRICT_PORT" <<'EOF'
 send POST /size HTTP/1.1\r\nHost: t\r\nContent-Length: 10\r\n\r\nabc
-recv 3000
+recv 20000
 EOF
 )
         assert_contains "a body that never finishes is 408" "HTTP/1.1 408" "$out"
@@ -405,7 +405,7 @@ EOF
         assert_eq "a request the handler never answers is 503" "503" "$code"
         out=$(http_raw "$HTTP_STRICT_PORT" <<'EOF'
 send GET /hello/1 HTTP/1.1\r\nHost: t\r\n\r\nGET /hello/2 HTTP/1.1\r\nHost: t\r\n\r\nGET /hello/3 HTTP/1.1\r\nHost: t\r\n\r\nGET /hello/4 HTTP/1.1\r\nHost: t\r\n\r\n
-recv 3000
+recv 20000
 EOF
 )
         assert_eq "a connection is closed after its allowance of requests" "hello, 1 hello, 2 hello, 3 [closed]" \

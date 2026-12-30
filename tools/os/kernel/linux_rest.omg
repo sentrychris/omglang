@@ -4,7 +4,10 @@
 # (raw-mode x86-64): other forms of calls that are elsewhere, attributes that files do
 # not have here, wishes about memory and processor time.
 
-alloc STATX_BASIC      := 0x7FF           # everything stat has; there is no time of creation
+alloc STATX_BASIC      := 0x7FF           # everything stat has
+alloc STATX_BORN       := 0x800
+alloc STATX_MOUNT      := 0x1000
+alloc STATX_IS_MOUNT   := 0x2000          # an attribute: the topmost directory of what is mounted
 alloc STATX_SIZE       := 256
 alloc AT_STATX_SYNC    := 0x6000          # how fresh the answer has to be: it always is
 alloc CLOSE_UNSHARE    := 2
@@ -15,6 +18,7 @@ alloc FORM_STATX       := 1               # stat_put gives a struct statx
 alloc FORM_MICROSECONDS := 2              # utimes_want gets microseconds
 alloc FORM_SECONDS     := 3               # and only whole seconds
 alloc FORM_OLD_NAMES   := 4               # dirent_put gives a struct linux_dirent
+alloc FORM_KEPT        := 5               # the kernel wants the struct stat itself, in P_BUF
 
 proc sys_statx(p, fd, upath, how, want, uat) {
     if want < 0 or (want & 0x80000000) != 0 or (how & AT_STATX_SYNC) == AT_STATX_SYNC {
@@ -41,8 +45,35 @@ proc statx_from(to, st) {
     statx_time(to + 64, st + 72)                # read
     statx_time(to + 96, st + 104)               # changed
     statx_time(to + 112, st + 88)               # written
+    if __peek64(st + STAT_BORN) != 0 {
+        statx_time(to + 80, st + STAT_BORN)
+        __poke32(to, __peek32(to) | STATX_BORN)
+    }
     statx_device(to + 128, __peek64(st + 40))   # the device that it is
-    return statx_device(to + 136, __peek64(st)) # and the one that it is on
+    statx_device(to + 136, __peek64(st))        # and the one that it is on
+    alloc mount := mount_id(__peek64(st))
+    __poke64(to + 56, STATX_IS_MOUNT)           # which of the attributes are known
+    if mount != 0 {
+        __poke64(to + 144, mount)
+        __poke32(to, __peek32(to) | STATX_MOUNT)
+        if __peek64(st + 8) == mount_top(__peek64(st)) { __poke64(to + 8, STATX_IS_MOUNT) }
+    }
+    return 0
+}
+
+# The number in /proc/self/mountinfo of what has the files with this device number, or 0: see
+# made_disk.
+proc mount_id(disk) {
+    if disk < 1 or disk > VOL_MAX + 4 { return 0 }
+    return MOUNT_ID + disk - (disk <= VOL_MAX)
+}
+
+# And the number of its topmost directory.
+proc mount_top(disk) {
+    if disk <= VOL_MAX { return 1 }
+    if disk == VOL_MAX + 1 { return path_number(omg_cstr("/proc")) }
+    if disk == VOL_MAX + 2 { return path_number(omg_cstr("/sys")) }
+    return path_number(disk == VOL_MAX + 3 ? omg_cstr("/dev") : omg_cstr("/dev/pts"))
 }
 
 proc statx_time(to, from) {
@@ -130,25 +161,6 @@ proc sys_fadvise(p, fd, advice) {
     return 0
 }
 
-# Files have no extended attributes. `what` is 0 for a list of them, which is empty.
-proc sys_xattr(p, upath, last, what) {
-    alloc how := 0
-    if last == 0 { how := AT_NOFOLLOW }
-    alloc r := sys_faccessat(p, AT_FDCWD, upath, 0, how)
-    if r == 0 and what != 0 { r := 0 - EOPNOTSUPP }
-    return r
-}
-
-proc sys_fxattr(p, fd, what) {
-    if fd_ptr(p, fd) == 0 {
-        return 0 - EBADF
-    }
-    if what != 0 {
-        return 0 - EOPNOTSUPP
-    }
-    return 0
-}
-
 # === Memory =================================================================
 
 # One byte for each page: whether it is in memory.
@@ -182,26 +194,6 @@ proc sys_mincore(p, start, size, uvec) {
         i += n
     }
     return 0
-}
-
-# All cores that run threads of this program see its memory in the same state after
-# this. Only this kind is there, and what a program asks before it.
-proc sys_membarrier(p, command, flags) {
-    command := to_int(command)
-    if flags != 0 {
-        return 0 - EINVAL
-    }
-    if command == 0 {
-        return 8 | 16
-    }
-    if command == 8 {
-        as_forget(__peek64(p + P_AS))
-        return 0
-    }
-    if command == 16 {
-        return 0
-    }
-    return 0 - EINVAL
 }
 
 # === Dispatch ===============================================================
@@ -248,8 +240,10 @@ proc syscall_rest(p, nr, a, b, c, r10, r8, r9) {
     }
     if nr >= 188 and nr <= 199 {                # set, get, list, remove: a path, a link, a descriptor
         alloc kind := (nr - 188) % 3
-        if kind == 2 { return sys_fxattr(p, a, (nr - 188) // 3 != 2) }
-        return sys_xattr(p, a, kind == 0, (nr - 188) // 3 != 2)
+        if nr <= 190 { return sys_attr(p, ATTR_SET, kind, a, b, c, r10, r8) }
+        if nr <= 193 { return sys_attr(p, ATTR_GET, kind, a, b, c, r10, 0) }
+        if nr <= 196 { return sys_attr(p, ATTR_LIST, kind, a, 0, b, c, 0) }
+        return sys_attr(p, ATTR_REMOVE, kind, a, b, 0, 0, 0)
     }
     if nr == 132 { return sys_utimes_as(p, AT_FDCWD, a, b, FORM_SECONDS) }
     if nr == 235 { return sys_utimes_as(p, AT_FDCWD, a, b, FORM_MICROSECONDS) }
@@ -273,20 +267,29 @@ proc syscall_rest(p, nr, a, b, c, r10, r8, r9) {
         return nr == 328 ? used_moving(p, r, USED_OUT, USED_WRITES) : used_moving(p, r, USED_IN, USED_READS)
     }
     if nr == 326 { return sys_copy_file_range(p, a, b, c, r10, r8, r9) }
-    if nr == 324 { return sys_membarrier(p, a, b) }
+    if nr == 324 { return sys_membarrier(p, a, b, c) }
+    if nr == 334 { return sys_rseq(p, a, b, c, r10) }
     if nr == 325 { return sys_mlock(p, a, b, c) }
+    if nr == 303 { return sys_name_to_handle(p, a, b, c, r10, r8) }
+    if nr == 304 { return sys_open_by_handle(p, a, b, c) }
     if nr == 332 { return sys_statx(p, a, b, c, r10, r8) }
-    if nr == 334 or nr == 435 or nr == 437 {    # programs have another way for these
+    if nr == 437 { return sys_openat2(p, a, b, c, r10) }
+    if nr == 435 {                              # programs have another way for this one
         return 0 - ENOSYS
     }
     if nr == 436 { return sys_close_range(p, a, b, c) }
+    if nr == 444 { return sys_land_new(p, a, b, c) }
+    if nr == 445 { return sys_land_rule(p, a, b, c, r10) }
+    if nr == 446 { return sys_land_enter(p, a, b) }
     if nr == 449 { return sys_futex_waitv(p, a, b, c, r10, r8) }
     if nr == 454 { return sys_futex_wake(p, a, b, c, r10) }
     if nr == 455 { return sys_futex_wait(p, a, b, c, r10, r8, r9) }
     if nr == 456 { return sys_futex_requeue(p, a, b, c, r10) }
     if nr == 452 {                              # fchmodat2
         if (r10 & (-1 ^ (AT_NOFOLLOW | AT_EMPTY_PATH))) != 0 { return 0 - EINVAL }
-        if (r10 & AT_EMPTY_PATH) != 0 and to_int(a) != AT_FDCWD and user_path_is_empty(p, b) { return sys_fchmod(p, a, c) }
+        alloc d := named_by_fd(p, a, b, r10)
+        if d < 0 { return d }
+        if d != 0 { return file_chmod(p, d, c) }
         return at_call(p, a, 90, b, c, (r10 & AT_NOFOLLOW) == 0)
     }
     return syscall_more(p, nr, a, b, c, r10, r8, r9)

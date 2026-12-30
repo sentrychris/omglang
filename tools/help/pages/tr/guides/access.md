@@ -1,4 +1,4 @@
-<!-- Translated from English page 0f64cedc. -->
+<!-- Translated from English page ea59f828. -->
 
 # Görme, işitme ve eller
 
@@ -40,6 +40,13 @@ Yeni bir bilgisayarda okuyucu ilk adımlarda da yardım eder: OMG OS adınızı 
 - `Ctrl+Shift+H`: başlıkların listesi; `Enter` birine gider
 - `F7`: sayfada, ok tuşlarının metin içinde gezdirdiği bir imleç
 - `H`, `Shift+H`, `1` ile `6` arası: imleçle, sonraki başlığa, öncekine, o düzeydeki sonrakine
+
+### Kâğıt üzerindeki mektuplar
+
+Bir tarayıcıyla bilgisayar size mektup okur. [Tarama](../programs/scan.md) programını açın,
+sayfayı tarayın ve `Tab` ile ona gidin: ekran okuyucu orada ne yazdığını söyler.
+[Belgeler](../programs/documents.md) programında yalnızca resimlerden oluşan PDF dosyalarıyla da
+aynısını yapar.
 
 ## Fare olmadan
 

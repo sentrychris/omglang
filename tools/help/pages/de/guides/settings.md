@@ -1,4 +1,4 @@
-<!-- Translated from English page a6ddd951. -->
+<!-- Translated from English page 4783ea64. -->
 
 # Einstellungen
 
@@ -24,6 +24,7 @@ gehören zum Computer, deshalb fragt das Programm dort nach Ihrem Passwort.
 - **Von einem anderen Computer aus hier arbeiten**: die Seite „Fernanmeldung“.
 - **Ein Programm hier soll für andere erreichbar sein**: die Seite „Firewall“. Siehe
   [Das Netzwerk](network.md).
+- **Tastatur, Maus oder Kopfhörer ohne Kabel**: Die Seite „Bluetooth“ findet und verbindet sie.
 - **Kein Netzwerk**: siehe [Wenn etwas schiefgeht](trouble.md).
 - **Der Bildschirm wird gesperrt**, nach zehn Minuten ohne eine Taste, bei Benutzern, die ein
   Passwort haben. In „Aussehen“ kann man das noch nicht ändern: Schreiben Sie `lock = 30` in

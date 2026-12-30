@@ -42,10 +42,10 @@ For a gentler tour with more prose, see
 | Bool | `true`, `false` | 1 |
 | Int | `42`, `-7`, `0xff`, `0o755`, `0b1010`, `1_000_000`. Signed 64-bit. Decimal, hex (`0x`/`0X`), octal (`0o`/`0O`) and binary (`0b`/`0B`); internal `_` digit separators allowed. A literal of 2^63 or more is a SyntaxError | 2 |
 | Float | `1.5`, `1e3`, `2.5e-10`, `3.141_592`. IEEE double. Needs a digit after `.`; internal `_` digit separators allowed | 3 |
-| String | `"double quotes only"`, `f"hi {name}"`, may span lines. UTF-8, indexed by code point on all back ends; embedded NUL (`\0` / `chr(0)`) is preserved everywhere. Immutable | 4 |
+| String | `"double quotes only"`, `f"hi {name}"`, may span lines. UTF-8, indexed by code point on all back ends (a source file that is not UTF-8 is a SyntaxError; `bytes_to_string` checks nothing); embedded NUL (`\0` / `chr(0)`) is preserved everywhere. Immutable | 4 |
 | List | `[1, "a", [2]]`, spread `[*a, *b]`, trailing comma allowed. Shared by reference | 5 |
 | Byte list | No literal: `bytes_repeat(0, n)`, `to_bytes(x)`. A list that holds only Ints 0..255, one byte each | 5 |
-| Dict | `{name: 1, "two words": 2}`, spread `{**d1, **d2}`. Keys are identifiers or string literals, always strings at run time. Insertion ordered. Shared by reference. Classes and class instances are dicts (a dict carrying `"__call__"` is callable) | 6 |
+| Dict | `{name: 1, "two words": 2}`, spread `{**d1, **d2}`. Keys are identifiers, words of the language (`{if: 1}`), string literals or, in brackets, any expression, as in `{[name]: 1}`; always strings at run time. (In a comprehension the key is an expression anyway: `{k: v for ...}`, and `[k]` a list.) Insertion ordered. Shared by reference. Classes and class instances are dicts (a dict carrying `"__call__"` is callable) | 6 |
 | Frozen dict | `freeze(d)`: read only, shallowly | 6 |
 | Proc | A top-level, nested, or anonymous `proc(...) { ... }`, or a closure | 7 |
 
@@ -86,8 +86,11 @@ there is no `e`, `%` or `_`. The fill character cannot be a bracket, a
 quote or `#`. An unknown format is a SyntaxError; a value that does not fit
 (`f"{"a":x}"`) a TypeError, and a negative width a ValueError.
 
-How values print with `emit`: strings without quotes, also inside
-lists (`[1, a, [2], {k: v}]`); none as nothing; an object as its class and
+How values print with `emit`, and what text `+` and f-strings make of them:
+strings as they are and none as nothing, but inside a list, dict or object as
+they are written in a program (`[1, "a", none, {k: "v", "two words": 2}]`, with
+`\"`, `\\`, `\n`, `\t`, `\r` and `\xNN` in the quotes). `"" + [x]` is the way to a
+quoted text, `list_join(xs, ", ")` to one without quotes. An object is its class and
 fields (`P {x: 1}`) or what its `__str__` gives, a class as `<class P>`, a proc
 as `<proc>`; floats with the fewest
 digits that read back as the same number, in plain decimal from `0.0001`
@@ -123,6 +126,7 @@ proc near(a, b := 10, c := a + b) {   # default values, for the last parameters
     return [a, b, c]    # worked out by each call that leaves them out
 }
 near(1)                 # [1, 10, 11]; near(1, 2) gives [1, 2, 3]
+near(1, c: 5)           # [1, 10, 5]: arguments with names come last, in any order
 proc third(_, _, a) { return a }      # `_` for what is not used; other names only once
 
 if x < 2 {
@@ -246,10 +250,15 @@ Rules:
   match), and runs the optional `else` block if none matched. `break`,
   `continue` and `return` work inside `match` arms.
 - A call with the wrong number of arguments is a SyntaxError before the
-  program begins where the call names what it calls: a proc of the file, a
-  builtin, or `module.name` of a file that is imported at the top level
-  (decision 107). Through a value (a closure, a parameter, an item of a list)
+  program begins where the call names what it calls: a proc or class of the
+  file, a builtin, `super.init`, or `module.name` of a file that is imported
+  at the top level (decision 107). Through a value (a closure, a parameter, an item of a list)
   and for `call_builtin` it is a TypeError at run time.
+- `f(1, width: 3)` names a parameter (decision 86). The values are worked out as they stand,
+  then the default values of what is missing. It works for procs, methods, classes (names of
+  `init`), `super.m(...)`, `x |> f(b: 1)` and procs in variables. A wrong, double or missing name
+  is the same error as a wrong number of arguments. Builtins take no names, and a
+  parameter that begins with `_` has none for callers.
 - `module.name` where the module has no such name is an
   UndefinedIdentError before the program begins, too, when the file imports
   the module at its top level; for an `import` inside of a proc, when the
@@ -453,6 +462,44 @@ Bool against an Int and raises TypeError.
   tail call in the VM, machine code and C (unbounded depth); not in
   JavaScript, and not when the file gives `f` another value somewhere.
 
+### Generators
+
+A proc with a `yield` in it is a generator proc. A call runs nothing of its
+body (but tests the types of its arguments and works out default values): it gives an object of the class
+`Generator`, and `for` runs the body from one `yield` to the next.
+
+```omg
+proc evens(to) {
+    for i in 0..to { if i % 2 == 0 { yield i } }
+}
+for x in evens(7) { emit x }            # 0, 2, 4, 6
+emit [x * x for x in evens(7)]          # [0, 4, 16, 36]
+alloc g := evens(4)
+emit [g.next(), g.next(), g.next(), g.next("over")]     # [0, 2, , over]
+```
+
+- `yield VALUE` is a statement and gives nothing back. It belongs to the nearest proc
+  around it. At the top level and in `init` it is a SyntaxError, and so is `return VALUE` in the
+  same proc; a plain `return` ends the generator.
+- `for x in g` and `for i, x in g` (`i` counts from 0). When the loop ends in any way
+  (`break`, `return`, an error), the generator ends too: `CancelledError` is raised at
+  its `yield`, so `finally` and `defer` in it are carried out. An `except` without kinds
+  lets it pass. A `yield` on this way out is a RuntimeError.
+- An error in the generator comes out at the `for`, or at `next()`.
+- `[... for x in g]`, `{... for x in g}` and `[*g]` make a list of all values
+  first. `x in g` stops at the first that is equal. `__iter__` of a class may be a generator proc.
+- Each of these has the generator for good: another loop over it is a
+  ValueError. After some `next()` a loop takes what is left.
+- `g.next()` gives `none` when there is none left, `g.next(v)` gives `v`; `g.close()` ends
+  it. One that is not gone through to its end by a loop and not closed is given back
+  without its `finally`.
+- As a type: `Generator`, which `is` knows too. `length(g)`, `g[0]` and destructuring do not work on it.
+- `yield` is a word only at the beginning of a statement with a value behind
+  it in the same line. In a file that declares something called `yield`, `yield (x)`,
+  `yield [x]`, `yield -x` and `yield +x` go on with that name.
+- A value costs about 100 ns in machine code, and a generator that stands still 5 to
+  6 KB. Hand out blocks rather than bytes, and use a list where there is one anyway.
+
 The closure-object pattern is still widely used across the repository
 for lightweight encapsulation (state in locals, methods as nested procs,
 a frozen dict of them returned):
@@ -533,7 +580,8 @@ for key: String, value: Int in {a: 1} { emit key + value }
   also where no types are written: it follows values through the whole program,
   so it knows a misspelt field, a key that nothing puts into a dict, and a proc
   that gets too few arguments through a variable. It says nothing when it does
-  not know, and nothing about a proc that nothing calls.
+  not know, and nothing about a proc that nothing calls. It also says when a
+  proc with a type for its result can get to its end without a `return`.
 - The names in `alloc [a: Int, b] := ...`, in `for` and in a comprehension can have
   types, and so can the [fields of a class](#fields-with-types). The name in `except` and names in
   `[a, b] := ...` (declared elsewhere) never. Raw mode has no types.
@@ -1260,8 +1308,7 @@ RAISE instruction. They cannot be used as values either.
 Do not write these; they do not parse or do not exist:
 
 `while` (use `loop`), `!` (use `not`), `;`, single-quoted strings,
-`null`/`nil` (use `none`), variadic parameters, arguments with names
-(`f(b: 1)`), Python-style
+`null`/`nil` (use `none`), variadic parameters, Python-style
 `lambda` or arrow functions (use `proc(x) { ... }`), methods on
 built-in strings or lists (`s.upper()`, `xs.push()` — use `std/str` /
 `std/list` or builtins), `del` statement (use `dict_delete` /

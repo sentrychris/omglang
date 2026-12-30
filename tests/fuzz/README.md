@@ -66,6 +66,9 @@ operator of a class, and somebody who goes from one to the other, ends some earl
 go of others. The reference does this with coroutines of its own, so a mistake that machine
 code makes there may be made twice. The other ways show it.
 Then:
+In three programs of ten the classes come from two files, one with the parents and one with
+procs that make a class from a parent they get, imported in either order: whichever comes first
+is compiled before anybody has read the other.
 
 - the text parses to the same tree again;
 - `omg --check` has nothing to say about it;
@@ -79,8 +82,9 @@ Then:
 
 What the language is about to get is written only if you ask for it with
 `--with`, so that programs for the present toolchain stay what they are:
-`operators` (classes whose objects can be added, compared, indexed, shown, ADR 80).
-The reference knows it from the text of the decision. Whoever finishes something
+`operators` (classes whose objects can be added, compared, indexed, shown, ADR 80), `generators`
+(ADR 84), `keys` (`{[a]: 1}`) and `names` (`f(1, width: 3)`, ADR 86).
+The reference knows them from the text of the decisions. Whoever finishes something
 of the kind takes its name out of `gn_with` in `generate.omg`.
 
 `reference.omg` is a small interpreter that walks the syntax tree. The

@@ -1,0 +1,654 @@
+;;;omg
+
+# tools/bluetooth/service.omg
+#
+# The service omg-bluetooth: waits for an adapter, has the devices that this computer knows connected with it, and does
+# what programs ask for on the socket /run/bluetooth, a line of JSON for each thing. Whoever connects hears how it is,
+# at once and at each change:
+#
+#   {"adapter": "Intel Wireless-AC 9560", "on": true, "state": "ready", "why": "", "address": "00:1A:7D:DA:71:13",
+#    "devices": [{"id": "00:11:22:33:44:55", "name": "Keyboard", "what": "keyboard", "state": "here", "battery": 87,
+#                 "why": "", "sure": true}, ...]}
+#
+# `adapter` is "" when there is none. `state` is
+#   "absent"    no adapter, or none that works: `why`. When only a file of its maker is missing `firmware` is its name and
+#               `source` where it can be had
+#   "starting"  there is one, and it is being switched on
+#   "off"       somebody has switched it off
+#   "ready"
+#   "rests"     the computer sleeps
+# The `state` of a device is "away", "joins" or "here", and `battery` -1 when it does not say that. `why` is what was wrong
+# the last time, as a sentence, and `sure` whether somebody has compared numbers when they got to know each other.
+# `what` is "keyboard", "mouse", "sound", "phone", "computer" or "other".
+#
+# What can be asked, and the answer:
+#
+#   {"do": "look"}                 {"near": [{id, name, what, strength, known}, ...], "done": false}, again and again, until
+#                                  "done": true: after two minutes, or
+#   {"do": "enough"}               {"ok": true}
+#   {"do": "pair", "id": "..."}    to get to know one of those: {"pair": true, "open": false}, or {"pair": false, "how": "...",
+#                                  "why": "..."}. "open" is a keyboard without `sure`, where somebody nearby could have listened.
+#                                  Before that can come {"ask": "...", "id": "...", "name": "...", "number": 123456}:
+#        "show"      this number has to be typed on the device
+#        "pin"       the same with an older one: and then Enter
+#        "compare"   does the device show the same number? It wants {"do": "answer", "yes": true}
+#        "type"      the device shows a number, which it wants: {"do": "answer", "number": 123456}
+#                                  Whoever hangs up does not want it any more, and so does {"do": "stop"}
+#   {"do": "connect", "id": "..."}, {"do": "leave", "id": "..."}, {"do": "forget", "id": "..."}      {"ok": true}
+#   {"do": "on"}, {"do": "off"}    {"ok": true}
+#   {"do": "firmware", "name": "...", "bytes": "..."}      a file of the maker, in base64: {"ok": true} when it is one
+#                                  for this adapter. It is kept, and the adapter is switched on
+#
+# And for the sound server alone, which has headphones as one of its cards. Those that are "here" have `volume` as well, 0 to
+# 127, or -1 when nobody else may set it, and `turned`, which is another number whenever somebody has changed that on them:
+#
+#   {"do": "volume", "id": "...", "volume": 64}      {"ok": true}
+#   {"do": "play", "id": "..."}    {"play": true, "runs": false, "late": 150}, and from then on all that comes is sound, 48,000
+#                                  moments a second with two channels of 16 bits. It hears {"runs": true} when time passes, so
+#                                  that more is wanted, and {"late": ms} when that is another one. When the
+#                                  headphones are gone we hang up
+#
+# Everybody may listen. Asking is for root and for who sits at the computer. Keys never come out of here.
+
+import "std/bytes" as bytes
+import "std/dict" as dict
+import "std/json" as json
+import "std/str" as str
+import "../wifi/lib/jobs.omg" as jobs_of
+import "lib/intel.omg" as intel
+import "lib/known.omg" as known
+
+alloc LOOKS := 2000                     # ms between two looks for an adapter, and for who says when the computer sleeps,
+alloc BROKEN := 5000                    # and until one that did not work is tried again,
+alloc BROKEN_MOST := 300000             # which gets longer up to this,
+alloc HOLDS := 60000                    # and is short again after it has worked for so long
+alloc SEARCHES := 120000                # and as long as it looks for devices after somebody has asked
+alloc HANDS := 60000                    # until it is tried once more to say what somebody types
+alloc MOST := 32                        # programs that listen,
+alloc MOST_EACH := 8                    # and those of one user. Who sits at the computer finds a place all the same
+alloc LONGEST := 4096                   # bytes in what one of them says,
+alloc LONGEST_FILE := 2 << 20           # and when it may hand in a file
+alloc LAPTOP := 0x08010C                # what others take us for: a notebook from which sound can come
+alloc LATE := 150                       # ms that headphones need for what they have got, when they do not say it
+
+alloc NOT_SAVED := "it cannot be written to the disk, so it is only until the computer starts again"
+
+# `world` is the computer:
+#   socket, file                   where we listen, and where the devices are
+#   mark()                         a text that is another one when something was plugged in or out
+#   find()                         the adapters: lib/adapter.omg, find()
+#   name(found)                    what it is called
+#   store                          files of makers: tools/wifi/lib/firmware.omg
+#   open(found, jobs, on)          begin with it: lib/adapter.omg
+#   hands(jobs, lights)            lib/hands.omg, or what is like it. Raises when there is no such thing
+#   called()                       the name of this computer
+#   may(user)                      whether this one may ask, {uid, ...} or none,
+#   plays(user)                    and whether that is the sound server
+#   power                          the socket that says when the computer sleeps, or ""
+class Service {
+    proc init(world) {
+        self.world := world
+        self.known := known.Known(world.file)
+        self.jobs := jobs_of.Jobs()
+        self.adapter := none
+        self.front := none              # the program that speaks with devices, when it runs,
+        self.serves := false              # and whether the adapter is ready for it
+        self.address := ""
+        self.name := ""
+        self.path := ""
+        self.failed := {}               # adapters that do not work, by where they are: {name, why, firmware}
+        self.trouble := {why: "", firmware: ""}
+        self.mark := ""
+        self.pause := BROKEN
+        self.rests := false
+        self.states := {}               # of the devices, by id
+        self.left := {}                 # those that somebody wants not to be here now
+        self.sounds := {}               # of the headphones that are here: {runs, late, volume, turned},
+        self.players := {}              # and who has their sound
+        self.hands := none
+        self.hands_wait := false        # there were none just now
+        self.said := ""
+        self.listeners := []
+        self.looker := none             # what ends the search
+        self.near := []
+        self.pairs := none              # who wants to get to know a device: {l, id}
+        self.power := none
+        self.power_part := ""
+        if self.known.trouble != "" { emit self.known.trouble }
+        if file_exists(world.socket) { file_remove(world.socket) }
+        self.door := tcp_listen("unix:" + world.socket, 0)
+        chmod(world.socket, 0o666)
+        self._look()
+    }
+
+    # --- the adapter ----------------------------------------------------------------
+
+    proc _look() {
+        self.jobs.at(LOOKS, proc() { return self._look() })
+        self._hear_power()
+        if self.adapter != none { return none }
+        alloc mark := self.world.mark()
+        if mark == self.mark { return none }
+        self.mark := mark
+        self.pause := BROKEN
+        self.failed := {}
+        return self._begin()
+    }
+    # With the first adapter that has not failed yet. Often there is one in the computer that lacks its file, and somebody
+    # has plugged in another one for that reason.
+    proc _begin() {
+        if self.adapter != none { return none }
+        alloc all := self.world.find()
+        self.trouble := {why: "", firmware: ""}
+        if all == [] {
+            self.name := ""
+            return self.show()
+        }
+        alloc left := [f for f in all if not has_key(self.failed, f.device.path)]
+        if left == [] {
+            # What is the matter with one for which somebody can do something, or with the first.
+            alloc they := [self.failed[f.device.path] for f in all]
+            self.trouble := [*[t for t in they if t.firmware != ""], they[0]][0]
+            self.name := self.trouble.name
+            return self.show()
+        }
+        alloc name := self.world.name(left[0])
+        if name != self.name { emit f"{name}: found" }
+        self.name := name
+        self.path := left[0].device.path
+        if not self.known.on { return self.show() }
+        try {
+            alloc a := self.world.open(left[0], self.jobs, self)
+            # It may have ended already, and somebody else is there.
+            if not a.over { self.adapter := a }
+        } except e { self.gone(f"{e}", "broken", "") }
+        return self.show()
+    }
+    proc note(text) {
+        emit f"{self.name}: {text}"
+        return none
+    }
+
+    # --- from the adapter: lib/adapter.omg ---
+
+    proc ready(a) {
+        self.adapter := a
+        self.front := a.front
+        if self.known.devices != [] and self.hands == none { self._open_hands() }
+        return self.front.begin([{**d, rests: has_key(self.left, d.id)} for d in self.known.devices], self.world.called(), LAPTOP, self.rests, self.hands != none and self.hands.caps)
+    }
+    proc works(about) {
+        self.serves := true
+        self.address := about.address
+        alloc a := self.adapter
+        self.jobs.at(HOLDS, proc() {
+            if self.adapter == a { self.pause := BROKEN }
+            return none
+        })
+        self.note(f"ready, {about.classic ? (about.le ? "classic and LE" : "classic only") : "LE only"}, knows {length(self.known.devices)} devices")
+        return self.show()
+    }
+    proc gone(why, how, file) {
+        self.note(why)
+        self._let_all_go()
+        self.adapter := none
+        if how == "unplugged" {
+            self.name := ""
+            self.trouble := {why: "", firmware: ""}
+            # Another one may be there already.
+            self.mark := ""
+            return self.show()
+        }
+        alloc path := self.path
+        self.failed[path] := {name: self.name, why: why, firmware: file}
+        if how == "broken" {
+            self.jobs.at(self.pause, proc() {
+                dict_delete(self.failed, path)
+                return self._begin()
+            })
+            self.pause := self.pause * 2 > BROKEN_MOST ? BROKEN_MOST : self.pause * 2
+        }
+        return self._begin()
+    }
+    # What was there with this adapter is not any more.
+    proc _let_all_go() {
+        self.front := none
+        self.serves := false
+        self.address := ""
+        self.states := {}
+        for id in dict_keys(self.sounds) { self._no_sound(id) }
+        self._search_ends()
+        self._paired("the adapter does not work any more", "refused")
+        if self.hands != none {
+            for d in self.known.devices { self.hands.let_go(d.id) }
+        }
+        return none
+    }
+
+    # --- from the program that speaks with devices: Front in lib/apart.omg ---
+
+    proc found(list) {
+        self.near := list
+        for l in self.listeners { if l.looks { self._answer(l, {near: list, done: false}) } }
+        return none
+    }
+    proc ask(id, how, number) {
+        if self.pairs == none { return none }
+        return self._answer(self.pairs.l, {ask: how, id: id, name: self._called(id), number: number})
+    }
+    proc paired(id, why, how) {
+        self.note(why == "" ? "knows another device now" : f"has not got to know a device: {why}")
+        return self._paired(why, how)
+    }
+    proc _paired(why, how) {
+        alloc p := self.pairs
+        self.pairs := none
+        if p == none { return none }
+        if why != "" { return self._answer(p.l, {pair: false, how: how, why: why}) }
+        # With a mouse or headphones there is nothing to compare, and nothing to read.
+        alloc d := self.front.got
+        alloc m := {pair: true, open: d != none and d.what == "keyboard" and not d.sure}
+        if self.known.trouble != "" { m.why := NOT_SAVED }
+        return self._answer(p.l, m)
+    }
+    proc keep(d) {
+        self.known.keep(d)
+        self._saved()
+        return self.show()
+    }
+    # Whether the file has it as well. Otherwise that is worth a word: with the next start all is as it was before.
+    proc _saved() {
+        if self.known.trouble != "" { emit self.known.trouble }
+        return self.known.trouble == ""
+    }
+    proc changed(id, s) {
+        alloc d := self.known.find(id)
+        if d == none { return none }
+        alloc before := dict.get(self.states, id, {state: "away"})
+        self.states[id] := s
+        if s.state != "here" { self._no_sound(id) } elif d.what == "sound" and not has_key(self.sounds, id) { self.sounds[id] := {runs: false, late: LATE, volume: -1, turned: 0} }
+        if before.state == "here" and s.state != "here" and self.hands != none { self.hands.let_go(id) }
+        if before.state != s.state and s.state != "joins" and (before.state == "here" or s.state == "here" or s.why != "" and s.why != dict.get(before, "why", "")) {
+            # Which one that is stands in the list of omg-bluetooth.
+            self.note(f"device {self._place(id)} ({d.what}): {s.state}{s.why == "" ? "" : ", " + s.why}")
+        }
+        return self.show()
+    }
+    # In the log a device has a number: what somebody owns is not for everybody who gets to see that.
+    proc _place(id) {
+        for i, d in self.known.devices { if d.id == id { return i + 1 } }
+        return 0
+    }
+    proc acted(id, what) {
+        if self.rests { return none }
+        if self.hands == none { self._open_hands() }
+        return self.hands == none ? none : self.hands.act(id, what)
+    }
+    proc _open_hands() {
+        if self.hands_wait { return none }
+        try {
+            self.hands := self.world.hands(self.jobs, proc(caps) { return self.front == none ? none : self.front.lights(caps) })
+        } except e {
+            emit f"no keyboard and no mouse can be used: {e}"
+            self.hands_wait := true
+            self.jobs.at(HANDS, proc() {
+                self.hands_wait := false
+                return none
+            })
+        }
+        return none
+    }
+    proc _called(id) {
+        for d in self.near { if d.id == id { return d.name } }
+        alloc d := self.known.find(id)
+        return d == none ? "" : d.name
+    }
+
+    # --- how it is ------------------------------------------------------------------
+
+    proc show() {
+        alloc line := json.stringify(self.now()) + "\n"
+        if line == self.said { return none }
+        self.said := line
+        for l in self.listeners { if l.plays == "" { self._say(l, line) } }
+        return none
+    }
+    proc now() {
+        alloc state := self.name == "" ? "absent" : (not self.known.on ? "off" : (self.trouble.why != "" ? "absent" : (self.rests ? "rests" : (self.serves ? "ready" : "starting"))))
+        alloc n := {adapter: self.name, on: self.known.on, state: state, why: self.trouble.why, address: self.address, devices: []}
+        if self.trouble.firmware != "" {
+            n.firmware := self.trouble.firmware
+            n.source := intel.SOURCE + self.trouble.firmware
+        }
+        for d in self.known.devices {
+            alloc s := dict.get(self.states, d.id, {state: "away", battery: -1, why: ""})
+            alloc one := {id: d.id, name: d.name, what: d.what, state: s.state, battery: s.battery, why: s.why, sure: d.sure}
+            if has_key(self.sounds, d.id) {
+                one.volume := self.sounds[d.id].volume
+                one.turned := self.sounds[d.id].turned
+            }
+            append(n.devices, one)
+        }
+        return n
+    }
+
+    # --- the computer sleeps --------------------------------------------------------
+
+    proc _hear_power() {
+        if self.power != none or self.world.power == "" or not file_exists(self.world.power) { return none }
+        try {
+            self.power := tcp_connect("unix:" + self.world.power, 0)
+            self.power_part := ""
+            tcp_write(self.power, "{\"wait\": true}\n")
+        } except e { self.power := none }
+        return none
+    }
+    proc _power() {
+        alloc b := to_bytes([])
+        try { b := tcp_read(self.power, 4096) } except e { }
+        if length(b) == 0 {
+            tcp_close(self.power)
+            self.power := none
+            # Nobody is there any more who would say that the computer is awake.
+            return self.rests ? self._rest(false) : none
+        }
+        alloc all := str.split(self.power_part + bytes_to_string(b), "\n")
+        self.power_part := all[length(all) - 1]
+        for line in all[:length(all) - 1] {
+            alloc m := {}
+            try { m := json.parse(line) } except e { }
+            if dict.get(m, "sleep", "") == "soon" {
+                self._rest(true)
+                # Devices are told that we go. That takes a moment.
+                self.jobs.at(300, proc() {
+                    if self.power != none { try { tcp_write(self.power, "{\"ready\": true}\n") } except e { } }
+                    return none
+                })
+            } elif has_key(m, "awake") { self._rest(false) }
+        }
+        return none
+    }
+    proc _rest(yes) {
+        self.rests := yes
+        if yes { self._search_ends() }
+        if self.front != none { self.front.rest(yes) }
+        return self.show()
+    }
+
+    # --- programs that ask ----------------------------------------------------------
+
+    proc _welcome() {
+        alloc h := none
+        try { h := tcp_accept(self.door) } except e { return none }
+        alloc user := tcp_peer_user(h)
+        alloc theirs := [l for l in self.listeners if user != none and l.user != none and l.user.uid == user.uid]
+        if (length(self.listeners) >= MOST or length(theirs) >= MOST_EACH) and (length(theirs) >= MOST or not self.world.may(user) and not self.world.plays(user)) {
+            tcp_close(h)
+            return none
+        }
+        tcp_nonblocking(h, true)
+        alloc l := {h: h, part: "", deaf: false, looks: false, plays: "", user: user}
+        append(self.listeners, l)
+        return self._say(l, json.stringify(self.now()) + "\n")
+    }
+    # Who does not read is let go.
+    proc _say(l, line) {
+        alloc went := 0
+        try { went := tcp_write(l.h, line) } except e { }
+        if went != length(string_bytes(line)) { self._hang_up(l) }
+        return none
+    }
+    proc _answer(l, m) { return l in self.listeners ? self._say(l, json.stringify(m) + "\n") : none }
+    proc _hang_up(l) {
+        if not (l in self.listeners) { return none }
+        self.listeners := [x for x in self.listeners if x.h != l.h]
+        tcp_close(l.h)
+        l.looks := false
+        if l.plays != "" { dict_delete(self.players, l.plays) }
+        self._look_or_not()
+        if self.pairs != none and self.pairs.l.h == l.h {
+            self.pairs := none
+            if self.front != none { self.front.stop_pairing() }
+        }
+        return none
+    }
+    proc _listen(l) {
+        alloc b := to_bytes([])
+        try { b := tcp_read(l.h, 65536) } except e { }
+        if length(b) == 0 { return self._hang_up(l) }
+        if l.plays != "" { return self.front == none ? none : self.front.play(l.plays, b) }
+        alloc all := str.split(l.part + bytes_to_string(b), "\n")
+        if l.deaf {
+            if length(all) == 1 { return none }
+            all[0] := ""
+            l.deaf := false
+        }
+        l.part := all[length(all) - 1]
+        if length(l.part) > LONGEST_FILE { return self._hang_up(l) }
+        if length(l.part) > LONGEST and not self.world.may(l.user) {
+            # The answer is the same whatever comes, so the rest of it need not be kept.
+            l.part := ""
+            l.deaf := true
+            self._refuse(l, "only somebody who sits at the computer may do that")
+        }
+        for line in all[:length(all) - 1] {
+            if line == "" { continue }
+            alloc m := none
+            try {
+                m := json.parse(line)
+                m := {
+                    what: dict.get(m, "do", ""), id: f"{dict.get(m, "id", "")}", yes: dict.get(m, "yes", false) == true,
+                    number: dict.get(m, dict.get(m, "do", "") == "volume" ? "volume" : "number", none), name: f"{dict.get(m, "name", "")}", bytes: dict.get(m, "bytes", ""),
+                }
+            } except e { return self._hang_up(l) }
+            self._do(l, m)
+        }
+        return none
+    }
+    proc _refuse(l, why) { return self._answer(l, {ok: false, how: "refused", why: why}) }
+    # It is as somebody wants it, but perhaps not for long.
+    proc _done(l) { return self._saved() ? self._answer(l, {ok: true}) : self._refuse(l, NOT_SAVED) }
+    # These have answers of their own.
+    proc _refuse_this(l, what, why) {
+        if what == "pair" { return self._answer(l, {pair: false, how: "refused", why: why}) }
+        if what == "look" { return self._answer(l, {near: [], done: true}) }
+        return what in ["stop", "answer"] ? none : self._refuse(l, why)
+    }
+    proc _do(l, m) {
+        if m.what == "" { return none }
+        if m.what in ["play", "volume"] { return self.world.plays(l.user) ? self._sound(l, m) : self._refuse(l, "this is for the sound server alone") }
+        if not self.world.may(l.user) { return self._refuse_this(l, m.what, "only somebody who sits at the computer may do that") }
+        alloc f := self.front
+        match m.what {
+            case "firmware" {
+                alloc why := self._take_file(m.name, m.bytes)
+                return why == "" ? self._answer(l, {ok: true}) : self._refuse(l, why)
+            }
+            case "on", "off" {
+                self._switch(m.what == "on")
+                return self._done(l)
+            }
+            case "enough" {
+                l.looks := false
+                self._look_or_not()
+                return self._answer(l, {ok: true})
+            }
+            case "forget" {
+                if not self.known.forget(m.id) { return self._refuse(l, "this computer does not know this device") }
+                if self.hands != none { self.hands.let_go(m.id) }
+                self._no_sound(m.id)
+                if f != none { f.forget(m.id) }
+                self.states := {k: v for k, v in self.states if k != m.id}
+                dict_delete(self.left, m.id)
+                self.show()
+                return self._done(l)
+            }
+            case "stop" {
+                if self.pairs != none and self.pairs.l.h == l.h { f.stop_pairing() }
+                return none
+            }
+            case "answer" {
+                if self.pairs == none or self.pairs.l.h != l.h { return none }
+                return f.answer(type_of(m.number) == type_of(0) ? m.number : m.yes)
+            }
+            else { }
+        }
+        if not self.serves or self.rests {
+            return self._refuse_this(l, m.what, not self.known.on ? "Bluetooth is switched off" : "there is no adapter for Bluetooth that works")
+        }
+        match m.what {
+            case "look" {
+                l.looks := true
+                self._answer(l, {near: self.looker == none ? [] : self.near, done: false})
+                return self._look_or_not()
+            }
+            case "pair" {
+                if self.pairs != none { return self._refuse_this(l, "pair", "somebody is getting to know a device already") }
+                if length([d for d in self.near if d.id == m.id]) == 0 { return self._refuse_this(l, "pair", "this device is not here any more") }
+                self.pairs := {l: l, id: m.id}
+                return f.pair(m.id)
+            }
+            case "connect", "leave" {
+                if self.known.find(m.id) == none { return self._refuse(l, "this computer does not know this device") }
+                if m.what == "connect" {
+                    dict_delete(self.left, m.id)
+                    f.connect(m.id)
+                } else {
+                    self.left[m.id] := true
+                    f.leave(m.id)
+                }
+                return self._answer(l, {ok: true})
+            }
+            else { return self._refuse(l, "nobody knows how to do that") }
+        }
+    }
+
+    # --- the sound server ---
+
+    proc _sound(l, m) {
+        alloc s := dict.get(self.sounds, m.id, none)
+        if m.what == "volume" {
+            if s == none or type_of(m.number) != type_of(0) or m.number < 0 or m.number > 127 { return self._refuse(l, "there is nothing that could be so loud") }
+            self.front.loud(m.id, m.number)
+            return self._answer(l, {ok: true})
+        }
+        if s == none or has_key(self.players, m.id) { return self._answer(l, {play: false, why: s == none ? "these headphones are not here" : "somebody plays on them already"}) }
+        self._answer(l, {play: true, runs: s.runs, late: s.late})
+        if not (l in self.listeners) { return none }
+        l.plays := m.id
+        l.part := ""
+        self.players[m.id] := l
+        return none
+    }
+    proc _no_sound(id) {
+        if not has_key(self.sounds, id) { return none }
+        dict_delete(self.sounds, id)
+        return has_key(self.players, id) ? self._hang_up(self.players[id]) : none
+    }
+    proc _tell_player(id, m) { return has_key(self.players, id) ? self._answer(self.players[id], m) : none }
+    # From Front.
+    proc runs(id, yes) {
+        if not has_key(self.sounds, id) { return none }
+        self.sounds[id].runs := yes
+        return self._tell_player(id, {runs: yes})
+    }
+    proc late(id, ms) {
+        if not has_key(self.sounds, id) { return none }
+        self.sounds[id].late := ms
+        return self._tell_player(id, {late: ms})
+    }
+    proc loud(id, volume) {
+        if not has_key(self.sounds, id) { return none }
+        self.sounds[id].volume := volume
+        self.sounds[id].turned += 1
+        return self.show()
+    }
+
+    # The radio looks for devices as long as somebody wants that, but not for ever.
+    proc _look_or_not() {
+        alloc some := false
+        for l in self.listeners { if l.looks { some := true } }
+        if not some { return self._search_ends() }
+        if self.looker != none { self.jobs.off(self.looker) } else {
+            self.near := []
+            self.front.look(true)
+        }
+        self.looker := self.jobs.at(SEARCHES, proc() { return self._search_ends() })
+        return none
+    }
+    proc _search_ends() {
+        if self.looker == none { return none }
+        self.jobs.off(self.looker)
+        self.looker := none
+        if self.front != none { self.front.look(false) }
+        for l in [l for l in self.listeners if l.looks] {
+            l.looks := false
+            self._answer(l, {near: self.near, done: true})
+        }
+        return none
+    }
+
+    proc _switch(on) {
+        if on == self.known.on { return none }
+        self.known.switch(on)
+        emit on ? "switched on" : "switched off"
+        self.failed := {}
+        self.trouble := {why: "", firmware: ""}
+        if on {
+            self.pause := BROKEN
+            if self.adapter == none { self._begin() }
+        } elif self.adapter != none {
+            alloc a := self.adapter
+            self._let_all_go()
+            # Until then another one cannot have it.
+            a.part(proc() {
+                self.adapter := none
+                self.mark := ""
+                return self.show()
+            })
+        }
+        return self.show()
+    }
+
+    # The file of the maker, from somebody who has got it. Why it is of no use, or "".
+    proc _take_file(name, text) {
+        alloc wants := self.trouble.firmware
+        if wants == "" { return self.name == "" ? "there is no adapter that it could be for" : f"{self.name} does not need one" }
+        if name != wants { return f"{self.name} needs the one that is called {wants}" }
+        try {
+            alloc b := bytes.base64_decode(text)
+            if intel.fits(b) != "" { return intel.fits(b) }
+            self.world.store.keep(name, b)
+        } except e { return f"it cannot be kept: {e}" }
+        emit f"{self.name}: somebody has handed in {name}"
+        self.failed := {k: v for k, v in self.failed if v.firmware != name}
+        self._begin()
+        return ""
+    }
+
+    # --- the loop -------------------------------------------------------------------
+
+    # Wait for whatever comes next, but not longer than so many ms (-1: for ever).
+    proc turn(most) {
+        alloc r := [self.door, *[l.h for l in self.listeners]]
+        alloc w := []
+        if self.power != none { append(r, self.power) }
+        if self.hands != none { r := r + self.hands.handles() }
+        if self.adapter != none {
+            alloc [ar, aw, ams] := self.adapter.wants()
+            r := r + ar
+            w := aw
+            most := _sooner(most, ams)
+        }
+        alloc [a, b] := tcp_poll(r, w, _sooner(most, self.jobs.wait()))
+        if self.adapter != none { self.adapter.turn(a, b) }
+        if self.hands != none { self.hands.turn(a) }
+        self.jobs.tick()
+        if self.power != none and self.power in a { self._power() }
+        for l in self.listeners { if l.h in a { self._listen(l) } }
+        if self.door in a { self._welcome() }
+        return none
+    }
+}
+
+proc _sooner(a, b) { return a < 0 ? b : (b < 0 or a < b ? a : b) }

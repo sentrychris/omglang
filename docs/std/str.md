@@ -48,6 +48,7 @@ and `f"{value:>8}"`.
 | [`center`](#center) | `s` in the middle of `width` characters. |
 | [`wrap`](#wrap) | `s` in lines of at most `width` characters, broken between words. |
 | [`chars`](#chars) | The characters of a text as a list. |
+| [`quoted`](#quoted) | `s` as it is written in a program: in quotes, with `\n` for the end of a line. |
 | [`reverse`](#reverse) | `s` from its end to its beginning. |
 | [`index_of`](#index_of) | Where `sub` begins in `s`, or -1. |
 | [`last_index_of`](#last_index_of) | Where the last `sub` in `s` begins, or -1. |
@@ -471,6 +472,20 @@ The characters of a text as a list. `for c in s` goes through them without one.
 
 ```omg
 str.chars("abc")               # ["a", "b", "c"]
+```
+
+## quoted
+
+```omg
+str.quoted(s: String): String
+```
+
+`s` as it is written in a program: in quotes, with `\n` for the end of a line. It is what
+`emit` shows inside of a list, and good for messages, where one sees what is in a text.
+
+```omg
+str.quoted("two words ")       # "\"two words \""
+str.quoted("a\tb")             # "\"a\\tb\""
 ```
 
 ## reverse

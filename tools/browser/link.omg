@@ -13,7 +13,10 @@
 
 alloc MOST := 400_000_000            # bytes of one message
 alloc CHUNK := 1_048_576
+alloc FEW := 8192                    # bytes that are asked for as long as no more seem to be coming: most messages are short
 alloc AT_ONCE := 32_000_000          # that take() reads before it lets others go on
+
+alloc all := {waits: 0}              # bytes that messages take up until the last of theirs has gone, over all lines of this program
 
 class Link {
     # Handles to read from and to write to. They must not wait (tcp_nonblocking)
@@ -23,9 +26,10 @@ class Link {
         self.to := to
         self.open := true
         self.why := ""               # it was closed because of that, "" when the other side has ended
-        self.out := []               # what is still to be written,
-        self.done := 0               # how much of the first of that is gone,
-        self.left := 0               # and how many bytes all of it is
+        self.out := []               # what is still to be written, from
+        self.first := 0              # here on (taking the first one out of a long list takes long),
+        self.done := 0               # how much of that one is gone,
+        self.left := 0               # and how many bytes they all are
         self.head := bytes_repeat(0, 8)
         self.body := none            # what is coming, `size` bytes, of which `got` are here
         self.size := 0
@@ -36,33 +40,44 @@ class Link {
     proc send(message) {
         if not self.open { return false }
         alloc b := value_to_bytes(message)
-        alloc head := bytes_repeat(0, 8)
+        # (a short one goes in one piece, so that the other side wakes up only once)
+        alloc is_short := length(b) < FEW
+        alloc head := bytes_repeat(0, is_short ? 8 + length(b) : 8)
         for i in 0..8 { head[i] := (length(b) >> 8 * i) & 255 }
+        if is_short { bytes_copy(b, 0, head, 8, length(b)) }
         append(self.out, head)
-        append(self.out, b)
+        if not is_short { append(self.out, b) }
         self.left += 8 + length(b)
+        all.waits += 8 + length(b)
         if self.flush() { return true }
         # Somebody who asks and asks and does not listen would have us keep all of it
-        if self.left > MOST + AT_ONCE { self.end("it does not take what it has asked for") }
+        if self.much() > MOST + AT_ONCE { self.end("it does not take what it has asked for") }
         return false
     }
 
     # Write what there is room for. False when some is left.
     proc flush() {
-        loop self.open and length(self.out) > 0 {
+        loop self.open and self.first < length(self.out) {
+            alloc one := self.out[self.first]
             alloc n := 0
             try {
-                n := tcp_write(self.to, self.out[0], self.done)
+                n := tcp_write(self.to, one, self.done)
             } except e {
                 self.end("")
                 return true
             }
             if n <= 0 { return false }
             self.done += n
-            self.left -= n
-            if self.done >= length(self.out[0]) {
-                list_pop(self.out, 0)
+            if self.done >= length(one) {
+                self.out[self.first] := none
+                self.first += 1
                 self.done := 0
+                self.left -= length(one)
+                all.waits -= length(one)
+                if self.first == length(self.out) or self.first >= 1000 and self.first * 2 > length(self.out) {
+                    self.out := self.out[self.first:]
+                    self.first := 0
+                }
             }
         }
         return true
@@ -73,15 +88,18 @@ class Link {
         alloc out := []
         self.sizes := []
         alloc much := 0
+        alloc most := self.body != none ? CHUNK : FEW
         loop self.open and much < AT_ONCE and length(tcp_poll([self.from], [], 0)[0]) > 0 {
             alloc b := to_bytes([])
-            try { b := tcp_read(self.from, CHUNK) } except e { }
+            try { b := tcp_read(self.from, most) } except e { }
             if length(b) == 0 {
                 self.end("")
                 break
             }
             much += length(b)
             self.feed(b, out)
+            if length(b) < most { break }              # that was all there is
+            most := CHUNK
         }
         return out
     }
@@ -135,16 +153,12 @@ class Link {
 
     # Wait until something comes, `ms` at most.
     proc wait(ms) {
-        if self.open { tcp_poll([self.from], length(self.out) > 0 ? [self.to] : [], ms) }
+        if self.open { tcp_poll([self.from], self.is_full() ? [self.to] : [], ms) }
         return none
     }
 
     # How many bytes have not gone yet?
-    proc much() {
-        alloc n := 0 - self.done
-        for b in self.out { n += length(b) }
-        return n
-    }
+    proc much() { return self.left - self.done }
 
     # Is there something that has not gone yet?
     proc is_full() { return self.open and length(self.out) > 0 }
@@ -158,9 +172,13 @@ class Link {
     }
 
     proc end(why) {
+        all.waits -= self.left
         self.open := false
         self.why := why
         self.out := []
+        self.first := 0
+        self.done := 0
+        self.left := 0
         self.body := none
         return none
     }

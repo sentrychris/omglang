@@ -31,6 +31,7 @@ the     2
 | --- | --- |
 | `x = 1` | `alloc x := 1` the first time, then `x := 2` |
 | `def f(a, b=2):` | `proc f(a, b := 2) { ... }` |
+| `f(1, b=3)` | `f(1, b: 3)` |
 | `lambda x: x + 1` | `proc(x) { return x + 1 }` |
 | `while c:` | `loop c { ... }` |
 | `for i in range(5):` | `for i in 0..5 { ... }` |
@@ -44,6 +45,7 @@ the     2
 | `None`, `True`, `False` | `none`, `true`, `false` |
 | `len(x)`, `ord(c)` | `length(x)`, `ascii(c)` |
 | `str(x)` | `"" + x`, or `f"{x}"` |
+| `repr(text)` | `str.quoted(text)` of `std/str`; inside a list, texts have their quotes, as in Python |
 | `f"{x:.2f}"`, `f"{n:,}"` | `f"{x:.2}"`, `f"{n:,}"` |
 | `[*a, *b]`, `{**a, **b}` | the same |
 | `try: ... except ValueError as e:` | `try { ... } except e: ValueError { ... }` |
@@ -55,6 +57,7 @@ the     2
 | `isinstance(x, A)` | `x is A` |
 | `sys.argv`, `sys.exit(1)` | `args`, `exit(1)` |
 | `'text'`, `"""text"""` | `"text"`, which may go over several lines |
+| `yield x`, `next(g)`, `next(g, None)` | `yield x`, `g.next()`; there is no `yield from`: `for x in other { yield x }` |
 | `with open(p) as f:` | `read_file(p)`, `files.save(p, text)`; else `defer file_close(f)` |
 | `traceback.format_exc()` | `traceback()` |
 | `def test_x(): assert f(1) == 2` | `proc test_x() { test.eq(f(1), 2) }` of `std/test` |
@@ -101,11 +104,11 @@ emit "ab" in ["ab", "cd"]       # true
 - `and` and `or` give `true` or `false`, not one of the values. For a value in place of `none`
   there is `??`: `name ?? "nobody"`.
 - Keys of dicts are texts. `d[1]` and `d["1"]` are the same, and `d.name` is `d["name"]`.
-  In `{name: 1}` the key is the text `name`, not what a variable of that name holds.
+  In `{name: 1}` the key is the text `name`, not what a variable of that name holds: that is `{[name]: 1}`.
 - Whole numbers have 64 bits. What does not fit is a ValueError.
 - `a < b < c` is an error: write `a < b and b < c`.
 - Default values are worked out at each call, so `proc f(xs := [])` gets a new list each
-  time.
+  time. There is no `*args` and no `**options`: take a list or a dict.
 - A variable has to be made with `alloc`, so a misspelt name is an error before the program
   begins. In a proc, `total := 1` changes the `total` of the file; there is no `global`.
 - A line ends a statement, unless it ends with an operator or a parenthesis is open.

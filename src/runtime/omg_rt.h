@@ -2672,6 +2672,7 @@ static void omg_cell_set(Value cell, Value v) {
  * the callee; drop it so the error is reported at the call, as on the
  * VMs. */
 static void omg_drop_args(int argc) {
+    argc &= 65535;
     if (omg_block_top > 0) for (int i = 0; i < argc; i++) omg_dec(omg_args[i]);
 }
 
@@ -2683,6 +2684,38 @@ OMG_NORETURN static void omg_arity_error(const char *name, int least, int most, 
     }
     omg_panicf("TypeError", "function '%s' expects %d arguments, got %d",
                name, most, got);
+}
+
+/* Calls with names (docs/adr/0086): above the 16 lowest bits of argc stands the number of the names
+ * that the last arguments have, "width,height". */
+static const char *const *omg_call_names;
+
+static const char *omg_nth_name(const char *names, int i, int *len) {
+    for (; i > 0 && *names; i--) { names += strcspn(names, ","); if (*names) names++; }
+    *len = (int)strcspn(names, ",");
+    return *len ? names : NULL;
+}
+
+/* A call that no version of the proc takes. The compiler says the same about a proc that it knows. */
+OMG_NORETURN static void omg_names_error(const char *name, const char *params, int hidden, int least, int argc) {
+    const char *names = omg_call_names[argc >> 16], *one, *other;
+    int count = 0, given = 0, len, plen, at, i;
+    omg_frame_pop();
+    while (omg_nth_name(names, given, &len)) given++;
+    while (omg_nth_name(params, count, &len)) count++;
+    int by_place = (argc & 65535) - given;
+    for (i = 0; (one = omg_nth_name(names, i, &len)) != NULL; i++) {
+        for (at = 0; (other = omg_nth_name(params, at, &plen)) != NULL && !(plen == len && memcmp(one, other, len) == 0); at++) { }
+        if (!other || at < hidden) omg_panicf("TypeError", "'%s' has no parameter '%.*s'", name, len, one);
+        if (at < by_place) omg_panicf("TypeError", "'%s' gets two values for '%.*s', the first one by its place", name, len, one);
+    }
+    if (by_place > count) omg_panicf("TypeError", "'%s' gets more arguments than it has parameters", name);
+    for (at = by_place; at < least; at++) {
+        other = omg_nth_name(params, at, &plen);
+        for (i = 0; (one = omg_nth_name(names, i, &len)) != NULL && !(plen == len && memcmp(one, other, len) == 0); i++) { }
+        if (!one) omg_panicf("TypeError", "'%s' gets no value for '%.*s'", name, plen, other);
+    }
+    omg_panicf("TypeError", "'%s' takes its arguments by their place", name);
 }
 
 /* A LOAD or STORE of a name that nothing has been stored into yet. */
@@ -3735,14 +3768,10 @@ static OmgDict *omg_dict_in(OmgDict *d, const char *key) {
     return i >= 0 && d->entries[i].val.tag == OMG_DICT ? d->entries[i].val.v.d : NULL;
 }
 
-/* Is `up` the class c, or one below it? */
+/* Is `up` the class c, or one below it? The class itself counts, not a copy of it. */
 static int omg_is_below(OmgDict *up, OmgDict *c) {
-    int id = omg_dict_find_n(c, "__id__", 6);
     for (int steps = 0; up && steps < 100000; up = omg_dict_in(up, "__parent__"), steps++) {
         if (up == c) return 1;
-        int its = omg_dict_find_n(up, "__id__", 6);
-        if (id >= 0 && its >= 0 && c->entries[id].val.tag == OMG_INT && up->entries[its].val.tag == OMG_INT
-            && c->entries[id].val.v.i == up->entries[its].val.v.i) return 1;
     }
     return 0;
 }
@@ -3856,6 +3885,12 @@ OMG_NOINLINE static void omg_types_store(OmgDict *d, const char *key, size_t kle
     }
     int is_types = klen == 9 && memcmp(key, "__types__", 9) == 0;
     int is_own = klen == 16 && memcmp(key, "__static_types__", 16) == 0;
+    if (omg_types_later) {
+        /* What is made from bytes can have the same name twice: the first one goes, and its types with it. */
+        d->types &= ~(is_class ? OMG_TYPED : is_types ? OMG_GIVES_TYPES : is_own ? OMG_OWN_TYPED : 0);
+        d->tests = d->types & OMG_TYPED ? omg_dict_in(omg_dict_in(d, "__class__"), "__types__")
+                 : d->types & OMG_OWN_TYPED ? omg_dict_in(d, "__static_types__") : NULL;
+    }
     if ((is_types && d->types & OMG_GIVES_TYPES) || (is_own && d->types & OMG_OWN_TYPED)) omg_types_stay();
     if (v.tag != OMG_DICT) return;
     if (is_class && v.v.d->types & OMG_GIVES_TYPES) {
@@ -3878,7 +3913,7 @@ static Value omg_bound_call(Value *captured, int cap_count, int argc,
                             Value a0, Value a1, Value a2, Value a3, Value a4, Value a5 OMG_MORE_PARAMS) {
     (void)cap_count;
     OmgClosure *m = captured[1].v.c;
-    if (__builtin_expect(argc >= m->nparams || argc < m->nparams - 1 - m->optional, 0)) {
+    if (__builtin_expect((argc >= m->nparams && argc < 65536) || argc < m->nparams - 1 - m->optional, 0)) {
         /* Here, where omg_args has what there is to give back. */
         omg_drop_args(argc);
         omg_arity_error(m->name, m->nparams - 1 - m->optional, m->nparams - 1, argc);
@@ -4392,6 +4427,51 @@ static void omg_out_puts(OmgOut *o, const char *s) {
     omg_out_write(o, s, strlen(s));
 }
 
+/* A String as it is written in a program. */
+static void omg_out_quoted(OmgOut *out, const char *p, size_t n) {
+    size_t from = 0;            /* not written yet */
+    omg_out_write(out, "\"", 1);
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)p[i];
+        if (c >= 32 && c != '"' && c != '\\' && c != 127) continue;
+        char as[8];
+        int len = 2;
+        as[0] = '\\';
+        switch (c) {
+            case '\n': as[1] = 'n'; break;
+            case '\t': as[1] = 't'; break;
+            case '\r': as[1] = 'r'; break;
+            case '"': case '\\': as[1] = (char)c; break;
+            default: len = snprintf(as, sizeof(as), "\\x%02x", (unsigned)c); break;
+        }
+        omg_out_write(out, p + from, i - from);
+        omg_out_write(out, as, (size_t)len);
+        from = i + 1;
+    }
+    omg_out_write(out, p + from, n - from);
+    omg_out_write(out, "\"", 1);
+}
+
+/* A key as it can stand in a program: without quotes when it is a word. */
+static void omg_out_key(OmgOut *out, const char *p, size_t n) {
+    int word = n > 0 && !(p[0] >= '0' && p[0] <= '9');
+    for (size_t i = 0; word && i < n; i++) {
+        char c = p[i];
+        word = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+    }
+    if (word) omg_out_write(out, p, n);
+    else omg_out_quoted(out, p, n);
+}
+
+static void omg_out_value(OmgOut *out, Value v);
+
+/* What a List or Dict holds: as it is written in a program (ADR 103). */
+static void omg_out_inside(OmgOut *out, Value v) {
+    if (v.tag == OMG_STR) omg_out_quoted(out, v.v.s->data, v.v.s->len);
+    else if (v.tag == OMG_NONE) omg_out_write(out, "none", 4);
+    else omg_out_value(out, v);
+}
+
 static void omg_out_value(OmgOut *out, Value v) {
     char buf[64];
     switch (v.tag) {
@@ -4408,7 +4488,7 @@ static void omg_out_value(OmgOut *out, Value v) {
             omg_out_write(out, "[", 1);
             for (int i = 0; i < v.v.l->len; i++) {
                 if (i) omg_out_write(out, ", ", 2);
-                omg_out_value(out, v.v.l->items[i]);
+                omg_out_inside(out, v.v.l->items[i]);
             }
             omg_out_write(out, "]", 1);
             omg_print_depth--;
@@ -4444,9 +4524,9 @@ static void omg_out_value(OmgOut *out, Value v) {
                 if (!e->key || (name && e->klen == 9 && memcmp(e->key, "__class__", 9) == 0)) continue;
                 if (!first) omg_out_write(out, ", ", 2);
                 first = 0;
-                omg_out_write(out, e->key, e->klen);
+                omg_out_key(out, e->key, e->klen);
                 omg_out_write(out, ": ", 2);
-                omg_out_value(out, e->val);
+                omg_out_inside(out, e->val);
             }
             omg_out_write(out, "}", 1);
             omg_print_depth--;

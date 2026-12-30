@@ -52,15 +52,16 @@ count    = digit { digit } | "{" expression "}" ;
 `letter` is one of `a` to `z` and `A` to `Z`, `digit` one of `0` to `9`. `character` in a text is any one but `"` and `\`, line ends too; in an
 f-string also not `{` and `}`. A `\` in front of any other character stands for itself.
 
-The words of the language, none of which can be a name:
+The words of the language, none of which can be a name (all of them can be keys, `{if: 1}`):
 
 ```text
 alloc and as break case class continue elif else emit except extends facts false finally for if
 import in is loop match none not or proc return self static super true try
 ```
 
-`defer` and `type` are names, and mean something else only at the beginning of a statement
-where the grammar below has them.
+`defer`, `type` and `yield` are names, and mean something else only at the beginning of a statement
+where the grammar below has them. In a file that declares something called `yield`, that is still a name in front of `(`,
+`[`, `-` and `+`.
 
 The signs:
 
@@ -109,13 +110,17 @@ statement = "alloc" ID [ ":" type ] ":=" expression
           | "break"
           | "continue"
           | "return" ( expression | & ( NL | "}" | EOF ) )
+          | "yield" & value expression
           | "proc" ID parameters block
           | "class" ID [ "extends" postfix ] nl "{" nl { member nl } "}" ;
+
+value     = ID | NUM | FNUM | STR | FSTR | "true" | "false" | "none" | "proc" | "self" | "super"
+          | "not" ! "in" | "~" | "-" | "+" | "(" | "[" | "{" ;
 
 target    = ID | ( ID | "self" ) step { step } ;
 step      = "." ID | "[" expression "]" ;
 assign    = ":=" | "+=" | "-=" | "*=" | "/=" | "//=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" ;
-call      = ! ( "defer" begins | "type" ID ) & ( ID | "self" | "super" | "[" ) postfix { "|>" nl or } ;
+call      = ! ( "defer" begins | "type" ID | "yield" value ) & ( ID | "self" | "super" | "[" ) postfix { "|>" nl or } ;
 
 case      = "case" nl expression nl { "," nl ! "{" expression nl } [ "," nl ] block ;
 except    = "except" [ ID [ ":" nl kind { "|" nl kind } ] ] block ;
@@ -162,7 +167,9 @@ power      = postfix [ "**" nl sign ] ;
 postfix    = primary { "." ID | arguments | "[" index "]" } ! "[" ;
 index      = expression
            | [ expression ] ":" [ expression ] [ ":" [ expression ] ] ;
-arguments  = "(" nl [ expression nl { "," nl expression nl } [ "," nl ] ] ")" ;
+arguments  = "(" nl [ ( by_place { "," nl by_place } { "," nl by_name } | by_name { "," nl by_name } ) [ "," nl ] ] ")" ;
+by_place   = ! ( ID ":" ) expression nl ;
+by_name    = ID ":" nl expression nl ;
 
 primary    = NUM | FNUM | STR | FSTR | "true" | "false" | "none" | ID | "self"
            | "super" "." ID arguments
@@ -176,7 +183,11 @@ list       = "[" nl [ item nl { "," nl item nl } [ "," nl ] ] "]"
 item       = [ "*" ] expression ;
 dict       = "{" nl [ entry nl { "," nl entry nl } [ "," nl ] ] "}"
            | "{" nl expression nl ":" nl expression nl comprehension "}" ;
-entry      = ( ID | STR ) nl ":" nl expression | "**" nl expression ;
+entry      = ( key | "[" nl expression nl "]" ) nl ":" nl expression | "**" nl expression ;
+key        = ID | STR
+           | "alloc" | "and" | "as" | "break" | "case" | "class" | "continue" | "elif" | "else" | "emit" | "except"
+           | "extends" | "facts" | "false" | "finally" | "for" | "if" | "import" | "in" | "is" | "loop" | "match"
+           | "none" | "not" | "or" | "proc" | "return" | "self" | "static" | "super" | "true" | "try" ;
 comprehension = "for" nl loop_name nl [ "," nl loop_name nl ] "in" nl expression nl
                 [ "if" nl expression nl ] ;
 ```
@@ -201,12 +212,14 @@ A text can fit the grammar and be no program all the same. Each of these is a Sy
 | | |
 | --- | --- |
 | `break` and `continue` outside of a loop, `return` outside of a proc | [statements.jumps](05-statements.md) |
+| `yield` outside of a proc or in an `init`, `return` with a value beside a `yield` | [procs.yield](06-procs.md) |
 | `return`, `break` or `continue` that lead out of a `defer` | [statements.defer](05-statements.md) |
 | a name that is declared twice at the top level of a file | [names.once](03-names.md) |
 | two parameters, or two members of a class, with one name | [procs.parameters](06-procs.md), [classes.members](07-classes.md) |
 | a parameter without a default value behind one that has one | [procs.defaults](06-procs.md) |
 | a nested proc that uses what the proc around it declares further down | [names.above](03-names.md) |
-| the wrong number of values for a proc that is known | [procs.count](06-procs.md) |
+| the wrong number of values for a proc or class that is known, or a name that it does not have | [procs.count, procs.names-wrong](06-procs.md) |
+| one name for two arguments, and one that begins with `_` | [procs.names-wrong](06-procs.md) |
 | `self` and `super` outside of a class | [classes.self](07-classes.md) |
 | an `except` behind one that takes every error, or for a kind without a name in front of it | [errors.except](09-errors.md) |
 | `type` in a block, a type with the name of a kind of value, a type for `_` in a pattern, two types for one name | [types.names](08-types.md) |

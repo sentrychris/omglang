@@ -10,10 +10,16 @@
 # On the left is what can be chosen, on the right the pages that are there already, to be
 # turned, put in order and thrown away before they are saved. What takes time (looking for
 # scanners, scanning, making a picture small, saving) a second process does.
+#
+# The words on each page are read as soon as it is there (tools/ocr/apart.omg), so that they can
+# be searched and copied in the PDF, and a screen reader can read the page aloud at once.
 
 import "../../lang/heard.omg" as heard
 import "../../lang/say.omg" as say
 import "../../lib/clock.omg" as clock
+import "../../lib/own.omg" as own
+import "../../ocr/apart.omg" as apart
+import "../../ocr/read.omg" as reading
 import "../../print/ask.omg" as printing
 import "../../print/lib/doubt.omg" as doubts
 import "../../print/lib/known.omg" as names
@@ -98,6 +104,29 @@ proc sentence(why) {
     return t[-1:] in [".", "。", "।"] ? t : say.sentence(t)
 }
 
+# A job that is done by others: it ends when `is_done` says so, and then `then` goes on.
+class Wait {
+    proc init(is_done, then) {
+        self.h := true
+        self.is_done := is_done
+        self.then := then
+    }
+    proc step() {
+        if self.h == none or not self.is_done() { return self.h != none }
+        self.h := none
+        self.then()
+        return false
+    }
+    proc stop() {
+        self.h := none
+        return none
+    }
+}
+
+# How sure the reader has to be of the letters, and how many there have to be, before a page is turned.
+alloc SURE := 0.85
+alloc ENOUGH := 20
+
 class Dialog {
     proc init(win) {
         self.win := win
@@ -119,6 +148,9 @@ class Dialog {
         self.job := none                # the task that scans or saves
         self.scans := false             # which of these it does
         self.looks := []                # pages that have no view yet
+        self.reader := none             # what reads their words, from the first page on
+        self.read := 0                  # how many pages had words since the last scan,
+        self.turned := 0                # and how many of them were turned for it
         self.searching := false
         self.met := none                # {host, port, open} of the one that wants to know who asks
         self.asks := false              # and whether a dialog about that is open
@@ -144,6 +176,9 @@ class Dialog {
         self.color := ui.Check("In colour", true, proc(on) { self.chose.color := on  self.fill() })
         self.dpi := ui.Choice("Resolution", [], -1, proc(at) { self.chose.dpi := self.fine[at] })
         self.size := ui.Choice("Paper", [], -1, proc(at) { self.chose.paper := self.papers[at] })
+        self.words := ui.set(ui.Check("The words can be searched", true, proc(on) { return on ? self.read_all() : none }), {
+            shown: reading.folder() != "", tip: "The words on the pages are read and saved in the PDF, so that they can be searched, copied and read aloud"
+        })
         # Enter scans, wherever one is
         for c in [self.scanner, self.source, self.dpi, self.size] { c.enter_opens := false }
         self.scan := ui.set(ui.Button("Scan", proc() { self.begin_scan() }), {primary: true})
@@ -151,7 +186,7 @@ class Dialog {
         self.log_in := ui.set(ui.Button("Password…", proc() { self.settle(escl.WORDS.password, true, proc() { self.ask() }) }), {shown: false})
         alloc form := ui.set(ui.Grid([
             self.row(self.scanner), [ui.Label(""), self.trouble], self.row(self.source), [ui.Label(""), self.color],
-            self.row(self.dpi), self.row(self.size), [ui.Label(""), ui.Row([self.scan, ui.Space()])], [ui.Label(""), ui.Row([self.other, self.log_in, ui.Space()])]
+            self.row(self.dpi), self.row(self.size), [ui.Label(""), self.words], [ui.Label(""), ui.Row([self.scan, ui.Space()])], [ui.Label(""), ui.Row([self.other, self.log_in, ui.Space()])]
         ]), {columns: [0, 1]})
 
         self.sheet := ui.set(sheet.Sheet(), {grow: 1})
@@ -454,6 +489,8 @@ class Dialog {
         alloc wish := {source: self.s.sources[self.source.at].word, color: self.color.on, dpi: self.fine[self.dpi.at], size: self.papers[self.size.at]}
         # One that is stopped can still be writing when the next one begins.
         self.count += 1
+        self.read := 0
+        self.turned := 0
         alloc folder := path.join(self.folder, f"{self.count}")
         try { make_dir(folder) } except e { return ui.message(self.win, "It cannot be scanned", sentence(cmd.why(e)), "error") }
         self.remember()
@@ -478,6 +515,7 @@ class Dialog {
     proc add(p) {
         p.view := none
         append(self.pages, p)
+        self.read_page(p)
         append(self.looks, p)
         self.page := length(self.pages) - 1
         self.unsaved := true
@@ -513,6 +551,53 @@ class Dialog {
             return self.look()
         })
         return none
+    }
+
+    # --- their words ---
+
+    proc is_reading() { return self.reader != none and self.reader.busy() }
+    # It has a key `found` as soon as it is asked for: false while it is being read, none if it could not be.
+    proc read_page(p) {
+        if not self.words.shown or not self.words.on or has_key(p, "found") { return none }
+        if self.reader == none { self.reader := apart.Apart(own.again(args), proc(file, found) { return self.has_words(file, found) }) }
+        alloc how := apart.usual()
+        # The language of the user, which only matters where a page does not tell.
+        how.likely := [say.known(say.wanted())]
+        p.found := false
+        return self.reader.ask_file(p.file, p.file, how)
+    }
+    proc read_all() {
+        for p in self.pages { self.read_page(p) }
+        return none
+    }
+    proc has_words(file, found) {
+        for p in self.pages {
+            if p.file != file { continue }
+            p.found := found
+            if found == none { break }
+            alloc many := 0
+            for block in found.blocks { for l in block { many += length(l.letters) } }
+            if many > 0 { self.read += 1 }
+            # A sheet that lay the wrong way round, unless somebody has turned it already.
+            if p.turns == 0 and found.turn != 0 and found.sure >= SURE and many >= ENOUGH {
+                p.turns := found.turn // 90
+                self.turned += 1
+            }
+            self.show()
+            break
+        }
+        if length(self.reader.waiting) == 0 {
+            # It would keep a lot of memory.
+            self.reader.stop()
+            if self.job == none and self.read > 0 { self.tell_words() }
+        }
+        return none
+    }
+    proc tell_words() {
+        return self.says.set_text(say.together([
+            say.many(self.read, "The words on {n} page have been read.", "The words on {n} pages have been read.", []),
+            self.turned == 0 ? "" : say.many(self.turned, "{n} page was not upright and has been turned.", "{n} pages were not upright and have been turned.", [])
+        ]))
     }
 
     # --- the pages ---
@@ -573,7 +658,7 @@ class Dialog {
     # The window that prints gets them all in one file, and shows how they will be.
     proc print() {
         if self.job != none or length(self.pages) == 0 or not self.paper.shown { return none }
-        alloc pages := [{**p, view: none} for p in self.pages]
+        alloc pages := [{**p, view: none, found: none} for p in self.pages]
         alloc file := path.join(self.folder, "copy.pdf")
         # say: "It was not printed"
         return self.work(false, proc(tell) {
@@ -608,7 +693,9 @@ class Dialog {
         return ui.confirm(self.win, say.fill("Replace {1}?", [path.basename(there[0])]), "Several pages become pictures with numbers, and there are files with these names.", "Replace", true, proc() { self.write(to, kind) })
     }
     proc write(to, kind) {
-        alloc pages := [{**p, view: none} for p in self.pages]
+        alloc wants := kind == "pdf" and self.words.shown and self.words.on
+        if wants and self.is_reading() { return self.wait(to, kind) }
+        alloc pages := [{**p, view: none, found: wants ? p.found : none} for p in self.pages]
         return self.work(false, proc(tell) {
             interrupted()
             save.all(pages, to, kind)
@@ -618,6 +705,26 @@ class Dialog {
             alloc all := save.names(to, kind, length(pages))
             self.says.set_text(length(all) == 1 ? say.fill("Saved as {1}", [path.basename(to)]) : say.fill("Saved as {1} to {2}", [path.basename(all[0]), path.basename(all[length(all) - 1])]))
         })
+    }
+
+    # Until all pages have been read. It can be stopped like the rest.
+    proc wait(to, kind) {
+        self.scans := false
+        self.job := Wait(proc() { return self.tell_left() == 0 }, proc() {
+            self.job := none
+            return self.write(to, kind)
+        })
+        append(self.tasks, self.job)
+        # say: "Reading the words"
+        self.bar.name := say.of("Reading the words")
+        self.bar.show(true)
+        self.tell_left()
+        return self.ready()
+    }
+    proc tell_left() {
+        alloc n := length(self.reader.waiting)
+        self.says.set_text(n == 0 ? "" : say.many(n, "Reading the words, {n} page is left", "Reading the words, {n} pages are left", []))
+        return n
     }
 
     # The one thing that is going on. `fails` is the title when it goes wrong.
@@ -642,6 +749,7 @@ class Dialog {
                 self.bar.show(false)
                 self.says.set_text("")
                 self.ready()
+                if scans and self.read > 0 and not self.is_reading() { self.tell_words() }
                 # there is less paper in it now
                 if scans { self.ask() }
                 if end == "done" { return then == none ? none : then() }
@@ -696,6 +804,7 @@ class Dialog {
     proc end() {
         for t in self.tasks { t.stop() }
         self.tasks := []
+        if self.reader != none { self.reader.stop() }
         if self.folder != none { stack.clear(self.folder) }
         self.folder := none
         return none
@@ -715,6 +824,7 @@ class Dialog {
         return t
     }
     proc step() {
+        if self.is_reading() { self.reader.step(0) }
         for t in self.tasks[:] { t.step() }
         self.tasks := [t for t in self.tasks if t.h != none]
         return none

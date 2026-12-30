@@ -70,7 +70,8 @@ linux() {
         local command from="$work/$ours/omg-$version-linux-$ours" root="$work/$ours/root"
         mkdir -p "$work/$ours" "$root/usr/bin" "$root/usr/lib" "$root/usr/share/doc/omglang"
         tar -C "$work/$ours" -xzf "$DIST/omg-$version-linux-$ours.tar.gz"
-        command=$(cd "$from/bin" && find . -maxdepth 1 -type f -perm -100 | sed 's|^./||' | LC_ALL=C sort | xargs)
+        # omg-debug starts omg-trace, which people do not. There is one for x86-64 only.
+        command=$(cd "$from/bin" && find . -maxdepth 1 -type f -perm -100 | sed 's|^./||' | grep -vx omg-trace | LC_ALL=C sort | xargs)
         [ "$command" = "$COMMANDS" ] || fail "bin/ of omg-$version-linux-$ours.tar.gz has the programs $command. COMMANDS in scripts/packages.sh has to say the same"
         # The time of what is in it, so that the same archive gives the same package.
         when=$(stat -c %Y "$from/LICENSE")
@@ -82,6 +83,7 @@ linux() {
         find "$root" -type d -exec chmod 755 {} +
         find "$root" -type f -exec chmod 644 {} +
         for command in $COMMANDS; do chmod 755 "$root/usr/lib/omglang/$command"; done
+        [ ! -f "$root/usr/lib/omglang/omg-trace" ] || chmod 755 "$root/usr/lib/omglang/omg-trace"
 
         size=$(du -sk --apparent-size "$root" | cut -f 1)
         mkdir "$root/DEBIAN"

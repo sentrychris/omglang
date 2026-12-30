@@ -119,7 +119,19 @@ alloc P_USED_CHILD     := 2112            # and of all that it has waited for
 alloc P_IOPRIO         := 2200            # what ioprio_set has said about it
 alloc P_SLEEPER        := 2208            # where it waits in futex: futex.omg
 alloc SLEEPER_SIZE     := 88
-alloc P_SIZE           := 2296
+alloc P_WAYS           := 2296            # openat2 of now: which ways paths may take (WAYS_*),
+alloc P_WAYS_TOP       := 2304            # and the directory that they may not leave
+alloc P_RSEQ           := 2312            # where the kernel says which processor it is on, or 0: rseq.omg
+alloc P_RSEQ_LEN       := 2320            # what was said about that,
+alloc P_RSEQ_SIGN      := 2328
+alloc P_RSEQ_SEEN      := 2336            # rseq_turns when that was done last, or -1,
+alloc P_RSEQ_NUMBER    := 2344            # and the number that it got
+alloc P_RSEQ_BACK      := 2352            # it was sent to address 0: 1 more than where it was, or 0,
+alloc P_RSEQ_LACKS     := 2360            # as this address of it is not there now,
+alloc P_RSEQ_WRITES    := 2368            # to be written to, or only read
+alloc P_LAND           := 2376            # the newest set of rules that it is under: land.omg
+alloc P_BORN           := 2384            # which one it is of all that were ever started: P_PID comes again
+alloc P_SIZE           := 2392
 
 alloc CALL_FILES_MAX         := 4
 
@@ -140,7 +152,9 @@ alloc FD_REFS          := 32              # descriptors, and what waits in a soc
 alloc FD_WATCHED       := 40              # the entries of epoll lists that name it: epoll.omg
 alloc FD_ASK           := 48              # what sigio.omg has about it, or 0
 alloc FD_HANDLE        := 56              # as the program that looks after the file knows it: fuse.omg
-alloc FD_SIZE          := 64
+alloc FD_BY            := 64              # 1 more than the directory in which the file was found, or 0
+alloc FD_WHOLE         := 72              # 1: the rules (land.omg) do not let it be cut off
+alloc FD_SIZE          := 80
 
 alloc FD_NONE          := 0
 alloc FD_CONSOLE       := 1
@@ -157,8 +171,8 @@ alloc FD_LOCAL         := 12              # local.omg
 alloc FD_SCREEN        := 13              # screen.omg
 alloc FD_EVENTS        := 14              # events.omg
 alloc FD_LIST          := 15              # listing.omg: a directory that is not on the disk
-alloc FD_LINK          := 30              # a link itself, opened with O_PATH: an open file object
-alloc FD_MADE_LINK     := 31              # one that is not on a disk. FD_FILE: its path
+alloc FD_NAMED         := 30              # a file or a link that is only named (O_PATH): an open file object
+alloc FD_NAMED_MADE    := 31              # one that is not on a disk. FD_FILE: its path
 alloc FD_SOUND         := 16              # sound.omg
                                           # 17 is blockdev.omg's
 
@@ -431,8 +445,15 @@ proc fd_look(p, fd) {
 
 # The same for a call that program p makes. Another thread can close it at any
 # moment. So where there are threads, the call has the file as if it were one more
-# descriptor, until it is over (files_let_go).
+# descriptor, until it is over (files_let_go). For most calls a descriptor that only names a
+# file (O_PATH: named.omg) is none. Those that take one use fd_any.
 proc fd_ptr(p, fd) {
+    alloc d := fd_any(p, fd)
+    if d == 0 { return 0 }
+    return (__peek64(d + FD_FLAGS) & O_PATH) != 0 ? 0 : d
+}
+
+proc fd_any(p, fd) {
     alloc d := fd_look(p, fd)
     if __peek64(__peek64(p + P_LEAD) + P_THREADS) == 1 {
         return d
@@ -577,7 +598,7 @@ proc fd_close(d) {
     if __peek64(d + FD_ASK) != 0 { ask_forget(d) }
     notify_closed(d)
     if __peek64(d + FD_HANDLE) != 0 { handle_close(d) }
-    if kind == FD_DISK or kind == FD_LINK { r := of_put(file) }
+    if kind == FD_DISK or kind == FD_NAMED { r := of_put(file) }
     if kind == FD_DIR { fs_unhold(file) }
     if kind == FD_SOCKET { sock_close(d) }
     if kind == FD_TEXT { text_close(file) }
@@ -587,7 +608,7 @@ proc fd_close(d) {
     if kind == FD_LOCAL { local_close(file) }
     if kind == FD_SCREEN { screen_close(d) }
     if kind == FD_EVENTS { ev_close(file) }
-    if kind == FD_LIST or kind == FD_MADE_LINK { kfree(file) }
+    if kind == FD_LIST or kind == FD_NAMED_MADE { kfree(file) }
     if kind == FD_BLOCK { block_close(file) }
     if kind == FD_SOUND { dsp_close(file) }
     if kind == FD_DEVICE and file == DEV_WATCHDOG { watch_closed() }
@@ -602,6 +623,7 @@ proc fd_close(d) {
     if kind == FD_USB { uf_close(file) }
     if kind == FD_DRIVEN { driven_close(file) }
     if kind == FD_QUEUE { mq_close(file) }
+    if kind == FD_LAND { land_drop(file) }
     file_free(d)
     return r
 }
@@ -722,8 +744,11 @@ proc prog_open(dir, path) {
     if r >= 0 {
         if fs_is_dir(r) != 0 or (fs_mode(r) & 0x49) == 0 or fs_may(r, MAY_RUN) == 0 {
             r := 0 - EACCES                     # no x bit
+        } elif land_may(r, fs_found_in, LAND_RUN | LAND_READ) != 0 {
+            r := 0 - EACCES
         } else {
             r := of_open(dir, path, 0)
+            if r > 0 { of_used(r) }
         }
     }
     fs_leave()
@@ -1107,7 +1132,7 @@ proc proc_exec_any(p, frame, path, a) {
 # Build the stack a program starts with: the argument count, pointers to the
 # arguments, a null, pointers to the environment, a null, and pairs of numbers
 # about the system. Returns the stack pointer, or a negative error number.
-alloc AUX_MAX          := 19
+alloc AUX_MAX          := 21
 
 proc aux_put(at, kind, value) {
     __poke64(at, kind)
@@ -1166,6 +1191,8 @@ proc proc_build_stack(space, a, p) {
     at := aux_put(at, 17, 100)              # ticks in a second
     at := aux_put(at, 23, 0)                # it has no rights that its user lacks
     at := aux_put(at, 25, noise)
+    at := aux_put(at, 27, RSEQ_KNOWN)       # rseq: what the kernel writes there,
+    at := aux_put(at, 28, RSEQ_BYTES)       # and where such a place may begin
     at := aux_put(at, 31, path)
     alloc library := vdso_show(space)
     if library != 0 { at := aux_put(at, 33, library) }
@@ -1289,6 +1316,7 @@ proc proc_discard(p) {
     fd_tables_free(p)
     signals_free(p)
     filter_drop(__peek64(p + P_FILTER))
+    land_drop(__peek64(p + P_LAND))
     kfree(__peek64(p + P_PATH))
     return kfree(p)
 }
@@ -1314,6 +1342,8 @@ proc proc_take_task(p, name) {
     return frame
 }
 
+alloc progs_born       := 0               # programs that were ever started
+
 # Let it run. Returns its PID: the next one, if it has not been given one.
 proc proc_start(p) {
     alloc flags := hal_irq_save()
@@ -1330,6 +1360,8 @@ proc proc_start(p) {
     }
     __poke64(p + P_STATE, P_RUNNING)
     __poke64(p + P_START, pit_ticks)
+    progs_born += 1
+    __poke64(p + P_BORN, progs_born)
     __poke64(p + P_NEXT, proc_list)
     proc_list := p
     alloc place := proc_numbers + (pid & PROC_NUMBERS_MASK) * 8
@@ -1484,6 +1516,7 @@ proc proc_fork_with(p, parent_frame, upid, borrow) {
     user_copy(c, p)
     limits_copy(c, p)
     spare_copy(c, p)
+    if borrow == 0 { rseq_copy(c, p) }
     __poke64(c + P_DUMPS, __peek64(__peek64(p + P_LEAD) + P_DUMPS))
     signals_copy(c, p)
     if upid != 0 {
@@ -1606,6 +1639,7 @@ proc proc_exec(p, frame, path, a) {
     __poke64(p + P_CLEAR_TID, 0)
     __poke64(p + P_ROBUST, 0)
     __poke64(p + P_LENDERS, 0)
+    __poke64(p + P_RSEQ, 0)
     __poke64(s + TASK_CR3, virt_to_phys(__peek64(space + AS_PML4)))
     tables_use(__peek64(s + TASK_CR3))
     __poke64(s + TASK_FS, 0)
@@ -1829,6 +1863,7 @@ proc proc_free(p) {
     fd_tables_free(p)
     signals_free(p)
     filter_drop(__peek64(p + P_FILTER))
+    land_drop(__peek64(p + P_LAND))
     kfree(__peek64(p + P_PATH))
     return kfree(p)
 }
@@ -1852,12 +1887,14 @@ proc proc_on_return(frame) {
             return frame
         }
         alloc lead := __peek64(p + P_LEAD)
+        if __peek64(p + P_RSEQ_BACK) != 0 { rseq_is_back(p, frame) }
         if __peek64(lead + P_CPU_AT) != LIMIT_NONE {
             klock_have()
             limit_cpu(p)
         }
         if called_away(p) == 0 and __peek64(p + P_AGAIN) == 0 and __peek64(lead + P_STOPPED) == 0 and __peek64(p + P_TRACE) == 0 and rest_by == 0 {
-            return frame
+            if __peek64(p + P_RSEQ) == 0 { return frame }
+            break
         }
         klock_have()                            # after a system call it may not
         if rest_by != 0 and lead != rest_by and __peek64(p + P_KILL) == 0 {
@@ -1883,6 +1920,7 @@ proc proc_on_return(frame) {
             frame := proc_stand_still(frame, CHAN_STOPPED)
         }
     }
+    if __peek64(p + P_RSEQ) != 0 and __peek64(p + P_KILL) == 0 { rseq_on_return(p, frame) }
     if __peek64(p + P_KILL) == 0 {
         return frame
     }
@@ -1907,6 +1945,8 @@ proc proc_on_fault(frame, cr2) {
     alloc oom := 0
     alloc sig := SIGKILL
     uvm_why_not(0, 0)
+    alloc for_rseq := __peek64(p + P_RSEQ_BACK) != 0
+    if for_rseq { cr2 := rseq_fault(p, frame) }
     if vec == VEC_PF {
         alloc err := __peek64(frame + IFRAME_ERR)
         alloc how := UVM_READ
@@ -1946,6 +1986,11 @@ proc proc_on_fault(frame, cr2) {
             hal_irq_off()
             if page != 0 {
                 used_fault(p, before)
+                return frame
+            }
+            if for_rseq and oom == 0 {
+                # Its handler would need the same.
+                signal_ends(__peek64(p + P_LEAD), p, SIGSEGV, SI_KERNEL, 0, 0, 0, 0)
                 return frame
             }
         }

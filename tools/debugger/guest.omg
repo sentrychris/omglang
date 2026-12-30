@@ -50,11 +50,12 @@ proc count_interrupts(): String {
 
 # What `over`, `into` and `out` have begun.
 class Step {
-    proc init(kind, frame, back, rows) {
+    proc init(kind, frame, rows) {
         self.kind := kind
         self.routine := frame.routine
-        self.depth := frame.base         # so many procs were called, this one with them
-        self.back := back                # where it goes back to, -1: to nowhere
+        self.base := frame.base
+        self.co := frame.co
+        self.back := frame.back          # where it goes back to, -1: to nowhere
         self.rows := rows                # where a statement of the proc begins
         self.further := none             # what counts as well when there is no way back to stop at
     }
@@ -262,7 +263,10 @@ class Guest extends engine.Engine {
         alloc step := self.step
         loop step != none {
             if step.kind != "out" { for at in step.rows { append(wanted, at) } }
-            if step.kind == "into" { for at in self.entries() { append(wanted, at) } }
+            if step.kind == "into" {
+                for at in self.entries() { append(wanted, at) }
+                for at in self.places_in_generators() { append(wanted, int(at)) }
+            }
             if step.back >= 0 { append(wanted, step.back) }
             step := step.further
         }
@@ -275,21 +279,24 @@ class Guest extends engine.Engine {
     }
 
     proc new_step(kind: String, frame): Step {
-        alloc st := vm.vm_state()
-        alloc back := frame.base > 0 ? st.returns[frame.base - 1] : -1
-        alloc step := Step(kind, frame, back, self.rows_for(frame.routine))
-        if back < 0 and frame.base > 0 {
-            # C has called it. What it goes back to is the call of C, further out.
-            alloc next := self.next_own(frame.base)
-            if next != none { step.further := self.new_step(kind == "into" ? "into" : "over", next) }
+        alloc step := Step(kind, frame, self.rows_for(frame.routine))
+        if frame.back < 0 and frame.base > 0 {
+            # C has called it, or it is what a coroutine runs. What it goes back to is further out: the
+            # call of C, or where a generator hands something out to. A task that waits hands out
+            # nothing: then others run, and those are not meant.
+            alloc next := self.next_own(frame)
+            alloc into := kind == "into" and not (frame.last and self.is_task(frame.co))
+            if next != none { step.further := self.new_step(into ? "into" : "over", next) }
         }
         return step
     }
-    # The nearest frame further out than `base` that is the person's own.
-    proc next_own(base: Int) {
-        for f in self.frames(1000000) { if f.base < base and f.line > 0 and not self.is_maker(f.routine) and self.is_own(f.file) { return f } }
-        return none
+    proc is_task(co: Int): Bool {
+        alloc c := vm.vm_state().co
+        loop c != none and c.id != co { c := c.back }
+        return c != none and c.is_task
     }
+    # What is the frame called that the program stands in, or the one of this coroutine that is so deep?
+    proc base_of(st: Dict, depth: Int): Int { return (st.co == none ? 0 : st.co.id << 32) + depth }
     proc frame_with(base: Int) {
         for f in self.frames(1000000) { if f.base == base { return f } }
         raise("ValueError", "there is no such call any more")
@@ -313,11 +320,17 @@ class Guest extends engine.Engine {
 
     proc at_mark(here: Int) {
         alloc step := self.step
-        alloc depth := vm.vm_state().depth
+        alloc st := vm.vm_state()
+        alloc base := self.base_of(st, st.depth)
         self.kept_frames := none
-        if step != none and here == step.back and depth == step.depth - 1 {
-            if self.came_back(here, step) { return none }
+        loop step != none {
+            if here == step.back and base == step.base - 1 {
+                if self.came_back(here, step) { return none }
+                break
+            }
+            step := step.further
         }
+        step := self.step
         alloc [hit, trouble, log] := self.hits_at(here)
         if log != none {
             alloc e := self.log_event(log, here)
@@ -325,13 +338,21 @@ class Guest extends engine.Engine {
         }
         if length(hit) > 0 { return self.stand(self.break_event(hit, trouble)) }
         loop step != none {
-            if step.kind == "into" and (self.is_entry(here) or depth == step.depth and here == self.first_of(step.routine)) {
+            if step.kind == "into" and (base == step.base and here == self.first_of(step.routine) or self.goes_in(step, here, st.co)) {
                 return self.stand(engine.stopped_event("step"))
             }
-            if step.kind != "out" and depth == step.depth and engine.list_has(step.rows, here) { return self.stand(engine.stopped_event("step")) }
+            if step.kind != "out" and base == step.base and engine.list_has(step.rows, here) { return self.stand(engine.stopped_event("step")) }
             step := step.further
         }
         self.kept_frames := none
+    }
+
+    # As in session.omg.
+    proc goes_in(step, here: Int, co): Bool {
+        alloc same := (co == none ? 0 : co.id) == step.co
+        if not self.is_entry(here) and (same or not has_key(self.places_in_generators(), here)) { return false }
+        loop co != none and co.id != step.co { co := co.back }
+        return co != none or step.co == 0
     }
 
     # The proc of the step is done, and what it gave lies on the stack. Returns whether the
@@ -341,7 +362,7 @@ class Guest extends engine.Engine {
         self.position := here - 1
         alloc all := self.frames(1)
         alloc next := length(all) > 0 ? all[0] : none
-        if next != none and next.base == step.depth - 1 and next.line > 0 and not self.is_maker(next.routine) and (self.is_own(next.file) or not self.is_own(step.routine.file)) {
+        if next != none and next.base == step.base - 1 and next.line > 0 and not self.is_maker(next.routine) and (self.is_own(next.file) or not self.is_own(step.routine.file)) {
             alloc st := vm.vm_state()
             alloc e := engine.stopped_event("step")
             e.result := objects.tagged(st.stack[st.top - 1])
@@ -351,7 +372,8 @@ class Guest extends engine.Engine {
         }
         # Whoever called it is not on show, such as sorting with a proc of the program: on to
         # the next statement of the one that is.
-        next := self.next_own(step.depth)
+        next := none
+        for f in self.frames(1000000) { if self.is_shown(f) { next := f break } }
         self.position := here
         self.kept_frames := none
         self.step := next == none ? none : self.new_step(step.kind == "into" ? "into" : "over", next)
@@ -368,19 +390,42 @@ class Guest extends engine.Engine {
         self.position := st.err_pc
         self.kept_frames := none
         alloc active := {}
-        for block in st.blocks { active[block[4]] := (has_key(active, block[4]) ? active[block[4]] : 0) + 1 }
+        alloc behind := st
+        loop true {
+            for block in behind.blocks {
+                alloc base := self.base_of(behind, block[4])
+                active[base] := (has_key(active, base) ? active[base] : 0) + 1
+            }
+            # Then the error goes on in who runs this coroutine.
+            if behind.co == none { break }
+            behind := vm.vm_state_behind(behind.co)
+        }
         # An error that a `finally` lets pass, or that is raised again, was seen before.
         if not st.again and self.errors != "none" and (self.errors == "all" or not self.will_be_caught(text, active)) {
             alloc e := engine.stopped_event("error")
             e.text := text
             self.stand(e)
         }
-        # It is caught further out than where the step began.
-        if self.step != none and length(st.blocks) > 0 and st.blocks[-1][4] < self.step.depth {
-            self.step := self.new_step(self.step.kind == "into" ? "into" : "over", self.frame_with(st.blocks[-1][4]))
-            self.set_marks()
-        }
+        self.step_meets_error(st)
         self.kept_frames := none
+    }
+
+    proc step_meets_error(st: Dict) {
+        alloc co := st.co == none ? 0 : st.co.id
+        alloc step := self.step
+        loop step != none and step.co != co { step := step.further }
+        # What runs now is none of theirs, such as another task.
+        if self.step == none or step == none and co != 0 { return none }
+        alloc kind := self.step.kind == "into" ? "into" : "over"
+        if length(st.blocks) == 0 {
+            # The coroutine ends with it, and who runs it has the error then. Without one the program does.
+            self.step := none
+            for f in co == 0 ? [] : self.frames(1000000) { if f.co != co and self.is_shown(f) { self.step := self.new_step(kind, f) break } }
+        } elif step != none and self.base_of(st, st.blocks[-1][4]) < step.base {
+            # It is caught further out than where the step began.
+            self.step := self.new_step(kind, self.frame_with(self.base_of(st, st.blocks[-1][4])))
+        } else { return none }
+        self.set_marks()
     }
 
     # --- frames and variables ---
@@ -394,13 +439,18 @@ class Guest extends engine.Engine {
         alloc st := vm.vm_state()
         alloc out := []
         alloc at := self.position
-        alloc base := st.depth
-        loop base >= 0 and length(out) < most {
+        alloc depth := st.depth
+        alloc inner := true                 # the innermost one of all?
+        alloc whole := false
+        loop length(out) < most {
             alloc p := t.proc_at(at)
             if p != none {
-                alloc f := engine.Frame(p, at, base, 0)
-                f.innermost := base == st.depth
-                f.names := f.innermost ? st.env : st.envs[base]
+                alloc f := engine.Frame(p, at, self.base_of(st, depth), 0)
+                f.innermost := inner
+                f.names := depth == st.depth ? st.env : st.envs[depth]
+                f.back := depth > 0 ? st.returns[depth - 1] : -1
+                f.co := st.co == none ? 0 : st.co.id
+                f.last := f.co != 0 and depth == 1
                 alloc place := f.innermost ? self.stands_at(at) : t.place_at(at)
                 if place != none {
                     f.file := place[0]
@@ -411,10 +461,16 @@ class Guest extends engine.Engine {
                     append(out, f)
                 }
             }
-            base -= 1
-            if base >= 0 { at := st.frames[base][1] }
+            inner := false
+            depth -= 1
+            if st.co != none and depth <= 0 {
+                # Who runs the coroutine has a stack of its own.
+                st := vm.vm_state_behind(st.co)
+                depth := st.depth
+                at := st.pc
+            } elif depth < 0 { whole := true break } else { at := st.frames[depth][1] }
         }
-        self.kept_frames := [out, most, base < 0]
+        self.kept_frames := [out, most, whole]
         return out
     }
 

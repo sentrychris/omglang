@@ -1,0 +1,155 @@
+;;;omg
+
+# tools/apps/code/runner.omg
+#
+# Other programs that do something for the editor while its window goes
+# on: git, a search through all files, a look at a file. What one says is
+# there when it has ended, or piece by piece as it comes.
+#
+#     runner.Run(win, ["git", "status"], {dir: "/home/ada/hello"}, proc(r) { ... r.code, r.text(), r.wrong })
+#     runner.Run(win, argv, {input: "...", lines: proc(list) { ... }}, proc(r) { ... })
+
+import "../../lang/errors.omg" as errors
+import "../../lib/utf8.omg" as utf8
+
+alloc PIECE := 1 << 18
+alloc PATIENCE := 2000             # ms that one may take to end when it is asked to
+
+class Run {
+    alloc running := true
+    alloc stopped := false         # was it told to?
+    alloc code := none
+    alloc wrong := ""              # what it wrote to stderr, or why it could not be started
+    alloc pieces := []
+    alloc rest := none             # the beginning of a line whose end is still to come
+    alloc given := 0               # how much of the input it has taken
+
+    # `options`: dir, env, input (a String), lines (gets those that came, as
+    # Strings). `done` gets this object.
+    proc init(win, argv, options, done) {
+        self.win := win
+        self.on_done := done
+        self.lines := has_key(options, "lines") ? options.lines : none
+        alloc input := has_key(options, "input") ? options.input : none
+        alloc how := {stdin: input == none ? "null" : "pipe", stdout: "pipe", stderr: "pipe"}
+        for name in ["dir", "env"] { if has_key(options, name) and options[name] != "" { how[name] := options[name] } }
+        self.p := none
+        try {
+            self.p := process_start(argv, how)
+        } except e {
+            self.running := false
+            self.wrong := errors.told(e)
+            # not before the caller has this object
+            win.after(0, proc() { if self.stopped == false { self.on_done(self) } })
+            return none
+        }
+        if input != none {
+            self.input := string_bytes(input)
+            tcp_nonblocking(self.p.stdin, true)
+            self.feed()
+        }
+        for name in ["stdout", "stderr"] { self.listen_to(name) }
+    }
+    proc feed() {
+        if self.p.stdin == none { return none }
+        loop self.given < length(self.input) {
+            alloc n := 0
+            try { n := tcp_write(self.p.stdin, self.input, self.given) } except e { break }
+            if n == 0 {
+                self.win.after(5, proc() { self.feed() })
+                return none
+            }
+            self.given += n
+        }
+        tcp_close(self.p.stdin)
+        self.p.stdin := none
+        return none
+    }
+    proc listen_to(name) {
+        alloc h := self.p[name]
+        self.win.hear(h, proc() {
+            alloc b := bytes_repeat(0, 0)
+            try { b := tcp_read(h, PIECE) } except e { }
+            if length(b) > 0 { return self.take(name, b) }
+            self.win.deaf(h)
+            tcp_close(h)
+            self.p[name] := none
+            if self.p.stdout == none and self.p.stderr == none { self.finish(0) }
+        })
+        return none
+    }
+    proc take(name, b) {
+        if self.stopped { return none }
+        if name == "stderr" {
+            self.wrong := (self.wrong + decoded(b))[0 - 20000:]
+        } elif self.lines == none {
+            append(self.pieces, b)
+        } else {
+            alloc all := self.rest == none ? b : to_bytes([*self.rest, *b])
+            alloc end := length(all)
+            loop end > 0 and all[end - 1] != 10 { end -= 1 }
+            self.rest := all[end:]
+            if end > 0 { self.lines(lines_in(all, end)) }
+        }
+        return none
+    }
+    proc finish(waited) {
+        alloc code := process_wait(self.p.process, 0)
+        if code == none {
+            if waited == PATIENCE { process_stop(self.p.process, true) }
+            self.win.after(5, proc() { self.finish(waited + 5) })
+            return none
+        }
+        self.running := false
+        self.code := code
+        if self.p.stdin != none {
+            tcp_close(self.p.stdin)
+            self.p.stdin := none
+        }
+        if self.stopped { return none }
+        if self.lines != none and self.rest != none and length(self.rest) > 0 { self.lines([decoded(self.rest)]) }
+        return self.on_done(self)
+    }
+    # Nobody wants to know any more. `on_done` is not called.
+    proc stop() {
+        self.stopped := true
+        if self.running { process_stop(self.p.process, false) }
+        return none
+    }
+
+    proc bytes() {
+        if length(self.pieces) == 1 { return self.pieces[0] }
+        alloc n := 0
+        for p in self.pieces { n += length(p) }
+        alloc out := bytes_repeat(0, n)
+        alloc at := 0
+        for p2 in self.pieces {
+            bytes_copy(p2, 0, out, at, length(p2))
+            at += length(p2)
+        }
+        return out
+    }
+    proc text() { return decoded(self.bytes()) }
+}
+
+# What there is instead of an ended program for one that was not started.
+proc nothing(why) {
+    return {code: 1, wrong: why, text: proc() { return "" }, bytes: proc() { return bytes_repeat(0, 0) }}
+}
+
+# Bytes that are no UTF-8 are shown as signs that stand for them.
+proc decoded(b) {
+    try { return bytes_to_string(b) } except e { }
+    return utf8.encode(utf8.decode_range(b, 0, length(b)))
+}
+proc lines_in(b, end) {
+    alloc out := []
+    alloc from := 0
+    for i in 0..end {
+        if b[i] == 10 {
+            append(out, decoded(b[from:i]))
+            from := i + 1
+        }
+    }
+    return out
+}

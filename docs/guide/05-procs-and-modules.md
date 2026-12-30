@@ -34,6 +34,18 @@ Good evening, Bo!
 
 A parameter can have a value for when it is left out. Those that have one come last.
 
+A call can say which parameter a value is for. That helps whoever reads it, and lets you leave
+out what stands in between:
+
+```omg
+;;;omg
+proc price(amount, tax := 20, currency := "EUR") {
+    return f"{amount + amount * tax / 100} {currency}"
+}
+
+emit price(100, currency: "GBP")    # 120.0 GBP
+```
+
 Write a proc when you are about to write the same lines a second time, or when a few lines do
 something that has a name. A comment above it says what the name does not.
 
@@ -71,9 +83,9 @@ import "std/list" as list
 proc last_letter(word) { return word[-1] }
 
 alloc words := ["pear", "fig", "banana"]
-emit list.sort_on(words, last_letter)                       # [banana, fig, pear]
-emit list.sort_on(words, proc(word) { return word[1] })     # [banana, pear, fig]
-emit list.sort_on(words, length)                            # [fig, pear, banana]
+emit list.sort_on(words, last_letter)                       # ["banana", "fig", "pear"]
+emit list.sort_on(words, proc(word) { return word[1] })     # ["banana", "pear", "fig"]
+emit list.sort_on(words, length)                            # ["fig", "pear", "banana"]
 ```
 
 The second one has no name, because it is used only here. The third is a builtin: its name

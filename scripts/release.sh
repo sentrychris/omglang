@@ -90,6 +90,7 @@ echo "== omg $VERSION, from $(git -C "$DIST" rev-parse --short HEAD)"
 scripts/build.sh
 bin/omg --emit-c src/omg.omg "$WORK/omg.c"
 bin/omg --emit-c tools/debugger/debug.omg "$WORK/omg-debug.c"
+bin/omg --emit-c tools/pkg/pkg.omg "$WORK/omg-pkg.c"
 bin/omg --build src/omg.omg "$WORK/omg-arm64" --target linux-arm64
 bin/omg --build src/omg.omg "$WORK/omg-arm64.exe" --target windows-arm64
 # Its name is part of its signature.
@@ -247,7 +248,7 @@ windows windows-arm64 "$WORK/omg-arm64.exe"
 
 echo "== C source, for other systems"
 dir=$(folder c)
-cp "$WORK/omg.c" "$WORK/omg-debug.c" "$dir/"
+cp "$WORK/omg.c" "$WORK/omg-debug.c" "$WORK/omg-pkg.c" "$dir/"
 readme "$dir" "Here it is one C file, for other systems with a C compiler.
 Compile it once, and put \`bin\` on your PATH:
 
@@ -259,10 +260,13 @@ export PATH=\"\$PWD/bin:\$PATH\"
 That takes about a quarter of an hour. With \`-O1\` it is done in a third of the time, and
 \`omg\` is then about a tenth slower.
 
-\`omg-debug\`, which goes through a program line by line, is another one, if you want it:
+\`omg-debug\`, which goes through a program line by line, is another one, if you want it.
+\`omg-pkg\` works as it is, but it needs a minute to get anything from the web, and
+half a second when it is compiled, too:
 
 \`\`\`sh
 cc -O1 -w omg-debug.c -o bin/omg-debug -lm
+cc -O1 -w omg-pkg.c -o bin/omg-pkg -lm
 \`\`\`
 
 \`omg --build\` uses the C compiler too on these systems."
@@ -311,7 +315,7 @@ those of MediaTek and Intel, whose files for Wi-Fi chips are in \`/usr/lib/firmw
 the makers of AV1, whose patents the film player may use."
     # They are on the disk too. They want to be with whatever is given away.
     mkdir "$WORK/omg-os-$VERSION/licenses"
-    cp tools/video/AV1-PATENTS.txt tools/wifi/firmware/mt7601u-LICENSE.txt tools/wifi/firmware/iwlwifi-LICENSE.txt "$WORK/omg-os-$VERSION/licenses/"
+    cp tools/video/AV1-PATENTS.txt tools/wifi/firmware/mt7601u-LICENSE.txt tools/wifi/firmware/iwlwifi-LICENSE.txt tools/bluetooth/firmware/ibt-LICENSE.txt "$WORK/omg-os-$VERSION/licenses/"
     mkdir -p "$WORK/whole"
     bin/omg tools/os/build_system.omg "$WORK/whole/omgos" >/dev/null
     mv "$WORK/whole/omgos.vhd" "$WORK/omg-os-$VERSION/"

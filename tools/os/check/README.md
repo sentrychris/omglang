@@ -33,6 +33,18 @@ It ends with the numbers that `fsck` has on Linux: 0 when everything is whole, 1
 
 If another disk is encrypted, it asks for its password. When it is not given on a terminal, it is the first line of the input.
 
+## Who says that a disk should be checked
+
+When something damaged is met, the disk keeps a mark until `fsck` finds everything whole. The kernel says so in its messages at the start, and in `/proc/fs/omgfs`, which everybody may read:
+
+```
+sda3 check /
+```
+
+`refuses` in place of `check` means that nothing is written to this disk any more, because it does not take writes or because only an older state of it is whole. A disk without either has no line, so the file is usually empty.
+
+The [desktop](../../desktop/shell/damage.omg) looks there every ten seconds and shows a message. Its button "Check" opens a terminal with `admin fsck`, for users of the group `admin`; others are told to ask one of them. "Later" is until the next login.
+
 ## What a repair does
 
 - Names that lead to nothing are removed, and files that no name leads to get one in `/lost+found`.
@@ -73,4 +85,4 @@ No disk that broke by itself has been repaired by this yet: all of the damage wa
 
 - Other filesystems: `fsck.fat` and `fsck.exfat` on Linux check sticks.
 - Marking places on a disk as bad. A disk that says that it cannot read or write should be replaced.
-- The installer does not use this by itself, and nothing in the desktop says that a disk should be checked: the kernel does, in its messages at the start (K63).
+- The installer does not use this by itself (K63).

@@ -1,0 +1,273 @@
+;;;omg
+
+# tools/apps/code/server.omg
+#
+# The language server (tools/lsp) as the editor sees it. It is told about
+# every change of the texts that are open, and answers questions about
+# them: ask() calls a proc with the answer once it is there, and the
+# window goes on meanwhile. When the server ends all of a sudden it is
+# started again and told everything anew.
+#
+#     alloc s := server.Server(win, "omg-lsp", "/home/ada/hello")
+#     s.on_problems := proc(path, list) { ... }
+#     s.open("/home/ada/hello/a.omg", text)
+#     s.change("/home/ada/hello/a.omg", 3, 1, "alloc x := 1\n")
+#     s.ask("hover", path, [3, 7], {}, proc(answer) { ... })
+#
+# A place is [line, column], both from 0, as in the editor: server and
+# editor count characters.
+
+import "../../lang/errors.omg" as errors
+import "../../lsp/rpc.omg" as rpc
+import "talk.omg" as talk
+
+alloc OFTEN := 4                   # when it ended so often within a minute, it is left alone
+alloc FAR := 1 << 30               # a column behind the end of every line
+alloc REST := 12                   # ms: changes that come close to each other go together
+
+class Server {
+    alloc on_problems := none      # proc(path, list): all there are in this file now
+    alloc on_state := none         # proc(): it has begun, or is gone
+    alloc on_edit := none          # proc(edits) -> bool: it wants to change files
+    alloc talk := none
+    alloc ready := false           # has it said what it can do?
+    alloc wrong := ""              # why there is none
+    alloc last := 0                # the number of the last question
+    alloc asked := {}              # number -> {fn, sort}
+    alloc newest := {}             # sort -> number: only the last one of a sort is of interest
+    alloc files := {}              # path -> {version, text: proc() -> String, changes, seen}
+    alloc held := []               # what is to be said once it is ready
+    alloc ends := []               # when it ended by itself
+    alloc timer := 0
+    alloc settings := {}
+
+    proc init(win, program, root) {
+        self.win := win
+        self.program := program
+        self.root := root
+    }
+    proc works() { return self.talk != none and self.ready }
+
+    proc start() {
+        self.ready := false
+        self.held := []
+        self.asked := {}
+        self.newest := {}
+        try {
+            self.talk := talk.Talk(self.win, [self.program], self.root == "" ? {} : {dir: self.root}, proc(m) { self.take(m) }, proc(code) { self.ended(code) })
+        } except e {
+            self.talk := none
+            self.wrong := errors.told(e)
+            return self.tell_state()
+        }
+        self.wrong := ""
+        self.last += 1
+        self.asked[self.last] := {sort: "", fn: proc(answer) { self.begun() }}
+        alloc roots := self.root == "" ? none : [{uri: rpc.uri_of(self.root), name: self.root}]
+        self.talk.send({jsonrpc: "2.0", id: self.last, method: "initialize", params: {
+            processId: getpid(), clientInfo: {name: "omg-code"}, rootUri: self.root == "" ? none : rpc.uri_of(self.root), workspaceFolders: roots,
+            initializationOptions: self.settings,
+            capabilities: {
+                general: {positionEncodings: ["utf-32"]},
+                textDocument: {
+                    publishDiagnostics: {relatedInformation: true, versionSupport: true, tagSupport: {valueSet: [1, 2]}},
+                    documentSymbol: {hierarchicalDocumentSymbolSupport: true}, hover: {contentFormat: ["markdown"]}
+                }
+            }
+        }})
+        return none
+    }
+    proc begun() {
+        self.ready := true
+        self.say("initialized", {})
+        for p in self.files { self.say_open(p) }
+        alloc rest := self.held
+        self.held := []
+        for m in rest { self.talk.send(m) }
+        return self.tell_state()
+    }
+    proc tell_state() {
+        if self.on_state != none { self.on_state() }
+        return none
+    }
+    # It is gone, and nobody has asked for that.
+    proc ended(code) {
+        alloc said := self.talk == none ? "" : self.talk.complaints
+        self.talk := none
+        self.ready := false
+        alloc was := self.asked
+        self.asked := {}
+        self.newest := {}
+        alloc now := clock_ms()
+        self.ends := [*[t for t in self.ends if now - t < 60000], now]
+        for id in was { was[id].fn(none) }
+        if length(self.ends) >= OFTEN {
+            self.wrong := said == "" ? f"{code}" : last_line(said)
+            return self.tell_state()
+        }
+        return self.start()
+    }
+    # For good; the window goes.
+    proc stop() {
+        if self.talk == none { return none }
+        self.talk.on_end := none
+        if self.ready {
+            self.flush()
+            self.talk.send({jsonrpc: "2.0", id: 0, method: "shutdown", params: none})
+            self.talk.send({jsonrpc: "2.0", method: "exit", params: none})
+        }
+        self.talk.leave()
+        self.talk := none
+        self.ready := false
+        return none
+    }
+
+    # --- messages ---
+
+    proc say(method, params) {
+        alloc m := {jsonrpc: "2.0", method: method, params: params}
+        if self.talk == none { return none }
+        if self.ready { self.talk.send(m) } else { append(self.held, m) }
+        return none
+    }
+    # Ask something. fn gets the answer, or none when there is none. Of
+    # several questions of the same `sort` that are open only the last
+    # one is answered; "" is no sort.
+    proc request(method, params, sort, fn) {
+        if self.talk == none { return fn(none) }
+        self.flush()
+        if sort != "" { self.drop(sort) }
+        self.last += 1
+        self.asked[self.last] := {sort: sort, fn: fn}
+        if sort != "" { self.newest[sort] := self.last }
+        alloc m := {jsonrpc: "2.0", id: self.last, method: method, params: params}
+        if self.ready { self.talk.send(m) } else { append(self.held, m) }
+        return none
+    }
+    # Nobody waits for the answer to that any more.
+    proc drop(sort) {
+        if not has_key(self.newest, sort) { return none }
+        alloc id := self.newest[sort]
+        dict_delete(self.newest, sort)
+        if has_key(self.asked, id) {
+            dict_delete(self.asked, id)
+            self.say("$/cancelRequest", {id: id})
+        }
+        return none
+    }
+    # A question about a file, or with `place` about a place in it.
+    # `method` without what they all begin with.
+    proc ask(method, p, place, more, fn) { return self.ask_last(method, p, place, more, "", fn) }
+    proc ask_last(method, p, place, more, sort, fn) {
+        alloc params := {textDocument: {uri: rpc.uri_of(p)}, **more}
+        if place != none { params.position := position(place) }
+        return self.request("textDocument/" + method, params, sort, fn)
+    }
+
+    proc take(m) {
+        if not has_key(m, "method") {
+            alloc id := has_key(m, "id") ? m.id : none
+            if id == none or not has_key(self.asked, id) { return none }
+            alloc q := self.asked[id]
+            dict_delete(self.asked, id)
+            if q.sort != "" and has_key(self.newest, q.sort) and self.newest[q.sort] == id { dict_delete(self.newest, q.sort) }
+            alloc fn := q.fn
+            if has_key(m, "error") and type_of(m.error) == 6 {
+                return fn({refused: has_key(m.error, "message") ? m.error.message : ""})
+            }
+            return fn(has_key(m, "result") ? m.result : none)
+        }
+        if has_key(m, "id") {
+            # it asks something: there are no settings to hand out but those
+            # that it had at the start
+            alloc answer := none
+            if m.method == "workspace/configuration" { answer := [self.settings for i in m.params.items] }
+            if m.method == "workspace/applyEdit" { answer := {applied: self.on_edit != none and self.on_edit(m.params.edit)} }
+            if self.talk != none { self.talk.send({jsonrpc: "2.0", id: m.id, result: answer}) }
+            return none
+        }
+        if m.method == "textDocument/publishDiagnostics" {
+            alloc p := rpc.path_of(m.params.uri)
+            # about a text that has changed since: there will be others
+            if has_key(self.files, p) and has_key(m.params, "version") and m.params.version != none {
+                if m.params.version != self.files[p].version or length(self.files[p].changes) > 0 { return none }
+            }
+            if self.on_problems != none { self.on_problems(p, m.params.diagnostics) }
+        }
+        return none
+    }
+
+    # --- the files that are open ---
+
+    # `text` returns what is in it now.
+    proc open(p, text) {
+        self.files[p] := {version: 1, text: text, changes: []}
+        if self.ready { self.say_open(p) }
+        return none
+    }
+    proc say_open(p) {
+        alloc f := self.files[p]
+        f.changes := []
+        return self.say("textDocument/didOpen", {textDocument: {uri: rpc.uri_of(p), languageId: "omg", version: f.version, text: f.text()}})
+    }
+    proc close(p) {
+        if not has_key(self.files, p) { return none }
+        dict_delete(self.files, p)
+        if self.ready { self.say("textDocument/didClose", {textDocument: {uri: rpc.uri_of(p)}}) }
+        return none
+    }
+    # `old` lines from `line` on have become this text, which has no
+    # newline at its end.
+    proc change(p, line, old, text) {
+        if not has_key(self.files, p) { return none }
+        alloc f := self.files[p]
+        if length(f.changes) == 0 { f.version += 1 }
+        append(f.changes, {range: {start: {line: line, character: 0}, end: {line: line + old - 1, character: FAR}}, text: text})
+        if self.timer == 0 and self.ready {
+            self.timer := self.win.after(REST, proc() {
+                self.timer := 0
+                self.flush()
+            })
+        }
+        return none
+    }
+    # Which text of each file it knows, or will know: another number is another text.
+    proc versions() { return {p: self.files[p].version for p in self.files} }
+    # Is the text of this file still the one that it had in `versions`?
+    proc is_version(p, versions) { return has_key(self.files, p) and has_key(versions, p) and self.files[p].version == versions[p] }
+    proc flush() {
+        if self.ready == false { return none }
+        for p in self.files {
+            alloc f := self.files[p]
+            if length(f.changes) == 0 { continue }
+            alloc list := f.changes
+            f.changes := []
+            self.say("textDocument/didChange", {textDocument: {uri: rpc.uri_of(p), version: f.version}, contentChanges: list})
+        }
+        return none
+    }
+    proc saved(p) {
+        if not has_key(self.files, p) or self.ready == false { return none }
+        self.flush()
+        return self.say("textDocument/didSave", {textDocument: {uri: rpc.uri_of(p)}})
+    }
+    # Files have come, changed or gone on the disk: [[path, 1, 2 or 3], ...].
+    proc moved_on(list) {
+        if length(list) == 0 or self.ready == false { return none }
+        return self.say("workspace/didChangeWatchedFiles", {changes: [{uri: rpc.uri_of(c[0]), type: c[1]} for c in list]})
+    }
+}
+
+proc position(place) { return {line: place[0], character: place[1]} }
+proc place_of(position) { return [position.line, position.character] }
+proc last_line(text) {
+    alloc out := ""
+    alloc line := ""
+    for c in text + "\n" {
+        if c == "\n" {
+            if line != "" { out := line }
+            line := ""
+        } else { line += c }
+    }
+    return out
+}

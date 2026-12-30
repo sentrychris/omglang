@@ -89,7 +89,7 @@ import "std/str" as str
 
 alloc words := "  alpha, beta, gamma  " |> str.trim |> str.split(", ")
 emit words |> list.reverse |> json.stringify   # ["gamma","beta","alpha"]
-emit list.sort_on(words, length)   # [beta, alpha, gamma]
+emit list.sort_on(words, length)   # ["beta", "alpha", "gamma"]
 ```
 
 A proc passed as an argument (named, or an inline `proc(w) { ... }`) is called like any

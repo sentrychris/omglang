@@ -367,11 +367,11 @@ proc maker(c: Dict): Bool | Dict {
         if up == none { return false }
         if has_key(up.methods, "init") {
             alloc init := up.methods["init"]
-            return {what: "proc", id: 0, name: c.name, params: init.params, least: init.least, count: init.count, result: [DICT, [c], false, false, false]}
+            return {what: "proc", id: 0, name: c.name, params: init.params, names: init.names, least: init.least, count: init.count, result: [DICT, [c], false, false, false]}
         }
         up := up.parent
     }
-    return {what: "proc", id: 0, name: c.name, params: [], least: 0, count: 0, result: [DICT, [c], false, false, false]}
+    return {what: "proc", id: 0, name: c.name, params: [], names: [], least: 0, count: 0, result: [DICT, [c], false, false, false]}
 }
 
 # What is inside of a type is worked out this deep. A type can be inside of itself.
@@ -407,6 +407,7 @@ proc meaning(type: Bool | List): Bool | List {
         kinds := kinds & ALL | DICT
     }
     alloc classes := false
+    alloc known := true
     if length(type[1]) > 0 {
         if kinds & DICT == 0 {
             classes := []
@@ -414,6 +415,7 @@ proc meaning(type: Bool | List): Bool | List {
                 alloc c := expr(node)
                 if c[S] == false or c[S].what != "class" {
                     classes := false
+                    known := false             # as Generator, which no file declares
                     break
                 }
                 append(classes, c[S])
@@ -425,7 +427,7 @@ proc meaning(type: Bool | List): Bool | List {
     # may be a dict of something instead.
     alloc values := length(type[1]) > 0 or type[0] & cc.TY_CALLED != 0 ? false : within(type[3])
     alloc out := [kinds, classes, kinds & LISTS == BYTES ? T_INT : within(type[2]), values, says]
-    if length(named) > 0 { append(out, text) }
+    if length(named) > 0 or known == false { append(out, text) }
     return out
 }
 
@@ -810,6 +812,11 @@ proc builtin_value(name: String): List {
 
 proc call_builtin_named(name: String, args: [List], types: [List], place: List): List {
     if has_key(BUILTINS, name) == false {
+        if name == "_omg_generator" and has_key(operators, "__iter__") == false {
+            # What is only known to be some dict can be a generator from now on (ADR 84).
+            operators["__iter__"] := true
+            changed := true
+        }
         return T_ANY
     }
     alloc known := builtin_type(name)
@@ -855,9 +862,9 @@ proc proc_info(name: String, params: [String], sig: Bool | List): Dict {
     proc make() {
         numbers += 1
         return {
-            what: "proc", id: numbers, name: name, params: [false for p in params],
+            what: "proc", id: numbers, name: name, params: [false for p in params], names: params,
             least: length(params) - length(defaults_of(sig)), count: length(params),
-            result: T_NOTHING, fixed: false, scope: {}
+            result: T_NOTHING, fixed: false, scope: {}, comes_back: false
         }
     }
     alloc info := again(make)
@@ -924,6 +931,12 @@ proc body(info: Dict, names: [String], block: List, sig: Bool | List) {
     if info.fixed == false and always_leaves(block) == false {
         returned(T_NONE)
     }
+    if goes_on(block) {
+        comes_back(info)
+        if info.name != "" and info.fixed and info.result[K] & NONE == 0 and not never_returns(block) {
+            wrong(block, "the result of " + info.name + "() must be " + show(info.result) + ", but it can end without a return", false)
+        }
+    }
     here := outer
     scopes := scopes[0:length(scopes) - 1]
 }
@@ -941,6 +954,52 @@ proc returned(type: List) {
         here.result := now
         changed := true
     }
+}
+
+proc comes_back(info: Dict) {
+    if info.comes_back { return none }
+    info.comes_back := true
+    changed := true
+}
+
+# Can it get past this statement, as far as can be seen without looking at values?
+proc goes_on(stmt: List): Bool {
+    match stmt[0] {
+        case "return", "break", "continue" { return false }
+        case "block" {
+            for part in stmt[1] { if not goes_on(part) { return false } }
+        }
+        case "if" { return stmt[3] == false or goes_on(stmt[2]) or goes_on(stmt[3]) }
+        case "match" {
+            # Without an `else` it is mostly known that there are no other values.
+            if stmt[3] != false and goes_on(stmt[3]) { return true }
+            for arm in stmt[2] { if goes_on(arm[1]) { return true } }
+            return false
+        }
+        case "try" {
+            if stmt[4] != false and not goes_on(stmt[4]) { return false }
+            return goes_on(stmt[1]) or stmt[3] != false and goes_on(stmt[3])
+        }
+        case "loop" { return stmt[1][0] != "bool" or stmt[1][1] == false or has_break(stmt[2]) }
+        case "facts" { return stmt[1][0] != "bool" or stmt[1][1] }
+        case "expr_stmt" {
+            alloc call := stmt[1]
+            if call[0] != "call" { return true }
+            if call[1][0] == "id" and call[1][1] in ["raise", "panic", "exit", "_omg_raise_again"] { return false }
+            if not call[1][0] in ["id", "dot"] { return true }
+            alloc of := expr(call[1])[S]
+            return of == false or of.what != "proc" or (of["comes_back"] ?? true)
+        }
+    }
+    return true
+}
+
+# Is there a `break` in it that ends the loop around it?
+proc has_break(node): Bool {
+    if type_of(node) != 5 or length(node) == 0 { return false }
+    if type_of(node[0]) == 4 and node[0] in ["break", "loop", "for", "func", "anon_func", "class"] { return node[0] == "break" }
+    for part in node { if has_break(part) { return true } }
+    return false
 }
 
 # Does it never get past this statement?
@@ -1184,6 +1243,23 @@ proc below(c: Dict, name: String, all: [Dict]): Bool {
     return true
 }
 
+# Which parameter each argument of a call is for: `by_place` of them have no name, behind them
+# come those for the parameters `given`. A text when that does not work out.
+proc places_of(shown: String, names: [String], least: Int, by_place: Int, given: [String]): String | [Int] {
+    alloc places := [*0..by_place]
+    for name in given {
+        alloc at := 0
+        loop at < length(names) and names[at] != name { at += 1 }
+        if at == length(names) { return shown + " has no parameter '" + name + "'" }
+        if at in places { return shown + " gets two values for '" + name + "'" }
+        append(places, at)
+    }
+    for i in 0..least { if not i in places { return shown + " gets no value for '" + names[i] + "'" } }
+    return places
+}
+
+proc names_given(args: [List]): [String] { return [a[1] for a in args if a[0] == "named"] }
+
 # Call one of `infos`. Something is wrong when it is for all of them.
 proc call_known(infos: Bool | [Dict], args: [List], types: [List], place: List): List {
     alloc result := T_NOTHING
@@ -1201,10 +1277,22 @@ proc call_known(infos: Bool | [Dict], args: [List], types: [List], place: List):
         wrong(place, called(first) + " takes " + count_of(first) + ", not " + length(types), true)
         return result
     }
+    alloc given := names_given(args)
+    alloc places: String | List := []
+    for info in fitting {
+        places := places_of(called(info), info.names, info.least, length(args) - length(given), given)
+        if type_of(places) != 4 { break }
+    }
+    if type_of(places) == 4 {
+        wrong(place, places, true)
+        return result
+    }
     if length(infos) == 1 {
         for i, t in types {
-            if first.params[i] != false {
-                expect(t, first.params[i], "argument " + (i + 1) + " of " + called(first), place, args[i])
+            alloc wants := first.params[places[i]]
+            if wants != false {
+                alloc named := args[i][0] == "named"
+                expect(t, wants, "argument " + (named ? "'" + args[i][1] + "'" : i + 1) + " of " + called(first), place, named ? args[i][2] : args[i])
             }
         }
     }
@@ -1218,6 +1306,7 @@ proc call_written(says: Dict, args: [List], types: [List], place: List): List {
     for a in args {
         if a[0] == "spread" { return result }
     }
+    if cc.cc_has_names(args) { return result }          # the type says nothing about names
     if length(types) < says.least or length(types) > says.count {
         broken_type := true
         wrong(place, called_there(place) + " takes " + count_of(says) + ", not " + length(types), false)
@@ -1250,7 +1339,7 @@ proc new_object(c: Dict, args: [List], types: [List], place: List): List {
     loop up != false and up != none {
         if has_key(up.methods, "init") {
             alloc init := up.methods["init"]
-            alloc shown := {what: "proc", id: 0, name: c.name, params: init.params, least: init.least, count: init.count, result: T_NONE}
+            alloc shown := {what: "proc", id: 0, name: c.name, params: init.params, names: init.names, least: init.least, count: init.count, result: T_NONE}
             call_known([shown], args, types, place)
             return [DICT, [c], false, false, false]
         }
@@ -1451,6 +1540,7 @@ proc expr(node: List): List {
             return operate(node[1], a, b, node)
         }
         case "call" { return call(node) }
+        case "named" { return expr(node[2]) }
         case "dot" { return field(node) }
         case "index" { return item(node) }
         case "fstr" {
@@ -1473,6 +1563,7 @@ proc expr(node: List): List {
         case "dict" {
             alloc plain := plain_dicts
             for pair in node[1] {
+                if type_of(pair[0]) == 5 { expr(pair[0]) }
                 expr(pair[1])
                 if pair[0] == "spread" {
                     plain := false
@@ -1745,6 +1836,7 @@ proc statement(stmt: List) {
         case "return" {
             alloc t := expr(stmt[1])
             if here != false {
+                comes_back(here)
                 if here.fixed {
                     expect(t, here.result, "the result of " + called(here), stmt, stmt[1])
                 } else {

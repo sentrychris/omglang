@@ -663,6 +663,15 @@ function omg_float_text(v) {
     return v.toExponential().replace(/e([+-])(\d)$/, 'e$10$2');
 }
 
+// What a List or Dict holds, as it is written in a program (ADR 103).
+const OMG_ESCAPED = { '"': '\\"', '\\': '\\\\', '\n': '\\n', '\t': '\\t', '\r': '\\r' };
+function omg_quoted(s) {
+    return '"' + s.replace(/["\\\x00-\x1f\x7f]/g, (c) => OMG_ESCAPED[c] || '\\x' + c.charCodeAt(0).toString(16).padStart(2, '0')) + '"';
+}
+function omg_inside(v, seen) {
+    return v === null ? 'none' : typeof v === 'string' ? omg_quoted(v) : omg_to_string(v, seen);
+}
+
 // Mirrors omg_rt.h's omg_value_to_cstr / omg_print_value. Used by
 // `emit` and by string concatenation when one side is non-string.
 function omg_to_string(v, seen) {
@@ -678,7 +687,7 @@ function omg_to_string(v, seen) {
         if (seen === undefined) seen = new Set();
         if (seen.has(v)) return '[...]';
         seen.add(v);
-        const out = '[' + v.map((x) => omg_to_string(x, seen)).join(', ') + ']';
+        const out = '[' + v.map((x) => omg_inside(x, seen)).join(', ') + ']';
         seen.delete(v);
         return out;
     }
@@ -693,7 +702,7 @@ function omg_to_string(v, seen) {
         if (seen.has(v)) return before + '{...}';
         seen.add(v);
         const parts = [];
-        for (const [k, val] of v) if (!named || k !== '__class__') parts.push(k + ': ' + omg_to_string(val, seen));
+        for (const [k, val] of v) if (!named || k !== '__class__') parts.push((/^[A-Za-z_][A-Za-z0-9_]*$/.test(k) ? k : omg_quoted(k)) + ': ' + omg_inside(val, seen));
         seen.delete(v);
         return before + '{' + parts.join(', ') + '}';
     }
@@ -1406,10 +1415,10 @@ function omg_attr(base, name) {
 // there is `__static_types__`. __omg_gives of a class is the first of them. __omg_frozen of a
 // dict is `true`, or the one that whatever is stored into it has to fit.
 
-// Is `up` the class c, or one below it?
+// Is `up` the class c, or one below it? The class itself counts, not a copy of it.
 function _omg_is_below(up, c) {
     for (let steps = 0; up instanceof Map && steps < 100000; up = up.get('__parent__'), steps++) {
-        if (up === c || up.has('__id__') && up.get('__id__') === c.get('__id__')) return true;
+        if (up === c) return true;
     }
     return false;
 }
@@ -1496,7 +1505,7 @@ function _omg_marks(d, name, v) {
         if (tests !== undefined) {
             // A class that is an object of such a class as well.
             const both = new Map(tests);
-            for (const [k, more] of own) both.set(k, both.has(k) ? both.get(k).concat(more) : more);
+            for (const [k, more] of own) if (Array.isArray(more)) both.set(k, Array.isArray(both.get(k)) ? both.get(k).concat(more) : more);
             tests = both;
         } else tests = own;
     }
@@ -3419,10 +3428,45 @@ function omg_arity_error(f, got) {
 // the one that takes most arguments first, and `itself` says whether they
 // get the value as their first argument.
 function omg_call_shorter(f, args) {
+    if (f.fn === null) omg_panic('TypeError', 'a coroutine is not called: co_run() goes on with it');
     const all = f.fn.shorter;
     const missing = f.count - args.length;
     if (missing < 1 || !all || missing > all.length) omg_arity_error(f, args.length);
     return all.itself ? all[missing - 1](f.method === null ? f : f.method, ...args) : all[missing - 1](...args);
+}
+
+// Calls with names (docs/adr/0086). `said` is the number of the arguments, and above its 16
+// lowest bits the number of the names that the last ones have. A proc that can take them has a version
+// for that number.
+const omg_call_names = new Map();
+
+function omg_named_version(f, said) {
+    const all = f.fn.named;
+    const fn = all ? all.get(said) : undefined;
+    if (fn !== undefined) return fn;
+    // The compiler says the same about a proc that it knows.
+    const params = f.fn.params, names = omg_call_names.get(said >> 16), by_place = (said & 65535) - names.length;
+    const least = f.count - (f.fn.shorter ? f.fn.shorter.length : 0);
+    const panic = (text) => omg_panic('TypeError', "'" + f.name + "' " + text);
+    for (const name of names) {
+        const at = params.indexOf(name);
+        if (at < f.hidden) panic("has no parameter '" + name + "'");
+        if (at < by_place) panic("gets two values for '" + name + "', the first one by its place");
+    }
+    if (by_place > params.length) panic('gets more arguments than it has parameters');
+    for (let i = by_place; i < least; i++) if (!names.includes(params[i])) panic("gets no value for '" + params[i] + "'");
+    panic('takes its arguments by their place');
+}
+
+function omg_named(said, f, ...args) {
+    f = omg_callable(f);
+    if (f.method !== null) { args.unshift(f.self); said++; }
+    const fn = omg_named_version(f, said);
+    return f.fn.named.itself ? fn(f.method === null ? f : f.method, ...args) : fn(...args);
+}
+function omg_method_named(said, base, name, ...args) {
+    const m = omg_find_method(base, name);
+    return m !== null ? omg_named(said + 1, m, base, ...args) : omg_named(said, omg_attr(base, name), ...args);
 }
 
 // The OmgProc that a value stands for when it is called.
@@ -3615,6 +3659,20 @@ function omg_go_method0(base, name) {
 function omg_go_method1(base, name, a) {
     const m = omg_find_method(base, name);
     return m !== null ? omg_go2(m, base, a) : omg_go1(omg_attr(base, name), a);
+}
+
+function omg_go_named(said, f, ...args) {
+    f = omg_callable(f);
+    if (f.method !== null) { args.unshift(f.self); said++; }
+    const fn = omg_named_version(f, said);
+    if (f.fn.named.itself) args.unshift(f.method === null ? f : f.method);
+    const out = fn.waits ? fn.waits(...args) : fn(...args);
+    omg_is_gen = fn.waits !== undefined;
+    return out;
+}
+function omg_go_method_named(said, base, name, ...args) {
+    const m = omg_find_method(base, name);
+    return m !== null ? omg_go_named(said + 1, m, base, ...args) : omg_go_named(said, omg_attr(base, name), ...args);
 }
 
 // co_make(proc) and co_make(proc, owner)

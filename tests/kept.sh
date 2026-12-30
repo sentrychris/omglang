@@ -12,6 +12,15 @@ cd "$REPO_ROOT"
 CONF_DIR="$TMPDIR_TEST"
 source tests/conformance/check.sh
 
+# Since decision 103 a text inside a list or a dict is shown in quotes, and `none` as a word.
+# Nearly every program shows one somewhere. So those of a version from before it, which say so in
+# their list (`*: ...`), are compared without quotes, backslashes and `none` where they
+# differ, and only what differs then too needs a line.
+KEPT_PLAIN=""
+conf_norm() {
+    if [ -n "$KEPT_PLAIN" ]; then LC_ALL=C sed 's/none//g' | tr -d '\r"\\'; else tr -d '\r'; fi
+}
+
 conf_run() {
     (cd "$KEPT" && "$OMG_NATIVE" "$2") >"$CONF_DIR/out" 2>"$CONF_DIR/err"
     CONF_RC=$?
@@ -19,11 +28,18 @@ conf_run() {
 
 # One program: the same as before, or in the list with its reason.
 kept_program() {
-    local f="$1" name result why
+    local f="$1" name result why shown=""
     CONF_DIR="$TMPDIR_TEST"
     name=${f#tests/conformance/}; name=${name%.omg}
     # Counted here and not by the program's own checks.
     result=$(cd "$KEPT" && conformance_program kept "$KEPT_VERSION" "$f" 2>&1)
+    if grep -q '^\*: ' "$REPO_ROOT/tests/kept/$KEPT_VERSION.txt"; then
+        case "$result" in *FAIL*|*✗*)
+            KEPT_PLAIN=1
+            result=$(cd "$KEPT" && conformance_program kept "$KEPT_VERSION" "$f" 2>&1)
+            shown=", but for quotes around texts in lists" ;;
+        esac
+    fi
     why=$(sed -n "s|^$name: ||p" "$REPO_ROOT/tests/kept/$KEPT_VERSION.txt")
     case "$result" in
         *FAIL*|*✗*)
@@ -36,7 +52,7 @@ kept_program() {
             if [ -n "$why" ]; then
                 fail "$name is in tests/kept/$KEPT_VERSION.txt and still does what it did" "take the line out"
             else
-                pass "$name of $KEPT_VERSION"
+                pass "$name of $KEPT_VERSION$shown"
             fi ;;
     esac
 }

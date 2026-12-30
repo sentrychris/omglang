@@ -1,0 +1,147 @@
+;;;omg
+
+# tools/os/foreign/hfs_log.omg
+#
+# The journal of HFS+. A Mac writes there what it is going to change in its trees, and only later changes it in its place.
+# After a crash the newest of these changes are only here. Nothing is written: it is only found out what is newer than
+# on the disk.
+#
+# The journal is a ring behind a first sector that says where the oldest and the newest changes in it are. A list of blocks comes
+# before their contents, with a sum. The first sector is not written each time, so that there can be more behind
+# the newest changes that it knows. Lists have numbers, and each block a sum, so that these are only
+# believed when they are whole.
+#
+# The Mac writes all that in the order of its processor, unlike everything else on such a disk.
+#
+# What the numbers mean: Apple's Technical Note 1150, "HFS Plus Volume Format", and there "Journal".
+
+import "disk.omg" as disk
+
+alloc be32 := disk.be32
+
+alloc MAGIC := 0x4A4E_4C78              # "JNLx"
+alloc ORDER := 0x1234_5678
+alloc INSIDE := 1                       # the journal is on this disk
+alloc IS_NEW := 4                       # and was never used
+alloc LARGEST := 1 << 30
+alloc HAS_SUMS := 1
+alloc NOWHERE := 0xFFFF_FFFF
+alloc SECTOR := 512
+
+# What is newer: from which place in the journal each sector has to be taken.
+class Newer {
+    proc init(d) {
+        self.d := d
+        self.count := 0
+        self.is_lost := false           # the journal cannot be used
+        self.places := {}
+        self.low := d.size
+        self.high := 0
+    }
+
+    proc put(at, from, n) {
+        if at < self.low { self.low := at }
+        if at + n > self.high { self.high := at + n }
+        for i in 0..n // SECTOR { self.places[at // SECTOR + i] := from + i * SECTOR }
+        self.count := length(self.places)
+        return none
+    }
+
+    # `n` bytes at `at` as they should be.
+    proc over(at, n) {
+        alloc b := self.d.read(at, n)
+        if at >= self.high or at + n <= self.low { return b }
+        alloc own := false
+        for nr in at // SECTOR..(at + n + SECTOR - 1) // SECTOR {
+            if not (nr in self.places) { continue }
+            alloc new := self.d.read(self.places[nr], SECTOR)
+            alloc start := nr * SECTOR
+            alloc low := at > start ? at : start
+            alloc high := at + n < start + SECTOR ? at + n : start + SECTOR
+            # What was read can be a part of what the disk remembers.
+            if not own { b := b[0:] }
+            own := true
+            bytes_copy(new, low - start, b, low - at, high - low)
+        }
+        return b
+    }
+}
+
+# As Apple's note has it, for n bytes with a hole of four that count as zeros.
+proc _sum(b, at, n, hole) {
+    alloc sum := 0
+    for i in 0..n { sum := ((sum << 8) ^ (sum + (i >= hole and i < hole + 4 ? 0 : b[at + i]))) & 0xFFFF_FFFF }
+    return sum ^ 0xFFFF_FFFF
+}
+
+# What is newer on the volume that begins at byte `begins` of the disk. Where its journal is, is at byte `at`.
+proc replay(d, begins, at) {
+    alloc out := Newer(d)
+    alloc lost := proc() {
+        out.is_lost := true
+        return out
+    }
+    alloc b := d.read(at, 512)
+    alloc flags := be32(b, 0)
+    if flags & IS_NEW != 0 { return out }
+    alloc [from, size] := [(be32(b, 36) << 32) | be32(b, 40), (be32(b, 44) << 32) | be32(b, 48)]
+    if flags & INSIDE == 0 or from < 0 or size < 4096 or size > LARGEST or begins + from > d.size - size { return lost() }
+    from += begins
+    b := d.read(from, 512)
+    alloc swapped := disk.u32(b, 0) == MAGIC
+    alloc u16 := swapped ? disk.u16 : disk.be16
+    alloc u32 := swapped ? disk.u32 : be32
+    alloc u64 := proc(b, at) { return swapped ? u32(b, at) | (u32(b, at + 4) << 32) : (u32(b, at) << 32) | u32(b, at + 4) }
+    if u32(b, 0) != MAGIC or u32(b, 4) != ORDER { return lost() }
+    alloc [start, end, head, sector] := [u64(b, 8), u64(b, 16), u32(b, 32), u32(b, 40)]
+    if u64(b, 24) != size or u32(b, 36) != _sum(b, 0, 44, 36) { return lost() }
+    if sector < SECTOR or sector % SECTOR != 0 or head < 64 or head % SECTOR != 0 or head > 1_048_576 or start < sector or start > size or end < sector or end > size { return lost() }
+    if begins != 0 { return start == end ? out : lost() }
+
+    # Places in the ring, which begins behind the first sector
+    alloc room := size - sector
+    alloc on := proc(place, n) { return (place - sector + n) % room + sector }
+    alloc read := proc(place, n) { return place + n <= size ? d.read(from + place, n) : d.read(from + place, size - place) + d.read(from + sector, n - (size - place)) }
+
+    start := on(start, 0)
+    end := on(end, 0)
+    alloc known := (end - start + room) % room      # how much of it the first sector knows of
+    alloc done := 0
+    alloc last := -1
+    loop done + head <= room {
+        alloc place := on(start, done)
+        alloc list := read(place, head)
+        alloc [many, used, marks, number] := [u16(list, 2), u32(list, 4), u32(list, 12), u32(list, 28)]
+        alloc is_right := u32(list, 8) == _sum(list, 0, 32, 8) and many >= 1 and 16 + 16 * many <= head and used >= head and used <= room - done
+        alloc blocks := []
+        alloc next := head
+        if is_right {
+            for i in 1..many {
+                alloc [nr, n, sum] := [u64(list, 16 + 16 * i), u32(list, 24 + 16 * i), u32(list, 28 + 16 * i)]
+                if n == 0 or n % SECTOR != 0 or next + n > used { is_right := false }
+                if not is_right { break }
+                append(blocks, [nr, n, next, sum])
+                next += n
+            }
+        }
+        if done >= known {
+            # More than the first sector knows of: only if there is no doubt.
+            if not is_right or last < 0 or marks & HAS_SUMS == 0 or number != last + 1 or u32(list, 0) == 0 { break }
+        } elif not is_right { return lost() }
+        if marks & HAS_SUMS != 0 {
+            for [_, n, skip, sum] in blocks { if _sum(read(on(place, skip), n), 0, n, n) != sum { is_right := false } }
+            if not is_right {
+                if done >= known { break }
+                return lost()
+            }
+        }
+        for [nr, n, skip, _] in blocks {
+            if nr < 0 { continue }
+            if nr > d.size // sector or nr * sector + n > d.size { return lost() }
+            for i in 0..n // SECTOR { out.put(nr * sector + i * SECTOR, from + on(place, skip + i * SECTOR), SECTOR) }
+        }
+        last := number
+        done += used
+    }
+    return out
+}

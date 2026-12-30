@@ -1,4 +1,4 @@
-<!-- Translated from English page d597b93e. -->
+<!-- Translated from English page 04d210e5. -->
 
 # Documenten
 
@@ -52,6 +52,19 @@ notitie om haar te kiezen, en druk op `Enter` om haar te lezen of op `Delete` om
 Een lijst van alle notities staat aan de zijkant. Ze blijven in het document als u het opslaat, zodat
 anderen ze ook zien.
 
+## Gescande pagina’s
+
+Een gescande pagina is een afbeelding. Het venster leest de woorden erin, even nadat u bij de
+pagina bent gekomen. Dan kunt u ze selecteren en kopiëren, en de schermlezer spreekt ze uit. Als
+u iets zoekt, worden alle pagina’s gelezen, wat een of twee seconden per pagina duurt.
+
+‘Gescande pagina’s doorzoekbaar maken’ in het menu ‘Pagina’s’ schrijft deze woorden in het
+document, waar niemand ze ziet, zodat andere programma’s ze ook vinden. Sla het op om ze te
+bewaren.
+
+Drukwerk wordt gelezen, handschrift niet. In slechte kopieën zitten fouten: vergelijk namen en
+getallen met de afbeelding.
+
 ## Pagina’s
 
 `F9` toont kleine afbeeldingen van alle pagina’s, en in het menu ‘Pagina’s’ staat wat u ermee kunt doen.
@@ -101,6 +114,8 @@ Het verandert niet wat er op de pagina’s staat. Sleutels op kaarten kunnen nie
 ondertekenen.
 
 In een terminal schrijft [pdftotext](../commands/pdftotext.md) de tekst van een document, zegt
-[pdfinfo](../commands/pdfinfo.md) wat erover bekend is, en maakt [pdftoppm](../commands/pdftoppm.md)
-afbeeldingen van zijn pagina’s. [pdfunite](../commands/pdfunite.md) voegt documenten samen, en
-[pdfseparate](../commands/pdfseparate.md) haalt er een uit elkaar.
+[pdfinfo](../commands/pdfinfo.md) wat erover bekend is, en maakt
+[pdftoppm](../commands/pdftoppm.md) afbeeldingen van zijn pagina’s.
+[pdfunite](../commands/pdfunite.md) voegt documenten samen, en
+[pdfseparate](../commands/pdfseparate.md) haalt er een uit elkaar. [ocr](../commands/ocr.md)
+leest gescande pagina’s.

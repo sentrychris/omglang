@@ -247,6 +247,7 @@ alloc A_CLASS := 3
 alloc A_PROC := 4
 alloc A_MODULE := 5
 alloc OUTSIDE := 6
+alloc A_GENERATOR := 7           # what a proc with a `yield` gives
 
 alloc what: [Int] := []
 alloc kind_of: [Int] := []
@@ -258,7 +259,7 @@ alloc named: [{Int}] := []       # key or field -> cell
 alloc places: [[Int]] := []      # the first items of a list that is written out
 alloc added: [Int] := []         # what `append` put behind them
 alloc mixed: [Bool] := []        # did items change their places?
-alloc about: List := []          # the class of an object or class, the unit of a proc
+alloc about: List := []          # the class of an object or class, the unit of a proc or of a generator's block
 alloc other_class: [Bool] := []  # was a class stored into it?
 alloc any_other_class := false   # and into something that is not known?
 alloc new_classes := 0           # a cell for those who have to know
@@ -579,7 +580,8 @@ alloc units: [Dict] := []
 proc new_unit(name: String, outer: Int, file): Int {
     append(units, {
         name: name, file: file, outer: outer, body: false, params: [], names: [], least: 0, defaults: [],
-        left_out: [], result: cell(), want: false, me: -1, in_class: false, thing: -1, reached: false, outside: false, fields: false
+        left_out: [], result: cell(), want: false, me: -1, in_class: false, thing: -1, reached: false, outside: false, fields: false,
+        gives: -1       # of the block of a generator: a list with all that it yields
     })
     append(is_waiting, false)
     return length(units) - 1
@@ -609,6 +611,7 @@ proc called_from_outside(u: Int) {
 
 alloc trouble := ""     # why the last call cannot work
 alloc why_type := 0      # and of what type the value is that does not fit
+alloc names_given := []  # the names that the last arguments of the call have
 
 # Call a proc of the program with these types. 0 when it cannot work, or
 # never comes back.
@@ -621,22 +624,31 @@ proc call_unit(u: Int, args: [Int], spread: Bool, name: String): Int {
         trouble := name + " takes " + range + count + " argument" + (count == 1 and it.least == 1 ? "" : "s") + ", not " + n
         return 0
     }
+    alloc places: String | List := [*0..n]
+    if length(names_given) > 0 {
+        places := types.places_of(name, it.names, it.least, n - length(names_given), names_given)
+        if type_of(places) == 4 {
+            trouble := places
+            return 0
+        }
+    }
     alloc given := []
     for i, t in args {
         if i >= count { break }
-        alloc p := it.params[i]
+        alloc p := it.params[places[i]]
         alloc fits := c_want[p] == false ? t : fitting(t, c_want[p])
         if fits == 0 {
-            trouble := "argument " + (i + 1) + " of " + name + " must be " + c_want[p][4] + ", not " + show(t)
+            alloc named := i - n + length(names_given)
+            trouble := "argument " + (named >= 0 ? "'" + names_given[named] + "'" : i + 1) + " of " + name + " must be " + c_want[p][4] + ", not " + show(t)
             why_type := t
             return 0
         }
         append(given, fits)
     }
-    for i, t in given { put(it.params[i], t) }
+    for i, t in given { put(it.params[places[i]], t) }
     if spread { for p in it.params { put(p, loose) } }
     for i in it.least..count {
-        if (i >= n or spread) and not it.left_out[i - it.least] {
+        if (spread or not i in places) and not it.left_out[i - it.least] {
             it.left_out[i - it.least] := true
             if it.reached { wake(u) }
         }
@@ -728,6 +740,8 @@ proc show(t: Int): String {
             for x in things[t] {
                 if what[x] == AN_OBJECT or what[x] == A_CLASS {
                     append(parts, (what[x] == A_CLASS ? "the class " : "") + about[x].name)
+                } elif what[x] == A_GENERATOR {
+                    append(parts, "Generator")
                 } elif kind_of[x] == DICT {
                     plain := true
                 }
@@ -853,15 +867,17 @@ proc convert(node: List): List {
             return ["bin", source, node[1], convert(node[2]), convert(node[3]), -1]
         }
         case "call" {
-            alloc args := [convert(a[0] == "spread" ? a[1] : a) for a in node[2]]
+            if node[1][0] == "id" and node[1][1] == "_omg_generator" { return convert_generator(node) }
+            alloc args := [convert(a[0] == "spread" ? a[1] : a[0] == "named" ? a[2] : a) for a in node[2]]
             alloc spread := length([a for a in node[2] if a[0] == "spread"]) > 0
             if node[1][0] == "id" {
                 alloc name := node[1][1]
+                if name == "_omg_yield" { return ["yield", source, args[0]] }
                 if is_builtin(name) { return ["builtin", source, name, args, spread, -1] }
                 if name == "raise" or name == "panic" or name == "_omg_raise_again" { return ["raise", source, args] }
                 if name == "_omg_traceback_of" { return ["builtin", source, "traceback", [], false, -1] }
             }
-            return ["call", source, node[1][0] == "id" ? callee(node[1]) : convert(node[1]), args, spread]
+            return ["call", source, node[1][0] == "id" ? callee(node[1]) : convert(node[1]), args, spread, types.names_given(node[2])]
         }
         case "dot" {
             alloc base := convert(node[1])
@@ -884,8 +900,8 @@ proc convert(node: List): List {
             return ["list", source, [convert(p[0] == "spread" ? p[1] : p) for p in node[1]], spread, -1]
         }
         case "dict" {
-            for p in node[1] { if length(p) != 3 { known_names[p[0]] := true } }
-            return ["dict", source, [[length(p) == 3 ? none : p[0], convert(p[1])] for p in node[1]], -1]
+            for p in node[1] { if length(p) != 3 and type_of(p[0]) == 4 { known_names[p[0]] := true } }
+            return ["dict", source, [[length(p) == 3 ? none : type_of(p[0]) == 5 ? convert(p[0]) : p[0], convert(p[1])] for p in node[1]], -1]
         }
         case "slice", "slice_step" {
             return ["slice", source, convert(node[1]), [convert(p) for p in node[2:-1] if p != false], -1]
@@ -903,7 +919,7 @@ proc convert(node: List): List {
         case "list_comp" { return convert_comprehension(node[2], node[3], node[4], node[5], [node[1]], cc.types_in(node, 6), source) }
         case "dict_comp" { return convert_comprehension(node[3], node[4], node[5], node[6], [node[1], node[2]], cc.types_in(node, 7), source) }
         case "anon_func" { return ["proc", source, convert_proc("", node[1], node[2], types.sig_at(node, 4))] }
-        case "super_call" { return ["super", source, node[1], convert_all(node[2]), class_now, self_cell] }
+        case "super_call" { return ["super", source, node[1], convert_all(cc.cc_plain_args(node[2])), class_now, self_cell, types.names_given(node[2])] }
     }
     return ["const", source, ANY, none]
 }
@@ -947,6 +963,7 @@ proc convert_proc(name: String, params: [String], block: List, sig: Bool | List)
     if sig != false and sig[1] != false { it.want := convert_type(sig[1]) }
     alloc values := types.defaults_of(sig)
     it.least := length(params) - length(values)
+    it.names := params
     # A default value sees the parameters before its own.
     for i, p in params {
         if i >= it.least {
@@ -966,6 +983,30 @@ proc convert_proc(name: String, params: [String], block: List, sig: Bool | List)
     in_unit := outer
     assigning := loops
     return u
+}
+
+# The parser has made a proc of the block with the `yield`, see yields_from() in compiler.omg.
+# `next` and `close` are procs with a body that no program can write.
+proc convert_generator(node: List): List {
+    alloc [work, called] := node[2]
+    alloc u := convert_proc(called[1], [], work[2], false)
+    units[u].gives := thing(A_LIST, LIST, none)
+    alloc g := thing(A_GENERATOR, DICT, u)
+    alloc otherwise := cell()
+    c_name[otherwise] := "otherwise"
+    c_stores[otherwise] := 1
+    for name in ["next", "close"] {
+        alloc m := new_unit("Generator." + name, in_unit, file)
+        if name == "next" {
+            units[m].params := [otherwise]
+            units[m].names := ["otherwise"]
+            units[m].defaults := [["const", node, T_NONE, none]]
+            units[m].left_out := [false]
+        }
+        units[m].body := ["return", node, ["go_on", node, u, name == "next" ? otherwise : -1]]
+        put_key(g, name, of_thing(proc_thing(m)))
+    }
+    return ["const", node, of_thing(g), none]
 }
 
 proc write_types(block: List, scope: Dict) {
@@ -1800,6 +1841,16 @@ proc read(node: List, exact: Bool): Int {
             return 0
         }
         case "super" { return super_call(node) }
+        case "yield" {
+            alloc t := value(node[2])
+            if t != 0 { put_anywhere(units[here].gives, t) }
+            called_something()
+            return t == 0 ? 0 : T_NONE
+        }
+        case "go_on" {
+            reach(node[2])
+            return node[3] < 0 ? T_NONE : join(get(node[3]), all_of(units[node[2]].gives))
+        }
     }
     return ANY
 }
@@ -1835,8 +1886,15 @@ proc dict_of(node: List): Int {
     alloc x := made(node, A_DICT, DICT)
     alloc r := of_thing(x)
     for pair in node[2] {
+        alloc at := type_of(pair[0]) == 5 ? value(pair[0]) : T_STRING          # a key that is worked out
+        if at == 0 { return 0 }
         alloc t := value(pair[1])
         if t == 0 { return 0 }
+        if type_of(pair[0]) == 5 {
+            become_text(at)
+            put_under(x, at, t)
+            continue
+        }
         if pair[0] != none {
             put_key(x, pair[0], t)
             continue
@@ -2286,17 +2344,30 @@ proc become_text(t: Int) {
     }
 }
 
-# What `for` goes through: for an object what its `__iter__` gives.
+# What `for` goes through: for an object what its `__iter__` gives, for a generator what
+# it yields.
 proc gone_through(t: Int): Int {
+    t := yielded(t)
     if not has_key(operators, "__iter__") { return t }
     for round in 0..8 {
         alloc own := askable(t, "__iter__")
         if own[2] { return ANY }
         if own[0] == 0 { return t }
-        t := join(own[1], ask(own[0], "__iter__", [], none))
+        t := yielded(join(own[1], ask(own[0], "__iter__", [], none)))
         if t == 0 { return 0 }
     }
     return ANY
+}
+
+proc yielded(t: Int): Int {
+    if kinds[t] & DICT == 0 or length([x for x in things[t] if what[x] == A_GENERATOR]) == 0 { return t }
+    alloc r := 0
+    for x in things[t] {
+        if what[x] == A_GENERATOR { reach(about[x]) }
+        r := join(r, of_thing(what[x] == A_GENERATOR ? units[about[x]].gives : x))
+    }
+    alloc rest := kinds[t] & (ALL - DICT)
+    return rest == 0 ? r : join(r, keep(t, rest))
 }
 
 # --- Calls ------------------------------------------------------------------------
@@ -2309,7 +2380,9 @@ proc call(node: List): Int {
     alloc name := called(node[2])
     trouble := ""
     why_type := 0
+    names_given := node[5]
     alloc r := call_type(callee, args, node[4], name, 0)
+    names_given := []
     if r == 0 and trouble != "" and trouble != "-" {
         if why_type == 0 { wrong(node[1], trouble) } else { not_right(node[1], why_type, trouble) }
         r := failed()
@@ -2417,7 +2490,9 @@ proc super_call(node: List): Int {
         }
         known := true
         put(units[u].me, own)
+        names_given := node[6]
         r := join(r, call_unit(u, args, false, "super." + node[2] + "()"))
+        names_given := []
     }
     if c.unknown_above {
         r := ANY

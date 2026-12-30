@@ -1,0 +1,166 @@
+# tools/os/kernel/attrs.omg
+#
+# Extended attributes (raw-mode x86-64): getxattr, setxattr, listxattr and removexattr. A
+# program can keep small things with a file that way, for example where it came from. The
+# beginning of the name says whose they are:
+#
+#   user.       who may read or write the file. Only files and directories have them
+#   trusted.    root, and nobody else hears that they are there
+#   security.   for all to read and for root to write. Nothing here acts on them: a program
+#               does not get rights from security.capability, as on a disk of Linux that is
+#               mounted with nosuid
+#
+# There are no access control lists: system.posix_acl_access is not there (EOPNOTSUPP).
+#
+# How a filesystem keeps them is its own (Kind.attrs in kinds.omg, where the layout Attr is
+# too): fsattrs.omg for OMGFS, on disks and in memory. FAT and exFAT have none.
+
+alloc ATTR_VALUE_MOST  := 65536           # what Linux takes at most
+
+# Where the file is, as the numbers of the calls follow each other: a path, a path that may end
+# with a link, which is meant itself, or a descriptor.
+alloc ATTR_AT_PATH     := 0
+alloc ATTR_AT_LINK     := 1
+alloc ATTR_AT_FD       := 2
+
+proc sys_attr(p, what, by, where, uname, uvalue, n, how) {
+    alloc a := Attr(kcalloc(__sizeof(Attr)))
+    if a == 0 {
+        return 0 - ENOMEM
+    }
+    a.what := what
+    a.how := how & 0xFFFFFFFF
+    a.all := user_can(p, CAP_SYS_ADMIN)
+    a.n := n
+    a.bad := attr_take(p, a, uname, uvalue)
+    alloc r := 0
+    if by == ATTR_AT_FD {
+        r := attr_by_fd(p, a, where)
+    } else {
+        r := path_get_as(p, where, by == ATTR_AT_PATH)
+        if r >= 0 { r := attr_by_path(p, a, r, by == ATTR_AT_PATH) }
+    }
+    if r > 0 and a.n != 0 and what <= ATTR_LIST {
+        if copy_to_user(__peek64(p + P_AS), uvalue, a.at, r) == 0 { r := 0 - EFAULT }
+    }
+    kfree(a.at)
+    kfree(a)
+    return r
+}
+
+# What the program gives. Returns 0 or an error.
+proc attr_take(p, a, uname, uvalue) {
+    a := Attr(a)
+    alloc space := __peek64(p + P_AS)
+    if a.what == ATTR_SET and (a.how & ~(ATTR_CREATE | ATTR_REPLACE)) != 0 { return 0 - EINVAL }
+    if a.what != ATTR_LIST {
+        a.len := copy_cstr_from_user(space, a.name, uname, 256)
+        if a.len == -1 { return 0 - EFAULT }
+        if a.len <= 0 { return 0 - ERANGE }
+    }
+    if a.what == ATTR_REMOVE { return 0 }
+    if __ult(ATTR_VALUE_MOST, a.n) {
+        if a.what == ATTR_SET { return 0 - E2BIG }
+        a.n := ATTR_VALUE_MOST
+    }
+    if a.n != 0 {
+        a.at := kmalloc(a.n)
+        if a.at == 0 { return 0 - ENOMEM }
+        if a.what == ATTR_SET and copy_from_user(space, a.at, uvalue, a.n) == 0 { return 0 - EFAULT }
+    }
+    return 0
+}
+
+proc attr_by_path(p, a, path, last) {
+    if list_find(path) != 0 { return attr_none(p, a, S_IFDIR) }
+    alloc dev := dev_find(path)
+    if dev > 0 { return attr_none(p, a, dev_mode(dev)) }
+    if dev < 0 { return dev }
+    alloc r := 0 - ENOENT
+    if cstr_starts_omg(path, "/proc/") == 0 {
+        fs_enter()
+        r := fs_find_as(__peek64(p + P_CWD), path, last)
+        if r >= 0 { r := attr_of_node(p, a, r) }
+        fs_leave()
+    }
+    if r == 0 - ENOENT {
+        alloc mode := text_mode(path)
+        if mode < 0 { return mode }
+        return attr_none(p, a, mode)
+    }
+    return r
+}
+
+proc attr_by_fd(p, a, fd) {
+    alloc d := fd_ptr(p, fd)
+    if d == 0 { return 0 - EBADF }
+    alloc kind := __peek64(d + FD_KIND)
+    if kind != FD_DIR and fd_object(d) == 0 { return attr_none(p, a, fd_is_pipe(kind) ? 0x1000 : 0x2000) }
+    fs_enter()
+    alloc r := fd_node(d)
+    r := r >= 0 ? attr_of_node(p, a, r) : attr_none(p, a, S_IFREG)
+    fs_leave()
+    return r
+}
+
+# What has no attributes and cannot have any says it in the same words as on Linux.
+proc attr_none(p, a, mode) {
+    a := Attr(a)
+    if a.what == ATTR_LIST { return a.bad }
+    alloc r := attr_allowed(p, a, mode, -1)
+    return r != 0 ? r : 0 - EOPNOTSUPP
+}
+
+# With the lock of the filesystem.
+proc attr_of_node(p, a, node) {
+    a := Attr(a)
+    alloc v := fs_vol_of(node)
+    alloc idx := node & NODE_MASK
+    if v == 0 { return 0 - EIO }
+    if a.what >= ATTR_SET and __peek64(v + V_READONLY) != 0 { return 0 - EROFS }
+    alloc k := Kind(kind_of(v))
+    alloc mode := fs_mode(node)
+    if fs_is_dir(node) != 0 { mode := mode | MODE_DIR }
+    if (mode & MODE_TYPE) == 0 { mode := mode | (fs_node_kind(node) == ENT_LINK ? 0xA000 : MODE_FILE) }
+    if k.attrs == 0 { return attr_none(p, a, mode) }
+    alloc r := a.what == ATTR_LIST ? a.bad : attr_allowed(p, a, mode, node)
+    if r != 0 { return r }
+    r := __icall3(k.attrs, v, idx, a)
+    if r == 0 and a.what >= ATTR_SET { notify_file(node, NEWS_ATTRIB) }
+    return r
+}
+
+# Whether the program may do that with an attribute of this name, and whether there can be
+# one: 0 or an error. `node` is below 0 for what is in no filesystem.
+proc attr_allowed(p, a, mode, node) {
+    a := Attr(a)
+    if a.bad != 0 { return a.bad }
+    alloc writes := a.what >= ATTR_SET
+    alloc name := a.name
+    alloc known := 1
+    if attr_is_secret(name, a.len) {
+        if a.all == 0 { return writes ? 0 - EPERM : 0 - ENODATA }
+        if a.len == 8 { return 0 - EINVAL }
+        return 0
+    }
+    if cstr_starts_omg(name, "security.") {
+        alloc right := cstr_starts_omg(name, "security.capability") and a.len == 19 ? CAP_SETFCAP : CAP_SYS_ADMIN
+        if writes and user_can(p, right) == 0 { return 0 - EPERM }
+        return a.len == 9 ? 0 - EINVAL : 0
+    }
+    if cstr_starts_omg(name, "system.") { return 0 - EOPNOTSUPP }
+    if cstr_starts_omg(name, "user.") {
+        alloc type := mode & MODE_TYPE
+        if type != MODE_FILE and type != MODE_DIR { return writes ? 0 - EPERM : 0 - ENODATA }
+        if type == MODE_DIR and writes and (mode & MODE_STICKY) != 0 and node >= 0 {
+            if fs_owns(node) == 0 { return 0 - EPERM }
+        }
+    } else {
+        known := 0
+    }
+    if node >= 0 {
+        if fs_may(node, writes ? MAY_WRITE : MAY_READ) == 0 { return 0 - EACCES }
+    }
+    if known == 0 { return 0 - EOPNOTSUPP }
+    return a.len == 5 ? 0 - EINVAL : 0
+}

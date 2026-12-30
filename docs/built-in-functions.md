@@ -88,7 +88,7 @@ emit xs                             # [1, 2]
 alloc ages := {ada: 36, grace: 45}
 emit has_key(ages, "ada")           # true
 dict_delete(ages, "ada")
-emit dict_keys(ages)                # [grace]
+emit dict_keys(ages)                # ["grace"]
 ```
 
 Sorting, searching and the rest: [`std/list`](std/list.md), [`std/dict`](std/dict.md),

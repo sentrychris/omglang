@@ -25,7 +25,7 @@ EOF
 # === Mode 1: omg <file.omg> ============================================
 section "Driver: omg <file.omg>"
 
-expected="args: [$TMPDIR_TEST/fixture.omg, foo, bar]
+expected="args: [\"$TMPDIR_TEST/fixture.omg\", \"foo\", \"bar\"]
 len: 3
 square(7) = 49"
 assert_stdout "compile and run with forwarded args" "$expected" \
@@ -50,7 +50,7 @@ section "Driver: omg <file.omgb>"
 
 # Compile fixture once, then run via the bytecode path.
 "$OMG_NATIVE" --compile "$TMPDIR_TEST/fixture.omg" "$TMPDIR_TEST/fixture.omgb" >/dev/null
-expected="args: [$TMPDIR_TEST/fixture.omgb, x, y]
+expected="args: [\"$TMPDIR_TEST/fixture.omgb\", \"x\", \"y\"]
 len: 3
 square(7) = 49"
 assert_stdout "run precompiled bytecode" "$expected" \
@@ -59,11 +59,11 @@ assert_stdout "run precompiled bytecode" "$expected" \
 # === Machine code in memory, and omg --vm ==============================
 section "Driver: omg --vm"
 
-assert_stdout "--vm forwards arguments too" "args: [$TMPDIR_TEST/fixture.omg, x, y]
+assert_stdout "--vm forwards arguments too" "args: [\"$TMPDIR_TEST/fixture.omg\", \"x\", \"y\"]
 len: 3
 square(7) = 49" \
     "$OMG_NATIVE" --vm "$TMPDIR_TEST/fixture.omg" x y
-assert_stdout "--vm runs bytecode" "args: [$TMPDIR_TEST/fixture.omgb, x, y]
+assert_stdout "--vm runs bytecode" "args: [\"$TMPDIR_TEST/fixture.omgb\", \"x\", \"y\"]
 len: 3
 square(7) = 49" \
     "$OMG_NATIVE" --vm "$TMPDIR_TEST/fixture.omgb" x y
@@ -86,7 +86,7 @@ emit outer()
 EOF
 for way in "" --vm; do
     ways_out=$(echo "from stdin" | "$OMG_NATIVE" $way "$TMPDIR_TEST/ways.omg" a b 2>"$TMPDIR_TEST/ways.err") && ways_rc=0 || ways_rc=$?
-    assert_eq "omg ${way:-file.omg}: output, arguments and stdin" "[3, true, from stdin]" "$ways_out"
+    assert_eq "omg ${way:-file.omg}: output, arguments and stdin" '[3, true, "from stdin"]' "$ways_out"
     assert_eq "omg ${way:-file.omg}: an uncaught error → exit 1" "1" "$ways_rc"
     assert_eq "omg ${way:-file.omg}: the traceback" "line 10, column 6, in <top-level>
 line 7, column 18, in outer
@@ -339,7 +339,7 @@ is_executable "$TMPDIR_TEST/fixture-aot" && pass "--build produces an executable
 # first argument is its own path, which Windows spells its own way
 # (see assert_program_path), so that line is checked separately.
 aot_out=$("$TMPDIR_TEST/fixture-aot" p q 2>/dev/null)
-aot_self=$(printf '%s\n' "$aot_out" | sed -n '1s/^args: \[\(.*\), p, q\]$/\1/p')
+aot_self=$(printf '%s\n' "$aot_out" | sed -n '1s/^args: \["\(.*\)", "p", "q"\]$/\1/p' | sed 's/\\\\/\\/g')
 assert_program_path "AOT binary sees its own path and arguments" \
     "$TMPDIR_TEST/fixture-aot" "$aot_self"
 assert_eq "AOT binary produces correct output" \
@@ -492,13 +492,13 @@ emit "shared begins"
 alloc table := {one: 1, two: 2}
 alloc calls := []
 proc count(what) { append(calls, what) return length(calls) }
-class Box { proc init(v) { self.v := v } proc get() { return self.v } }
+class Box { proc init(v) { self.v := v } proc get(times := 1, plus := 0) { return self.v * times + plus } }
 EOF
 cat > "$MANY/first.omg" <<'EOF'
 defer emit label + " ends"
 import "lib/shared.omg" as shared
 alloc label := "first"
-proc main() { return [label, shared.table["two"], shared.count(label), shared.Box(7).get()] }
+proc main() { return [label, shared.table["two"], shared.count(what: label), shared.Box(v: 6).get(plus: 1)] }
 emit main() + args[1:]
 EOF
 cat > "$MANY/second.omg" <<'EOF'
@@ -508,10 +508,11 @@ if length(args) > 0 {
     emit own.name
 }
 import "lib/shared.omg" as shared
-proc late() { return after }
-try { emit late() } except err: UndefinedIdentError { emit "not yet" }
+proc late(_, now := none) { return now ?? after }
+alloc by_name := late
+try { emit late(1) } except err: UndefinedIdentError { emit "not yet" }
 alloc after := [label, shared.count(label), length(args)]
-emit late()
+emit by_name(1, now: after)
 exit(3)
 EOF
 cat > "$MANY/third.omg" <<'EOF'
@@ -532,14 +533,14 @@ many_says() {
     done | tr -d '\r'
 }
 many_wanted='shared begins
-[first, 2, 1, 7, x]
+["first", 2, 1, 7, "x"]
 first ends
 exit 0
 own begins
 shared begins
 of the second
 not yet
-[second, 1, 2]
+["second", 1, 2]
 exit 3
 third
 Traceback (most recent call last):
@@ -555,9 +556,14 @@ assert_eq "each program in it does what it does, and nothing of the others" "$ma
 if [ -z "$OMG_WINDOWS" ] && [ -z "${OMG_NATIVE_WRAPPED:-}" ]; then
     ln -s all "$MANY/first"
     ln -s all "$MANY/second"
-    assert_eq "a link to it is the program whose name that has" "[first, 2, 1, 7, a]" "$("$MANY/first" a | grep 7)"
-    assert_eq "with the arguments it would have" "[second, 1, 1]" "$("$MANY/second" | tail -n 1)"
+    assert_eq "a link to it is the program whose name that has" '["first", 2, 1, 7, "a"]' "$("$MANY/first" a | grep 7)"
+    assert_eq "with the arguments it would have" '["second", 1, 1]' "$("$MANY/second" | tail -n 1)"
 fi
+# One of the programs is a file that another one imports.
+printf 'lib lib/shared.omg\nsecond second.omg\n' > "$MANY/with-lib"
+"$OMG_NATIVE" --build --many "$MANY/with-lib" "$MANY/two" >/dev/null 2>&1
+assert_eq "a program can be what another one imports" "shared begins
+[second, 1, 1]" "$({ "$MANY/two" lib; "$MANY/two" second; } 2>&1 | tr -d '\r' | sed -n '1p;$p')"
 assert_contains "without a name it says which there are" "first, second, third" "$("$MANY/all" 2>&1)"
 assert_exit_code "and that is an error" 1 "$MANY/all" fourth
 "$OMG_NATIVE" --build "$MANY/first.omg" "$MANY/one" >/dev/null 2>&1
@@ -754,7 +760,7 @@ section "Driver: one stage at a time"
     fail "--compile didn't produce output"
 
 # `omg foo.omgb` runs the bytecode directly, with nothing written to disk.
-expected_vm="args: [$TMPDIR_TEST/fixture-direct.omgb, hi]
+expected_vm="args: [\"$TMPDIR_TEST/fixture-direct.omgb\", \"hi\"]
 len: 2
 square(7) = 49"
 assert_stdout "omg runs .omgb in-process" "$expected_vm" \
@@ -794,7 +800,7 @@ fi
 # And the resulting binary runs correctly. Its own path is checked
 # apart from the rest, as for the --build fixture above.
 direct_out=$("$TMPDIR_TEST/fixture-direct" z 2>/dev/null)
-direct_self=$(printf '%s\n' "$direct_out" | sed -n '1s/^args: \[\(.*\), z\]$/\1/p')
+direct_self=$(printf '%s\n' "$direct_out" | sed -n '1s/^args: \["\(.*\)", "z"\]$/\1/p' | sed 's/\\\\/\\/g')
 assert_program_path "binary built from --emit-c output sees its own path" \
     "$TMPDIR_TEST/fixture-direct" "$direct_self"
 assert_eq "binary built from --emit-c output runs" \
@@ -872,6 +878,28 @@ assert_eq "--disasm of .omg prints the expected listing" \
     "$disasm_expected" "$("$OMG_NATIVE" --disasm "$TMPDIR_TEST/disasm.omg" | tr -d '\r')"
 assert_eq "--disasm of .omgb prints the expected listing" \
     "$disasm_expected" "$("$OMG_NATIVE" --disasm "$TMPDIR_TEST/disasm.omgb" | tr -d '\r')"
+
+# Arguments with names: the number of arguments has the number of the names above it (ADR 86).
+cat > "$TMPDIR_TEST/named.omg" <<'EOF'
+;;;omg
+proc deep(n, half := n // 2, way := "down") {
+    if n == 0 { return way }
+    alloc next := deep
+    return next(n - 1, way: way)
+}
+alloc start := deep
+emit start(way: "up", n: 300000)
+emit start(300000, way: "on")
+EOF
+"$OMG_NATIVE" --compile "$TMPDIR_TEST/named.omg" "$TMPDIR_TEST/named.omgb" >/dev/null
+named_disasm=$("$OMG_NATIVE" --disasm "$TMPDIR_TEST/named.omg" | tr -d '\r')
+assert_contains "--disasm says which names a call has" 'CallValue(2, "way, n")' "$named_disasm"
+assert_eq "also when it reads bytecode" "$named_disasm" "$("$OMG_NATIVE" --disasm "$TMPDIR_TEST/named.omgb" | tr -d '\r')"
+# A call at the end of a proc is one without stack, also where a default value is worked out on the way.
+assert_eq "300,000 calls with names inside each other" "up
+on" "$("$OMG_NATIVE" "$TMPDIR_TEST/named.omg" 2>&1 | tr -d '\r')"
+assert_eq "and on the interpreter" "up
+on" "$("$OMG_NATIVE" --vm "$TMPDIR_TEST/named.omg" 2>&1 | tr -d '\r')"
 
 # === Static module calls in --disasm =====================================
 section "Driver: static module calls"
@@ -1273,6 +1301,35 @@ assert_eq "--test --only, with those that pass" "  ok    test_tea (N ms)
 1 test(s): 1 passed, 0 failed (N ms)
 exit code 0" "$(test_procs --test --only tea --all .)"
 assert_contains "--test on the interpreter" "5 test(s): 2 passed, 2 failed, 1 skipped" "$(test_procs --vm --test shop_test.omg)"
+cat > "$TMPDIR_TEST/test_procs/calls_test.omg" <<'EOF'
+;;;omg
+import "std/test" as test
+proc test_login(name) { test.eq(length(name), 3) }
+proc test_step() { emit "a step" }
+proc test_ada() { test_login("Ada") }
+proc test_all() { test_step() }
+EOF
+assert_eq "--test leaves alone what the file calls itself" "a step
+  PASS  calls_test.omg (2 tests, N ms)
+---
+2 test(s): 2 passed, 0 failed (N ms)
+exit code 0" "$(test_procs --test calls_test.omg)"
+cat > "$TMPDIR_TEST/test_procs/ends_test.omg" <<'EOF'
+;;;omg
+import "std/test" as test
+proc test_count() { test.eq(1, 2) }
+proc test_usage() { exit(0) }
+proc test_more() { emit "not reached" }
+EOF
+assert_eq "--test: a test that ends the program is not a pass" "  FAIL  test_count: expected 2, got 1
+          File \"ends_test.omg\", line 3, column 26, in test_count
+            proc test_count() { test.eq(1, 2) }
+                                     ^^
+  FAIL  the program ended before all of its tests had run: something in it calls exit()
+  FAIL  ends_test.omg (N ms)
+---
+1 test(s): 0 passed, 1 failed (N ms)
+exit code 1" "$(test_procs --test ends_test.omg)"
 printf ';;;omg\nimport "std/test" as test\nproc test_x() { test.eq(1, 1 }\n' > "$TMPDIR_TEST/test_procs/broken_test.omg"
 assert_contains "--test on a file that is not written correctly" "FAIL  broken_test.omg (" "$(test_procs --test broken_test.omg)"
 
@@ -1356,6 +1413,36 @@ omg --cover: 83 percent ran, and 90 were asked for
 exit code 1" "$(cover_here --test --cover --at-least 90 --lcov lines.info)"
 assert_eq "--lcov writes the lines for other programs" "DA:3,0 DA:4,1 DA:5,1 DA:6,1 DA:8,1 DA:9,1 DA:11,0 DA:15,1 DA:17,1 DA:19,1 DA:22,1 LF:11 LH:9 end_of_record" \
     "$(tr -d '\r' < "$TMPDIR_TEST/cover/lines.info" | grep -v '^SF:.*area.omg$' | tr '\n' ' ' | sed 's/ $//')"
+# What the compiler makes of a `yield` and of loops is no statement of the program.
+cat > "$TMPDIR_TEST/cover/generators.omg" <<'EOF'
+;;;omg
+proc up(n) {
+    defer emit "over"
+    for i in 0..n {
+        if i > 5 { yield "many" }
+        yield i
+    }
+    emit "all"
+}
+for x in up(9) {
+    if x == 1 { break }
+}
+emit [y for y in up(1)] + [*up(0)]
+emit 3 in up(2) or up(2).next()
+EOF
+assert_eq "--cover of a program with generators" "over
+all
+over
+all
+over
+[0]
+all
+over
+false
+  ran  statements  file
+  90%       10/11  generators.omg
+                   never ran: 5:20
+exit code 0" "$(cover_here --cover generators.omg)"
 assert_contains "--cover --std tells of the library too" "/std/str.omg" "$(cover_here --cover --std main.omg 0 | tr '\\' '/')"
 assert_eq "--cover of a program that does not compile has no report" "1 exit code 1" \
     "$(printf ';;;omg\nemit (1\n' > "$TMPDIR_TEST/cover/broken.omg"; cover_here --cover broken.omg | grep -c SyntaxError) $(cover_here --cover broken.omg | tail -n 1)"

@@ -118,6 +118,7 @@ class Found {
     alloc lists := []           # comprehensions: [node, {name: Sym}]
     alloc classes := []
     alloc calls := []           # the ones whose arguments nobody has counted
+    alloc supers := []          # `super.name(...)`
     alloc imports := []         # statements
     alloc raised := []          # the kinds of errors in raise("Kind", ...)
     alloc in_types := {}        # where the names behind a dot are that stand in types, `zoo.Dog`
@@ -147,7 +148,7 @@ class Global {
     alloc is_class := false
     alloc proc_at := -1         # the first chunk that has a proc of that name
     alloc proc_node := none
-    alloc given := false        # is there a proc, and does its name get another value somewhere? Calls ask what it holds then
+    alloc given := false        # is there a proc or class, and does its name get another value somewhere? Calls ask what it holds then
     alloc exported := none
     alloc typ := ""             # what is written behind the variable
     proc init(sym, at) {
@@ -805,7 +806,7 @@ proc statement(s: List) {
         func(s)
     } elif tag == "class" {
         class_statement(s)
-    } elif tag == "emit" or tag == "facts" {
+    } elif tag == "emit" or tag == "facts" or tag == "yield" {
         expression(s[3])
     } elif tag == "import" {
         allocate(s[5], "")
@@ -1171,6 +1172,9 @@ proc expression(e: List) {
         for p in e[3] {
             if p[0] == "spread" {
                 expression(p[3])
+            } elif p[0] == "keyed" {
+                expression(p[3])
+                expression(p[4])
             } else {
                 mark(p[3][1], p[3][2], ["key", e, p[3][3]], false, true, false)
                 expression(p[5])
@@ -1188,6 +1192,8 @@ proc expression(e: List) {
         comprehension(e, e[5], e[6], e[7], e[8], [e[3], e[4]])
     } elif tag == "spread" {
         expression(e[3])
+    } elif tag == "named" {
+        expression(e[4])
     } elif tag == "super_call" {
         if not allow_super {
             problem("error", "super-outside-method", "SyntaxError: 'super' can only be used inside an instance method", e[1], e[1] + 5)
@@ -1195,9 +1201,10 @@ proc expression(e: List) {
             problem("error", "super-without-parent", "SyntaxError: 'super' can only be used in a class that extends a parent class", e[1], e[1] + 5)
         } else {
             e[7] := members
+            append(found.supers, e)
             mark(e[3][1], e[3][2], ["super_member", members, e[3][3]], true, false, false)
         }
-        each(e[4])
+        arguments(e)
     }
 }
 
@@ -1238,12 +1245,32 @@ proc undefined(name: List, what: String, is_call: Bool) {
     p.near := [name[3], is_call, [s.all for s in scopes]]
 }
 
+# `name: value` is a use of that parameter, as far as it is known what is called.
+proc arguments(e: List) {
+    for arg in e[4] {
+        if arg[0] == "named" { mark(arg[3][1], arg[3][2], ["argument", e, arg[3][3]], false, false, false) }
+        expression(arg)
+    }
+}
+
+# The first of the arguments that has a name, or none.
+proc first_named(args: [List]): List? {
+    for arg in args { if arg[0] == "named" { return arg } }
+    return none
+}
+proc not_by_name(e: List, name: String): Bool {
+    alloc first := first_named(e[4])
+    if first == none { return false }
+    problem("error", "argument-name", f"SyntaxError: '{name}' is built in and takes its arguments by their place, not by the name '{first[3][3]}'", first[3][1], first[3][2])
+    return true
+}
+
 proc call(e: List) {
     alloc callee := e[3]
     if callee[0] != "id" {
         expression(callee)
         if callee[0] == "dot" { found.targets[-1][3] := true }
-        each(e[4])
+        arguments(e)
         append(found.calls, e)
         return none
     }
@@ -1255,17 +1282,17 @@ proc call(e: List) {
         callee[4] := ["raiser", name]
         note(callee, callee[4], true, false)
         e[7] := true
-        if has_key(words.RAISERS, name) { check_raise(e, name, words.RAISERS[name].most) }
-        return each(e[4])
+        if not not_by_name(e, name) and has_key(words.RAISERS, name) { check_raise(e, name, words.RAISERS[name].most) }
+        return arguments(e)
     }
-    if not raw and has_key(words.BUILTINS, name) and not has_own_proc(name) {
+    if not raw and has_key(words.BUILTINS, name) and not has_own_proc(name) and not is_left_out(name) {
         callee[4] := ["builtin", name]
         note(callee, callee[4], true, false)
         e[7] := true
-        if not cc.cc_builtin_takes(name, length(e[4])) {
+        if not not_by_name(e, name) and not cc.cc_builtin_takes(name, length(e[4])) {
             problem("error", "builtin-arity", f"SyntaxError: function '{name}' expects {cc.cc_counts_text(cc.cc_counts_of(name))}, got {length(e[4])}. It is written {list_join(words.BUILTINS[name].signatures, " or ")}.", callee[1], e[6])
         }
-        return each(e[4])
+        return arguments(e)
     }
     alloc target := resolve(callee, true)
     callee[4] := target
@@ -1278,13 +1305,13 @@ proc call(e: List) {
             alloc around := enclosing(name)
             if around != none {
                 e[7] := true
-                if around.params != none { check_arity(e, name, arity(around.params)) }
+                if around.params != none { check_arguments(e, name, around.params) }
             }
         } elif g != none {
             if g.sym.kind == "proc" {
                 if g.proc_at >= 0 {
                     e[7] := true
-                    check_arity(e, name, arity(g.proc_node[4]))
+                    check_arguments(e, name, g.proc_node[4])
                 }
             } elif not raw and length(scopes) == 0 and put_off == 0 and g.sym.kind != "type" {
                 e[7] := true
@@ -1296,7 +1323,7 @@ proc call(e: List) {
         undefined(callee, f"No proc or variable named '{name}' in this file.", true)
     }
     if not e[7] { append(found.calls, e) }
-    each(e[4])
+    arguments(e)
 }
 
 proc check_raise(e: List, name: String, most: Int) {
@@ -1309,9 +1336,37 @@ proc check_raise(e: List, name: String, most: Int) {
         problem("error", "syntax", "The kind of an error is a name such as 'ValueError'", args[0][1], args[0][2])
     }
 }
-proc check_arity(e: List, name: String, want: [Int]) {
-    if takes(want, length(e[4])) { return none }
-    problem("error", "arity", f"SyntaxError: function '{name}' expects {arity_text(want)}, got {length(e[4])}", e[3][1], e[6])
+proc check_arguments(e: List, name: String, params: List) {
+    alloc want := arity(params)
+    if not takes(want, length(e[4])) {
+        problem("error", "arity", f"SyntaxError: function '{name}' expects {arity_text(want)}, got {length(e[4])}", e[3][1], e[6])
+        return none
+    }
+    alloc wrong := wrong_name(e[4], params)
+    if wrong != none { problem("error", "argument-name", f"SyntaxError: '{name}' {wrong[0]}", (wrong[1] ?? e[3])[1], (wrong[1] ?? e[3])[2]) }
+}
+
+# What is wrong with the names of the arguments, which are as many as the proc takes: ["has no parameter 'x'",
+# the node of that name], or none. Without a node it is about the whole call. The same as cc_find_places in compiler.omg.
+proc wrong_name(args: [List], params: List): List? {
+    alloc given := {}
+    for i, arg in args {
+        if arg[0] != "named" {
+            given[params[i][3]] := true
+            continue
+        }
+        alloc name := arg[3][3]
+        alloc known := false
+        for p in params { if p[3] == name { known := true } }
+        if not known {
+            alloc meant := cc.cc_nearest(name, [{p[3]: true for p in params if p[3][0] != "_"}])
+            return [f"has no parameter '{name}'" + (meant == "" ? "" : f" (did you mean '{meant}'?)"), arg[3]]
+        }
+        if has_key(given, name) { return [f"gets two values for '{name}', the first one by its place", arg[3]] }
+        given[name] := true
+    }
+    for p in params { if p[5] == none and not has_key(given, p[3]) { return [f"gets no value for '{p[3]}'", none] } }
+    return none
 }
 
 # `cc_calls_value`: has it got a value above, is it a class of the file, or the name of a
@@ -1526,7 +1581,9 @@ class File {
         }
         for c in self.doc.chunks {
             for name in c.stored {
-                if has_key(globals, name) and globals[name].proc_at >= 0 and not globals[name].given { globals[name].given := has_given(c, name) }
+                if not has_key(globals, name) { continue }
+                alloc g := globals[name]
+                if (g.proc_at >= 0 or g.is_class) and not g.given { g.given := has_given(c, name) }
             }
         }
         for name in globals { if globals[name].proc_at >= 0 and globals[name].declared >= 0 { globals[name].given := true } }

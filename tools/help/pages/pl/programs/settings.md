@@ -1,4 +1,4 @@
-<!-- Translated from English page a9a9cec5. -->
+<!-- Translated from English page f7c98521. -->
 
 # Ustawienia
 
@@ -18,6 +18,8 @@ Okno do ustawiania wyglądu pulpitu, jego języka, klawiatury, zegara, dźwięku
   mikrofon, który to jest i które programy nasłuchują
 - **Sieć**: jak komputer jest połączony i sieci bezprzewodowe; adres przychodzi z routera albo
   wpisujesz go
+- **Bluetooth**: które klawiatury, myszy, słuchawki i głośniki bez kabla zna ten komputer, i inne
+  w pobliżu
 - **Zapora sieciowa**: kto może się łączyć z tym komputerem i kogo ostatnio odrzucono. „Wpuść…” robi z jednego z
   nich regułę
 - **Zdalne logowanie**: czy inni mogą się tu logować przez [ssh](../commands/ssh.md), kto, skąd i jakimi

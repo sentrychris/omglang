@@ -88,9 +88,17 @@ Use `alloc` once per name per scope. Re-declaring inside a loop body is fine
 emit "hello"        # hello   ← and ends the line
 emit 42 + 8         # 50
 emit [1, 2, 3]      # [1, 2, 3]
+emit ["1", 1, none] # ["1", 1, none]
 ```
 
 `emit` is a statement, not a function. It always takes one expression.
+
+A text on its own is shown as it is, and `none` as nothing. Inside a list, a
+dict or an object both are shown as they are written in a program: a text in
+quotes, with `\n` for the end of a line, and `none`. A key of a dict has quotes
+only when it is no word, `{name: "Ada", "two words": 2}`. The same goes for `+`
+and f-strings, which make the same text of a list. To show texts to people,
+put them together: `list_join(names, ", ")`.
 
 ## Long expressions
 
@@ -327,6 +335,37 @@ It works for every kind of proc: methods, `init`, procs without a name
 and procs in a variable. With a type, the value comes behind it:
 `proc wait(seconds: Float := 1.0)`.
 
+### Arguments with names
+
+A call can say which parameter a value is for. Then nobody has to look up what
+the `true` in `resize(photo, 800, none, true)` does, and one can leave out what
+comes before it:
+
+```omg
+proc resize(photo, width := 800, height := width / 2, sharp := true) {
+    return f"{photo}: {width} x {height}, {sharp ? "sharp" : "soft"}"
+}
+emit resize("cat", sharp: false)            # cat: 800 x 400.0, soft
+emit resize("cat", height: 10, width: 20)   # cat: 20 x 10, sharp
+```
+
+- The arguments with names come last, in any order. Their values are worked out in
+  the order in which they stand.
+- Whoever writes the proc does nothing for it. It works for procs, methods,
+  classes (`Point(x: 1, y: 2)`, with the names in `init`), `super.init(name: n)`,
+  `x |> f(b: 1)` and a proc in a variable.
+- A name that the proc does not have, one that gets two values and one that is
+  missing are errors, before the program begins where the compiler knows what is
+  called: `'resize' has no parameter 'widht' (did you mean 'width'?)`.
+- **So the names of parameters belong to what a module offers.** One that begins
+  with `_` has no name for callers: `proc sum(xs, _from := 0)` keeps it for itself.
+- Built-in functions such as `length` have no names for their arguments.
+
+It costs nothing where the compiler knows the proc; the call is the same as without
+names. Otherwise finding the right place costs about as much as calling with fewer
+arguments than there are parameters. The [decision record](adr/0086-arguments-with-names.md)
+says why it is this way.
+
 ### Types, where you want them
 
 You can write down what a parameter, a result or a variable is:
@@ -398,6 +437,98 @@ finds `length(5)` in a program that has no types at all.
 
 Two decision records say why it is this way: [the first types](adr/0013-optional-types.md) and
 [types for whole programs](adr/0075-types-for-whole-programs.md), of which the first two steps are built.
+
+### Generators: one value after the other
+
+A proc with a `yield` in it hands out values one by one, and `for` takes them:
+
+```omg
+proc countdown(n) {
+    emit "begin"
+    loop n > 0 {
+        yield n
+        n -= 1
+    }
+    emit "end"
+}
+for x in countdown(3) { emit x }        # begin, 3, 2, 1, end
+```
+
+A call of such a proc runs nothing of it yet. It gives a `Generator`, and the
+loop runs that from one `yield` to the next. So nothing has to be there before
+it is needed, and the caller can stop at any time. That suits what comes bit by
+bit, what is large, and what has no end:
+
+```omg
+proc pieces(path) {
+    alloc f := file_open(path, "rb")
+    defer file_close(f)
+    loop true {
+        alloc piece := file_read(f, 65536)
+        if length(piece) == 0 { return }
+        yield piece
+    }
+}
+
+proc has_a_zero(path) {
+    for piece in pieces(path) {
+        if 0 in piece { return true }       # the file is closed here, too
+    }
+    return false
+}
+```
+
+- **However the loop ends, the generator ends with it**: at the last value, by
+  `break` or `return`, or by an error. Its `finally` and `defer` are carried out then.
+- `return` without a value ends a generator early. With a value it is a
+  SyntaxError: what it gives is what it yields.
+- One generator is for one loop. A second loop over the same one is a
+  ValueError; call the proc again for another.
+- `[f(x) for x in g]`, `[*g]` and `x in g` take a generator too, and so does
+  `for i, x in g`, where `i` counts from 0. The first two make a list of
+  all the values, so not for one that never ends.
+
+Without a loop, `g.next()` gives the next value, and `none` when there is none
+left, or what stands in the brackets: `g.next("over")`. `g.close()` ends it. Two
+side by side:
+
+```omg
+proc down(n) { loop n > 0 { yield n  n -= 1 } }
+proc letters() { for c in "abc" { yield c } }
+alloc first := down(2)
+alloc second := letters()
+loop true {
+    alloc n := first.next()
+    if n == none { break }
+    emit f"{n}{second.next()}"          # 2a ← and then 1b
+}
+second.close()
+```
+
+A class whose objects go into `for` writes its [`__iter__`](#operators-for-your-own-classes)
+best with `yield`:
+
+```omg
+class Tree {
+    proc init(value, left := none, right := none) {
+        self.value := value
+        self.left := left
+        self.right := right
+    }
+    proc __iter__() {
+        if self.left != none { for x in self.left { yield x } }
+        yield self.value
+        if self.right != none { for x in self.right { yield x } }
+    }
+}
+emit [*Tree(2, Tree(1), Tree(3))]       # [1, 2, 3]
+```
+
+As a type it is written `Generator`: `proc countdown(n: Int): Generator`. `yield`
+is a word only at the beginning of a statement, with a value behind it. A value
+from a generator costs about 100 ns. Of a list that is there anyway, a loop
+over the list is much faster. The
+[decision record](adr/0084-generators.md) says why it is this way.
 
 ## Classes & inheritance
 
@@ -522,7 +653,7 @@ object is `none`. A method whose name begins and ends with `__` and that is
 not in this table (nor `__call__`) is an error, so that a slip is found at once.
 
 `__iter__` gives a list, a dict or a text to go through, or another object that
-has an `__iter__`:
+has an `__iter__`. It can also [`yield`](#generators-one-value-after-the-other) the values:
 
 ```omg
 class Deck {
@@ -533,7 +664,7 @@ class Deck {
 }
 alloc deck := Deck()
 for card in deck { emit card }         # ace, king, queen
-emit [length(deck), deck[-1], "king" in deck]      # [3, queen, true]
+emit [length(deck), deck[-1], "king" in deck]      # [3, "queen", true]
 ```
 
 The [decision record](adr/0080-operators-for-classes.md) says why it is this way,
@@ -674,7 +805,7 @@ emit d.name                # Ada
 emit d["age"]              # 36
 d.email := "ada@example.com"
 emit dict_delete(d, "age") # true   ← it was there
-emit dict_keys(d)          # [name, email]
+emit dict_keys(d)          # ["name", "email"]
 for k, v in d {
     emit f"{k}: {v}"
 }
@@ -682,12 +813,17 @@ for k, v in d {
 # Spread (`**`) merges dicts into a new mutable dict (later keys win):
 alloc merged := {**d, role: "architect", name: "Ada Lovelace"}
 
+# A key in brackets is worked out:
+alloc field := "email"
+alloc change := {[field]: "ada@example.org", ["old " + field]: none}
+
 # Dict comprehensions:
 alloc squares := {f"n{i}": i * i for i in 1..=3}    # {n1: 1, n2: 4, n3: 9}
 alloc doubled := {k: v * 2 for k, v in {a: 1, b: 2} if v > 1}
 ```
 
-`d.x` and `d["x"]` are interchangeable; the key is always a string.
+`d.x` and `d["x"]` are interchangeable; the key is always a string. In braces a
+key needs quotes only when it is no word: `{if: 1, "two words": 2}`.
 `dict_delete(d, k)` removes a key in place and returns `true` if it was
 present or `false` if absent (`FrozenWriteError` on a frozen dict).
 
@@ -1158,7 +1294,7 @@ process_signal(p.pid, "CONT")
 emit process_event(p.process, -1).what          # continued
 process_signal(p.pid, "HUP")
 alloc e := process_event(p.process, -1)
-emit [e.what, e.signal, e.code]                 # [killed, HUP, 129]
+emit [e.what, e.signal, e.code]                 # ["killed", "HUP", 129]
 ```
 
 `process_event(process, timeout_ms)` waits as `process_wait` does, but
@@ -1177,7 +1313,7 @@ and those that come from a fault:
 signal_action("HUP", "ignore")                  # returns what it was
 signal_action("WINCH", "count")
 process_signal(getpid(), "WINCH")
-emit signals_seen()                             # [WINCH]
+emit signals_seen()                             # ["WINCH"]
 signal_action("WINCH", "default")
 ```
 
@@ -1318,7 +1454,7 @@ import "std/str" as str
 
 alloc data := files.temp_dir() + "/data.txt"
 files.save(data, "first\nsecond\n")
-emit str.split_lines(read_file(data))            # [first, second]
+emit str.split_lines(read_file(data))            # ["first", "second"]
 ```
 
 ### Sort
@@ -1328,7 +1464,7 @@ import "std/list" as list
 
 emit list.sort([3, 1, 2])                        # [1, 2, 3]
 alloc people := [{name: "Linus", age: 21}, {name: "Ada", age: 36}]
-emit [p.name for p in list.sort_on(people, proc(p) { return p.name })]   # [Ada, Linus]
+emit [p.name for p in list.sort_on(people, proc(p) { return p.name })]   # ["Ada", "Linus"]
 ```
 
 ### Map & comprehensions (`std/list` also provides `map`, `filter`, `sort`)

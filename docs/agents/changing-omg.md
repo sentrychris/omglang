@@ -213,6 +213,7 @@ the others. A suite for a new program also goes into the list `PROGRAMS` there.
 | `fmt` | the formatter: what it makes of what, programs with other spaces come out the same |
 | `lsp` | the language server: what an editor asks for, the protocol, problems compared with the compiler on broken files, random typing, the text about every builtin, no false alarm in any program of the repository |
 | `debugger` | `omg-debug` with both engines, machine code and the interpreter: written-down sessions, an editor, programs at random gone through line by line. Notices a change to the layout of values, the names of the runtime, or how `vm.omg` calls procs and handles errors |
+| `code` | the code editor with the language server, the debugger and git behind it |
 | `term` | the terminal: compared with tmux, keys, pictures, `nano.omg` in it, a random program and user, its window |
 | `settings` | the settings window: every page, the files it writes, the table of time zones |
 | `zones` | `std/time` where a computer's time zone comes from: `TZ`, damaged and made-up zone files, a computer with none; the names in the table against the system's |
@@ -221,11 +222,13 @@ the others. A suite for a new program also goes into the list `PROGRAMS` there.
 | `power` | batteries, mains, lids, buttons and sleep (`tools/power`): the machine language in a computer's tables, a made-up notebook, damaged tables |
 | `crash` | reports of crashes (`tools/crash`): what the kernel has left is kept once, old reports go; programs that a signal has ended: why, and who had called whom |
 | `wifi` | wireless networks (`tools/wifi`): ciphers, joining and staying in networks among access points that are programs, the service and its command |
+| `bluetooth` | keyboards, mice and headphones on Bluetooth (`tools/bluetooth`): 40 situations with imitated adapters and devices, damaged messages, an adapter that needs its file from Intel, the service and its command |
 | `files` | the file manager: random jobs that must lose nothing, the bin, undo, search, opening files, a random user, its window |
 | `monitor` | the system monitor and the log viewer: a made-up `/proc`, logs that change, a random user, their windows |
 | `pictures` | the picture viewer: scaling, damaged files, its helper process, a random user, its window |
 | `archives` | tar, zip, gzip, bzip2, xz and Zstandard: archives of other programs, trees at random there and back, archives made to do harm, damage at every byte |
 | `calculator` | the calculator: sums and functions against Python, its keys, a random user, sums as arguments |
+| `sheet` | the spreadsheet: formulas against LibreOffice and mpmath, what people do with a book and its undo, files there and back, damaged ones, every entry of its menus, a random user |
 | `keep` | `tools/lib/keep.omg`: a store cut off, damaged, and shared by several programs at once |
 | `web` | the browser bundles, loaded as the site loads them (needs node) |
 | `macos` | machine code for macOS on Linux: the corpus, `tests/process` and `omg` itself in a stand-in for macOS (needs `gcc-aarch64-linux-gnu` and `qemu-user`); on a Mac the signature |
@@ -327,13 +330,12 @@ Before a pull request, with your commits on a branch on GitHub (`bin/` need not 
 
 ```sh
 scripts/try.sh                       # the suites for the language, on Windows and ARM
-scripts/try.sh --on windows kinds    # one suite on one system: linux, windows, arm, intel-mac, mac
+scripts/try.sh --on windows kinds    # one suite on one system (linux, windows, windows-arm, arm, intel-mac, mac)
 scripts/try.sh --read                # how it is getting on, and what failed
 ```
 
-All tries share a few machines, one after the other, because pull requests need them too, and there is one
-Mac of each kind. So name the suites that you need. `intel-mac` is easier to get, but omg goes through C
-on it; `mac` is for machine code on ARM.
+All tries share a few machines, because pull requests need them too, and there are least Macs. So name the
+suites that you need. `intel-mac` is easier to get than `mac`, which is for machine code on ARM.
 
 ## Testing Windows and other systems from Linux
 
