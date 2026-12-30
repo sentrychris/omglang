@@ -63,7 +63,7 @@ The head of each file says how it is used. In short:
   words), `items` (a button that opens a menu), `small` (a narrow one, for the arrow beside "+"), `shown: proc() -> Bool`.
 - `views`: `add_container`, `add`, `show(id, focus)`, `badge(container, n, tip)`.
 - `editors` (`work/groups.omg`): `open(uri or Page, {preview, side, selection, focus, group})`, `register(kind, ...)`, `active`, `editor()`, `on_active`.
-- `files` (`work/files.omg`): `open(uri)` -> model, `save`, `savers`, `readers`, `on_open`, `on_save`, `on_close`. `files.operations.operate(steps, how, fn)`
+- `files` (`work/files.omg`): `open(uri)` -> model, `save`, `savers`, `readers`, `on_open`, `on_save`, `on_close`. `files.operate(steps, how, fn)`
   creates, moves, copies and deletes with undo; `history` has the old versions, `backups` what is not saved.
 - `files.on_disk`: files have changed, `{created: [path], changed: [path], deleted: [path]}`, through us or through others: `omg-code --part watch`
   (`base/watch.omg`, `disk/watching.omg`) watches the open folders without what `files.watcherExclude` leaves out. Of a deleted folder only the folder
