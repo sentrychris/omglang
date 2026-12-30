@@ -1,0 +1,115 @@
+;;;omg
+
+# std/fetch asks a server that others have written by HTTP/2.
+#
+#     ask.omg ADDRESS [CA]      # of tests/http2/server.go or app.omg; the last line is "ask: N of N right"
+
+import "std/fetch" as fetch
+import "std/tasks" as tasks
+
+alloc base := args[1]
+alloc usual := {http2: "plain", timeout_ms: 5000}
+if length(args) > 2 { usual.tls := {ca: args[2]} }
+alloc [right, all] := [0, 0]
+proc check(name, ok, more := "") {
+    all += 1
+    if ok { right += 1 } else { emit f"wrong: {name} {more}" }
+}
+proc error_of(work) {
+    try { work() } except e { return e }
+    return "no error"
+}
+proc pattern(n) {
+    alloc b := bytes_repeat(0, n)
+    for i in 0..n { b[i] := (i * 7 + (i >> 8)) & 255 }
+    return b
+}
+alloc c := fetch.Client(usual)
+
+alloc r := c.get(base + "/")
+check("the first one", r.status == 200 and r.version == "2" and r.reason == "OK" and r.text() == "hello, world\n", r.version)
+r := c.get(base + "/nowhere")
+check("404", r.status == 404 and r.reason == "Not Found")
+r := c.head(base + "/")
+check("HEAD", r.status == 200 and length(r.bytes()) == 0)
+r := c.get(base + "/echo?a=1", {headers: {cookie: "a=1; b=2; c=3", "X-Many": ["x", "y"], connection: "keep-alive"}})
+check("headers", r.status == 200 and "a=1; b=2; c=3" in r.text() and "x" in r.text() and "y" in r.text(), r.text())
+
+for size in [0, 1, 16_384, 65_535, 65_536, 100_000, 1_000_000] {
+    alloc body := pattern(size)
+    check(f"{size} bytes there and back", c.post(base + "/back", {body: body}).bytes() == body)
+}
+# in pieces, without a length, and with one
+proc pieces(sizes) {
+    alloc i := 0
+    return proc() {
+        if i == length(sizes) { return "" }
+        i += 1
+        return pattern(sizes[i - 1])
+    }
+}
+alloc sizes := [1, 70_000, 5, 300_000, 16_384]
+alloc wanted := to_bytes([])
+for n in sizes { wanted := wanted + pattern(n) }
+check("a body in pieces", c.post(base + "/back", {body: pieces(sizes)}).bytes() == wanted)
+check("... whose length was said", c.post(base + "/back", {body: pieces(sizes), headers: {"content-length": length(wanted)}}).bytes() == wanted)
+check("... wrongly", error_of(proc() { c.post(base + "/back", {body: pieces([5]), headers: {"content-length": 9}}) })[:11] == "ValueError:")
+check("a large answer", length(c.get(base + "/bytes/20000000").bytes()) == 20_000_000)
+
+# Without tasks several answers can be open on one connection.
+alloc open := [c.open("GET", f"{base}/bytes/{300_000 + i}") for i in 0..20]
+alloc fine := true
+for i, a in open[::-1] { if length(a.bytes()) != 300_019 - i { fine := false } a.close() }
+check("twenty answers open at a time", fine)
+r := c.open("GET", base + "/bytes/50000000")
+alloc some := length(r.read())
+r.close()
+check("one that nobody reads to its end", some > 0 and c.get(base + "/").status == 200)
+check("one connection for all of this", length(c._shared) == 1, length(c._shared))
+
+r := none
+alloc e := error_of(proc() { c.get(base + "/broken") })
+check("an answer that breaks off", e[:16] == "NetError.Closed:", e)
+alloc t := clock_ms()
+e := error_of(proc() { c.get(base + "/wait/3000", {timeout_ms: 200}) })
+check("silence", e[:17] == "NetError.Timeout:" and clock_ms() - t < 1000, e)
+e := error_of(proc() { c.get(base + "/wait/3000", {within_ms: 200}) })
+check("no more time", e[:17] == "NetError.Timeout:", e)
+e := error_of(proc() { c.get(base + "/bytes/1000000", {most: 1000}) })
+check("an answer that is too large", e[:14] == "NetError.Http:", e)
+check("and it goes on", c.get(base + "/").status == 200)
+
+# --- with tasks
+
+proc at_once(n, work) { tasks.group(proc(g) { for i in 0..n { g.start(proc() { work(i) }) } }) }
+alloc d := fetch.Client(usual)
+alloc good := 0
+t := clock_ms()
+at_once(80, proc(i) { if d.get(f"{base}/wait/{200 + i}").text() == "waited\n" { good += 1 } })
+check("80 at once", good == 80 and clock_ms() - t < 1500 and length(d._shared) == 1, [good, clock_ms() - t, length(d._shared)])
+good := 0
+at_once(300, proc(i) {
+    alloc body := pattern(i * 97)
+    if d.post(base + "/back", {body: body}).bytes() == body { good += 1 }
+})
+check("300 with bodies", good == 300, good)
+good := 0
+at_once(8, proc(i) { if length(d.get(f"{base}/bytes/{6_000_000 + i}").bytes()) == 6_000_000 + i { good += 1 } })
+check("eight large ones side by side", good == 8, good)
+# One task is ended while others wait on the same connection.
+good := 0
+at_once(40, proc(i) {
+    if i % 2 == 0 {
+        try { tasks.within(20 + i, proc() { d.get(base + "/wait/2000") }) } except _: TimeoutError { good += 1 }
+    } elif d.get(f"{base}/wait/{100 + i}").status == 200 { good += 1 }
+})
+check("half of them are ended", good == 40, good)
+good := 0
+at_once(20, proc(i) { if error_of(proc() { d.get(f"{base}/wait/1000", {timeout_ms: 50 + i}) })[:17] == "NetError.Timeout:" { good += 1 } })
+check("each has its own time", good == 20, good)
+check("and it goes on after that", d.get(base + "/").status == 200)
+d.close()
+check("used again after closing", d.get(base + "/").status == 200)
+d.close()
+c.close()
+emit f"ask: {right} of {all} right"

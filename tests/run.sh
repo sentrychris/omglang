@@ -66,6 +66,7 @@ BESIDE=(
     folders
     tools
     http
+    http2
     server
     fetch
     websocket

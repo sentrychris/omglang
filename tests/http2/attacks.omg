@@ -1,0 +1,205 @@
+;;;omg
+
+# Clients that want to do harm: what they send costs them little and the server, it is hoped, not much more.
+# Everything is said in bytes made here, and not by std/http/two, so that both do not make the same mistake.
+#
+#     attacks.omg PORT [PID]        # of tests/http2/app.omg, plain, with short times
+#
+# For each: how it ended. With PID it also says what the server has used, on Linux.
+
+import "std/net" as net
+import "std/str" as str
+
+alloc port := int(args[1])
+alloc pid := length(args) > 2 ? args[2] : ""
+
+proc number(n, size) { return to_bytes([n >> 8 * (size - 1 - i) & 255 for i in 0..size]) }
+proc frame(type, flags, id, b := []) { return number(length(b), 3) + to_bytes([type, flags]) + number(id, 4) + to_bytes(b) }
+proc packed(name, value) { return to_bytes([0, length(name)]) + string_bytes(name) + to_bytes([length(value)]) + string_bytes(value) }
+# GET, http, a path and a name
+proc asks(path, method := 0x82) { return to_bytes([method, 0x86, 4, length(path)]) + string_bytes(path) + to_bytes([1, 1, 97]) }
+
+alloc PREFACE := string_bytes("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+alloc HELLO := PREFACE + frame(4, 0, 0) + frame(4, 1, 0)
+alloc CODES := ["no error", "protocol", "internal", "flow", "timeout", "closed", "size", "refused", "cancel", "compression", "connect", "calm"]
+
+class Bad {
+    proc init(first := HELLO) {
+        self.c := net.connect("127.0.0.1", port, {timeout_ms: 5000})
+        self.sent := 0
+        self.over := ""
+        self.buf := to_bytes([])
+        self.answers := 0
+        self.resets := {}
+        self.pongs := 0
+        if length(first) > 0 { self.say(first) }
+    }
+    # false once the server does not listen any more
+    proc say(b) {
+        if self.over != "" { return false }
+        try { self.c.write(b) } except e: NetError { self.over := self.over == "" ? "closed" : self.over }
+        self.sent += length(b)
+        return self.over == ""
+    }
+    # Looks at all that the server says, for up to so long.
+    proc hear(ms := 0) {
+        alloc until := clock_ms() + ms
+        loop self.over == "" {
+            alloc wait := until - clock_ms()
+            alloc got := none
+            if not self.c.waiting(wait < 0 ? 0 : wait) { break }
+            try { got := self.c.read(65536) } except e: NetError { if self.over == "" { self.over := "cut off" } break }
+            if length(got) == 0 { if self.over == "" { self.over := "closed" } break }
+            self.buf := self.buf + got
+            self._look()
+            if ms == 0 { break }
+        }
+        return self
+    }
+    proc _look() {
+        alloc b := self.buf
+        alloc p := 0
+        loop length(b) - p >= 9 {
+            alloc n := b[p] << 16 | b[p + 1] << 8 | b[p + 2]
+            if length(b) - p < 9 + n { break }
+            alloc type := b[p + 3]
+            if type == 1 { self.answers += 1 }
+            if type == 6 { self.pongs += 1 }
+            if type == 3 {
+                alloc code := CODES[b[p + 12]]
+                self.resets[code] := has_key(self.resets, code) ? self.resets[code] + 1 : 1
+            }
+            if type == 7 and b[p + 16] != 0 { self.over := "GOAWAY " + CODES[b[p + 16]] + ": " + bytes_to_string(b[p + 17:p + 9 + n]) }
+            p += 9 + n
+        }
+        self.buf := b[p:]
+    }
+    proc close() { self.c.close() }
+}
+
+proc used() {
+    if pid == "" { return [0, 0] }
+    alloc stat := str.split(read_file(f"/proc/{pid}/stat"), " ")
+    alloc rss := 0
+    for line in str.split(read_file(f"/proc/{pid}/status"), "\n") { if line[:6] == "VmHWM:" { rss := int(str.trim(str.replace(line[6:], "kB", ""))) } }
+    return [(int(stat[13]) + int(stat[14])) * 10, rss // 1024]
+}
+
+alloc [good, all] := [0, 0]
+alloc before := used()
+# `ends`: what the end has to begin with; `most`: how much may have been sent by then. The server may never
+# have had more than 60 MB.
+proc told(name, bad, ends, most, more := "") {
+    # Is the server still there for others, and how quickly?
+    alloc t := clock_ms()
+    alloc other := Bad(HELLO + frame(1, 5, 1, asks("/")))
+    loop other.answers == 0 and other.over == "" and clock_ms() - t < 5000 { other.hear(1) }
+    other.close()
+    t := clock_ms() - t
+    alloc after := used()
+    all += 1
+    alloc right := bad.over[:length(ends)] == ends and bad.sent <= most and other.answers == 1 and t < 1000 and after[1] < 60
+    if right { good += 1 }
+    emit f"{right ? "ok   " : "WRONG"} {name}: {bad.over == "" ? "goes on" : bad.over}{more}; {bad.sent} bytes sent" + (pid == "" ? "" : f"; the server took {after[0] - before[0]} ms, had {after[1]} MB at most; another client waited {t} ms")
+    before := after
+    bad.close()
+}
+# Says the same again and again, with new numbers, until the server has had enough.
+proc flood(make, times, first := HELLO, listens := true) {
+    alloc bad := Bad(first)
+    alloc i := 0
+    loop i < times and bad.over == "" {
+        alloc b := to_bytes([])
+        for _ in 0..50 { b += to_bytes(make(i)) i += 1 }
+        bad.say(b)
+        if listens { bad.hear() }
+    }
+    bad.hear(300)
+    return bad
+}
+
+told("requests that are taken back at once (CVE-2023-44487)", flood(proc(i) { return frame(1, 5, 2 * i + 1, asks("/wait/2000")) + frame(3, 0, 2 * i + 1, [0, 0, 0, 8]) }, 1_000_000), "GOAWAY calm", 400_000)
+told("the server is led to end them: a window by nothing (CVE-2025-8671)", flood(proc(i) { return frame(1, 5, 2 * i + 1, asks("/wait/2000")) + frame(8, 0, 2 * i + 1, [0, 0, 0, 0]) }, 1_000_000), "GOAWAY calm", 400_000)
+told("... a window that is too large", flood(proc(i) { return frame(1, 5, 2 * i + 1, asks("/wait/2000")) + frame(8, 0, 2 * i + 1, [127, 255, 255, 255]) }, 1_000_000), "GOAWAY calm", 400_000)
+told("... more behind the end", flood(proc(i) { return frame(1, 5, 2 * i + 1, asks("/wait/2000")) + frame(0, 0, 2 * i + 1, [1]) }, 1_000_000), "GOAWAY calm", 400_000)
+told("... PRIORITY of a wrong size", flood(proc(i) { return frame(1, 5, 2 * i + 1, asks("/wait/2000")) + frame(2, 0, 2 * i + 1, [1]) }, 1_000_000), "GOAWAY calm", 400_000)
+told("more requests than allowed", flood(proc(i) { return frame(1, 5, 2 * i + 1, asks("/wait/2000")) }, 1_000_000), "GOAWAY calm", 400_000)
+told("headers without an end (CVE-2024-27316)", flood(proc(i) { return frame(9, 0, 1, packed("x-a", "bbbbbbbbbb")) }, 1_000_000, HELLO + frame(1, 1, 1, asks("/"))), "GOAWAY calm", 400_000)
+told("... in empty frames", flood(proc(i) { return frame(9, 0, 1) }, 1_000_000, HELLO + frame(1, 1, 1, asks("/"))), "GOAWAY calm", 400_000)
+told("... in large ones", flood(proc(i) { return frame(9, 0, 1, bytes_repeat(0, 16384)) }, 10_000, HELLO + frame(1, 1, 1, asks("/"))), "GOAWAY calm", 2_000_000)
+told("settings (CVE-2019-9515)", flood(proc(i) { return frame(4, 0, 0) }, 1_000_000), "GOAWAY calm", 400_000)
+told("pings whose answers nobody reads (CVE-2019-9512)", flood(proc(i) { return frame(6, 0, 0, [1, 2, 3, 4, 5, 6, 7, 8]) }, 1_000_000, HELLO, false), "", 5_000_000)
+told("empty DATA (CVE-2019-9518)", flood(proc(i) { return frame(0, 0, 1) }, 1_000_000, HELLO + frame(1, 4, 1, asks("/echo", 0x83))), "GOAWAY calm", 400_000)
+told("PRIORITY", flood(proc(i) { return frame(2, 0, 2 * i + 1, [0, 0, 0, 0, 1]) }, 1_000_000), "GOAWAY calm", 1_000_000)
+told("PRIORITY_UPDATE", flood(proc(i) { return frame(16, 0, 0, [0, 0, 0, 1, 117, 61, 49]) }, 1_000_000), "GOAWAY calm", 1_000_000)
+told("frames that nobody knows", flood(proc(i) { return frame(99, 0, 0) }, 1_000_000), "GOAWAY calm", 1_000_000)
+told("a window that opens byte by byte (CVE-2019-9511)", flood(proc(i) { return frame(8, 0, 1, [0, 0, 0, 1]) }, 300_000, PREFACE + frame(4, 0, 0, [0, 4, 0, 0, 0, 0]) + frame(4, 1, 0) + frame(1, 5, 1, asks("/bytes/900000"))), "GOAWAY calm", 1_000_000)
+
+# --- those who take their time ----------------------------------------------------------------------
+
+proc shown(bad) { return f", {bad.answers} answers, {list_join([f"{n} {code}" for code, n in bad.resets], ", ")}" }
+# Says this, and waits up to so long for the end.
+proc wait_for(say, ms, first := HELLO) {
+    alloc bad := Bad(first)
+    bad.say(say)
+    alloc t := clock_ms()
+    bad.hear(ms)
+    alloc took := clock_ms() - t
+    return [bad, f" after {took // 100 * 100} ms{shown(bad)}"]
+}
+proc many(make) {
+    alloc b := to_bytes([])
+    for i in 0..100 { b += make(2 * i + 1) }
+    return b
+}
+alloc GREAT := PREFACE + frame(4, 0, 0, [0, 4, 127, 255, 255, 255]) + frame(4, 1, 0)
+alloc SHUT := PREFACE + frame(4, 0, 0, [0, 4, 0, 0, 0, 0]) + frame(4, 1, 0)
+
+alloc r := wait_for(frame(1, 1, 1, asks("/")), 3000)
+told("headers whose rest never comes", r[0], "GOAWAY calm: the request headers took", 1000, r[1])
+r := wait_for(to_bytes([0, 0]), 4000)
+told("a frame whose rest never comes", r[0], "closed", 1000, r[1])
+r := wait_for(many(proc(id) { return frame(1, 4, id, asks("/echo", 0x83)) + frame(0, 0, id, bytes_repeat(1, 600)) }), 4000)
+told("a hundred bodies whose rest never comes", r[0], "closed", 100_000, r[1])
+if r[0].answers != 100 { emit "WRONG: each of them gets an answer" good -= 1 }
+r := wait_for(many(proc(id) { return frame(1, 5, id, asks("/pieces/1000")) }), 7000, SHUT)
+told("a hundred answers that nobody takes: no window", r[0], "closed", 100_000, r[1])
+if get(r[0].resets, "cancel") != 100 { emit "WRONG: each of them is ended" good -= 1 }
+r := wait_for(many(proc(id) { return frame(1, 5, id, asks("/bytes/2000000")) }), 1500, SHUT)
+told("... that are 200 MB in all", r[0], "", 100_000, r[1])
+if r[0].answers > 10 { emit "WRONG: they are not made before there is room for them" good -= 1 }
+r := wait_for(many(proc(id) { return frame(1, 5, id, asks("/pieces/1000")) }), 7000, GREAT)
+told("... none for the whole connection", r[0], "closed", 100_000, r[1])
+if get(r[0].resets, "cancel") != 100 { emit "WRONG: each of them is ended" good -= 1 }
+
+proc get(d, key) { return has_key(d, key) ? d[key] : 0 }
+
+# Who does not even read the socket.
+alloc deaf := Bad(GREAT + frame(8, 0, 0, [127, 0, 0, 0]))
+deaf.say(many(proc(id) { return frame(1, 5, id, asks("/pieces/1000")) }))
+sleep_ms(300)
+alloc most := used()[1]
+sleep_ms(2000)
+deaf.hear(1000)
+told("answers that nobody reads", deaf, "c", 100_000, f", up to {most} MB")
+
+# 16,000 times the largest entry of the table, in one byte each (CVE-2016-6581).
+alloc bomb := to_bytes([0x82, 0x86, 4, 1, 47, 1, 1, 97, 0x40, 1, 98, 127]) + number(0, 0) + to_bytes([200, 28]) + bytes_repeat(99, 3783)
+r := wait_for(frame(1, 5, 1, bomb) + many(proc(id) { return frame(1, 5, id + 2, [0x82, 0x86, 0x84, 1, 1, 97] + bytes_repeat(0xbe, 16000)) }), 500)
+told("a header that is unpacked 16,000 times, in 100 requests", r[0], "", 3_000_000, r[1])
+
+# Bodies before the settings were answered.
+r := wait_for(many(proc(id) { return frame(1, 4, id, asks("/echo", 0x83)) + frame(0, 0, id, bytes_repeat(1, 16000)) }), 1000, PREFACE + frame(4, 0, 0))
+told("bodies without an answer to our settings", r[0], "GOAWAY", 3_000_000, r[1])
+r := wait_for(many(proc(id) { return frame(1, 4, id, asks("/echo", 0x83)) + frame(0, 0, id, bytes_repeat(1, 16000)) + frame(0, 0, id, bytes_repeat(1, 16000)) }), 1000)
+told("bodies larger than the window", r[0], "", 5_000_000, r[1])
+
+# Pings do not keep a connection that has nothing to do.
+alloc idle := Bad()
+alloc t := clock_ms()
+loop idle.over == "" and clock_ms() - t < 6000 {
+    idle.say(frame(6, 0, 0, bytes_repeat(0, 8)))
+    idle.hear(100)
+}
+told("nothing but pings", idle, "c", 10_000, f" after {(clock_ms() - t) // 100 * 100} ms")
+emit f"attacks: {good} of {all} right"

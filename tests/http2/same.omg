@@ -1,0 +1,307 @@
+;;;omg
+
+# One program, asked by HTTP/1.1 and by HTTP/2: handlers must not see a difference, nor visitors.
+#
+#     same.omg [PKI]      # with the folder tests/tls/pki: by HTTPS
+#
+# A line is what both have got. Where they differ there are two: same.expected has those that may.
+
+import "std/fetch" as fetch
+import "std/files" as files
+import "std/gzip" as gzip
+import "std/http" as http
+import "std/http/loop.omg" as loop_
+import "std/http/two/engine.omg" as engine
+import "std/http/two/serving.omg" as serving
+import "std/json" as json
+import "std/list" as list
+import "std/net" as net
+import "std/str" as str
+import "std/tasks" as tasks
+import "std/tls" as tls
+import "std/websocket" as websocket
+
+alloc pki := length(args) > 1 ? args[1] : ""
+alloc noted := []
+proc note(line) { if str_find(line, "listening") < 0 { append(noted, line) } }
+# The log: requests without the date, the protocol and the time that it took, errors without the lines
+# of the program.
+proc notes() {
+    alloc all := []
+    for line in noted {
+        if line[:2] == "  " { continue }
+        if str_find(line, " HTTP/") < 0 {
+            append(all, str.join(str.split(line, ": ")[:3], ": "))
+            continue
+        }
+        alloc asked := str.split(line, "\"")
+        alloc said := str.split(str.trim(asked[2]), " ")
+        append(all, f"{asked[1][:str_find(asked[1], " HTTP/")]} {said[0]} {said[1]}")
+    }
+    noted := []
+    if length(all) > 3 and length(list.unique(all)) == 1 { return f"{length(all)} times {all[0]}" }
+    return all == ["(as above)"] ? "" : str.join(all, " / ")
+}
+
+# What handlers do ------------------------------------------------------------------------
+
+alloc app := none
+proc routes() {
+    app.get("/", proc(req) { return http.text(200, "hello\n") })
+    app.any("/echo/*rest", proc(req) {
+        alloc headers := {}
+        for name in list.sort(dict_keys(req.headers)) { if name != "connection" { headers[name] := req.headers[name] } }
+        return http.json(200, {
+            method: req.method, path: req.path, target: req.target, rest: req.params.rest, query: req.query, query_string: req.query_string,
+            host: req.host, headers: headers, body: http.body_text(req), secure: req.secure == (pki != ""), cookies: http.cookies(req), peer: str.split(req.peer, ":")[0]
+        })
+    })
+    app.get("/version", proc(req) { return http.text(200, req.version) })
+    app.get("/headers", proc(req) {
+        return http.response(207, {"Set-Cookie": ["a=1", "b=2"], "X-Up": " Yes ", "Keep-Alive": "timeout=5", "ETag": "\"x\""}, "ok")
+    })
+    app.get("/moved", proc(req) { return http.redirect(302, "/a b") })
+    app.get("/empty", proc(req) { return http.empty(204) })
+    app.get("/large", proc(req) { return http.text(200, str.repeat("0123456789", 10_000)) })
+    app.get("/bad", proc(req) { raise("BadRequest", "not like this") })
+    app.get("/mistake", proc(req) { return http.text(200, [1, 2, 3][7]) })
+    app.get("/nothing", proc(req) { return none })
+    app.get("/line-break", proc(req) { return http.response(200, {"X-A": "a\r\nX-B: b"}, "") })
+    app.get("/late", proc(req) {
+        app.timer(20, proc() { app.respond(req, http.text(200, "later\n")) })
+        return http.pending()
+    })
+    app.get("/slow", proc(req) {
+        try { sleep_ms(5000) } except e: CancelledError {
+            note("told to end")
+            raise()
+        }
+        return http.text(200, "")
+    })
+    app.get("/pieces", proc(req) {
+        return http.stream(200, {"Content-Type": "text/plain"}, proc(out) {
+            for i in 0..5 {
+                out.write(f"{i}, ")
+                sleep_ms(3)
+            }
+            out.write(str.repeat("x", 90_000))
+        })
+    })
+    app.get("/sent", proc(req) {
+        app.timer(5, proc() {
+            app.send(req, "one ")
+            app.timer(5, proc() {
+                app.send(req, "two")
+                app.finish(req)
+            })
+        })
+        return http.stream(200, {})
+    })
+    app.get("/breaks", proc(req) {
+        return http.stream(200, {}, proc(out) {
+            out.write("some")
+            sleep_ms(20)
+            raise("ValueError", "in the middle")
+        })
+    })
+    app.post("/form", proc(req) { return http.json(200, [http.form_all(req), [[f.field, f.name, length(f.body)] for f in http.files(req)]]) })
+    app.get("/ws", proc(req) { return websocket.answer(req, proc(ws) { ws.send("hi") }) })
+    app.files("/files", "tests/http2")
+    app.before(proc(req) { return req.path == "/closed" ? http.text(401, "who are you?\n") : none })
+    app.after(proc(req, res) {
+        res.headers["X-After"] := req.method
+        return none
+    })
+    app.not_found(proc(req) { return http.text(404, f"no {req.path}\n") })
+}
+
+# Those who ask ---------------------------------------------------------------------------
+
+alloc trust := pki == "" ? {} : {tls: {ca: pki + "/ca.pem"}}
+alloc one := fetch.Client({http2: false, compressed: false, redirects: 0, timeout_ms: 4000, **trust})
+alloc two := fetch.Client({http2: pki == "" ? "plain" : true, compressed: false, redirects: 0, timeout_ms: 4000, **trust})
+alloc base := ""
+
+# The small page for an error is one line here.
+proc brief(text) {
+    if text[:9] != "<!doctype" { return str.trim(text) }
+    alloc p := str_find(text, "<p>")
+    return p < 0 ? "a page" : f"a page: {text[p + 3:str_find(text, "</p>")]}"
+}
+proc shown(r, only) {
+    alloc of_one := ["date", "connection", "keep-alive", "transfer-encoding", "content-length", "last-modified", "server"]
+    alloc lines := [f"{h[0]}: {h[1]}" for h in r.header_list if not (str.to_lower(h[0]) in of_one)]
+    alloc text := brief(bytes_to_string(r.bytes()))
+    if length(text) > 400 { text := f"{length(text)} bytes, {str.trim(text[length(text) - 30:])}" }
+    return only ? text : f"{r.status} {r.reason} | {str.join(list.sort([str.to_lower(x[:str_find(x, ":")]) + x[str_find(x, ":"):] for x in lines]), " | ")} | {text}"
+}
+proc both(name, work) {
+    alloc got := []
+    for client in [one, two] {
+        alloc all := ""
+        try { all := work(client) } except e { all := str.replace_all(str.split(f"{e}", "\n")[0], base, "BASE") }
+        for _ in 0..200 { if length(noted) == 0 { sleep_ms(10) } }
+        sleep_ms(20)
+        alloc log := notes()
+        append(got, str.replace_all(log == "" ? all : f"{all} | log: {log}", base[str_find(base, "//") + 2:], "HOST"))
+    }
+    if got[0] == got[1] { emit f"  {name}: {got[0]}" } else {
+        emit f"  {name}"
+        emit f"    1.1: {got[0]}"
+        emit f"    2:   {got[1]}"
+    }
+}
+# A body that comes bit by bit.
+proc pieces(parts) {
+    return proc() { return length(parts) > 0 ? list_pop(parts, 0) : "" }
+}
+proc ask(name, method, path, options := {}, only := false) {
+    both(name, proc(client) {
+        alloc o := {**options}
+        if dict_delete(o, "parts") { o.body := pieces(options.parts[:]) }
+        return shown(client.request(method, base + path, o), only)
+    })
+}
+
+# What fetch does not send: exactly these headers, by an engine of our own.
+proc raw(pairs) {
+    alloc c := net.connect("127.0.0.1", app.port(), {timeout_ms: 2000})
+    alloc e := engine.Engine(true, {max_header_bytes: 65536, max_body_bytes: 0, max_streams: 0, window: 1_000_000, window_all: 1_000_000})
+    alloc out := ""
+    try {
+        alloc s := e.open(pairs, true)
+        loop s.open {
+            c.write(e.take())
+            alloc b := c.read()
+            if length(b) == 0 { return "closed" }
+            e.feed(b)
+            for [what, _] in e.news() { if what == "reset" { return f"ended: {engine.name_of(s.code)}" } }
+        }
+        return f"{s.status} {brief(bytes_to_string(e.whole(s)))}"
+    } finally { c.close() }
+}
+proc raw_one(text) {
+    alloc c := net.connect("127.0.0.1", app.port(), {timeout_ms: 2000})
+    alloc all := ""
+    try {
+        c.write(text)
+        c.finish()
+        loop true {
+            alloc b := c.read()
+            if length(b) == 0 { break }
+            all += bytes_to_string(b)
+        }
+    } finally { c.close() }
+    return f"{str.split(all, " ")[1]} {brief(all[str_find(all, "\r\n\r\n") + 4:])}"
+}
+# The same request in both languages: the lines behind the first one, as they are written in HTTP/1.1.
+proc said(name, method, path, host, lines) {
+    alloc a := raw_one(f"{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n" + str.join([f"{l[0]}: {l[1]}\r\n" for l in lines], "") + "\r\n")
+    alloc b := raw([[":method", method], [":scheme", "http"], [":authority", host], [":path", path]] + [[str.to_lower(l[0]), l[1]] for l in lines])
+    notes()
+    if a == b { emit f"  {name}: {a}" } else {
+        emit f"  {name}"
+        emit f"    1.1: {a}"
+        emit f"    2:   {b}"
+    }
+}
+
+proc beside(options, work) {
+    app := http.server({port: 0, log: note, shutdown_timeout_ms: 300, compress: {gzip: gzip}, http2: pki == "" ? "plain" : true, **(pki == "" ? {} : {tls: tls.server({cert: pki + "/p256.pem", key: pki + "/p256.key"})}), **options})
+    routes()
+    app.start()
+    base := f"{pki == "" ? "http" : "https"}://127.0.0.1:{app.port()}"
+    tasks.group(proc(g) {
+        alloc running := g.start(proc() { app.listen() })
+        try { work() } finally {
+            one.close()
+            two.close()
+            app.stop()
+        }
+        tasks.within(3000, proc() { return running.result() })
+    })
+}
+
+emit "requests"
+beside({}, proc() {
+    ask("the version", "GET", "/version")
+    ask("a path", "GET", "/echo/a%20b/%C3%A9?x=1&x=2&y=a+b", {headers: {"X-Mixed-Case": "Yes", "user-agent": "same", cookie: "a=1; b=2"}}, true)
+    ask("a body", "POST", "/echo/", {body: "né", headers: {"user-agent": "same"}}, true)
+    ask("one in pieces, whose length nobody says", "PUT", "/echo/", {parts: ["ab", "cd", "ef"], headers: {"user-agent": "same"}}, true)
+    ask("another method", "PROPFIND", "/echo/x", {headers: {"user-agent": "same"}}, true)
+    ask("a form", "POST", "/form", {form: {a: "1", b: "é&"}})
+    ask("a form with a file", "POST", "/form", {body: "--x\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\nhello\r\n--x--\r\n", headers: {"content-type": "multipart/form-data; boundary=x"}})
+})
+
+emit "answers"
+beside({}, proc() {
+    ask("a text", "GET", "/")
+    ask("HEAD", "HEAD", "/")
+    ask("headers that come twice, and those of one connection", "GET", "/headers")
+    ask("over there", "GET", "/moved")
+    ask("nothing", "GET", "/empty")
+    ask("a long one", "GET", "/large")
+    ask("no such page", "GET", "/nowhere")
+    ask("no such method there", "DELETE", "/")
+    ask("a hook", "GET", "/closed")
+    ask("BadRequest", "GET", "/bad")
+    ask("a mistake", "GET", "/mistake")
+    ask("no answer", "GET", "/nothing")
+    ask("a line break in a header", "GET", "/line-break")
+    ask("an answer that comes later", "GET", "/late")
+    ask("in pieces", "GET", "/pieces")
+    ask("... with send and finish", "GET", "/sent")
+    ask("... that break off", "GET", "/breaks")
+    ask("packed", "GET", "/large", {headers: {"accept-encoding": "gzip"}, most: 1})
+    ask("a file", "GET", "/files/same.omg", {headers: {range: "bytes=0-6"}}, true)
+    both("two parts of one: a server may send all of it", proc(client) {
+        alloc r := client.get(base + "/files/same.omg", {headers: {range: "bytes=0-2,8-9"}})
+        noted := ["(as above)"]
+        return f"{r.status} {str.split(r.headers["content-type"], ";")[0]}"
+    })
+    ask("one that is not in the folder", "GET", "/files/..%2f..%2fstd/http.omg")
+    both("one that has not changed", proc(client) {
+        alloc r := client.get(base + "/files/app.omg")
+        alloc again := client.get(base + "/files/app.omg", {headers: {"if-none-match": r.headers.etag}}).status
+        noted := ["(as above)"]
+        return f"{r.status} {again}"
+    })
+})
+
+emit "limits"
+beside({max_body_bytes: 1000, handler_timeout_ms: 60, hosts: ["127.0.0.1"], max_requests_per_connection: 4}, proc() {
+    ask("a body that is too large", "POST", "/echo/", {body: str.repeat("x", 1001)})
+    ask("... and nobody has said so", "POST", "/echo/", {parts: [str.repeat("x", 900), str.repeat("x", 900)]})
+    ask("one that is just right", "POST", "/form", {body: str.repeat("x", 1000)})
+    ask("a handler that takes too long", "GET", "/slow")
+    ask("another host", "GET", "/", {headers: {host: "elsewhere.test"}})
+    both("nine requests, four to a connection", proc(client) { return str.join([f"{client.get(base + "/").status}" for _ in 0..9], " ") })
+    both("... at the same time", proc(client) { return str.join([f"{r.status}" for r in tasks.map(list_repeat("/", 40), proc(path) { return client.get(base + path) }, 10)], " ") })
+})
+
+emit "WebSockets"
+beside({}, proc() {
+    alloc ws := websocket.connect(str.replace_all(base, "http", "ws") + "/ws", trust)
+    emit f"  by HTTP/1.1, at the same port: {ws.receive()}"
+    ws.close()
+    ask("a page where one is", "GET", "/ws")
+})
+
+emit "the numbers that serving.omg has from loop.omg"
+emit f"  {[loop_.BODY, loop_.WAITING, loop_.SENDING, loop_.STREAM, loop_.CLOSED] == [serving.BODY, serving.WAITING, serving.SENDING, serving.STREAM, serving.CLOSED]}"
+
+if pki == "" {
+    emit "headers that fetch does not send like this"
+    beside({}, proc() {
+        # What browsers do, and what curl does.
+        said("cookies one by one, and headers that come again", "GET", "/echo/", "site.test:81", [["Cookie", "a=1"], ["X-Many", "x"], ["Cookie", "b=2"], ["X-MANY", "y"], ["cookie", "c=3"]])
+        said("the name of the host with odd characters", "GET", "/", "a b", [])
+        said("two lengths", "GET", "/", "a", [["Content-Length", "1"], ["Content-Length", "2"]])
+        said("a space in front of the value", "GET", "/echo/", "a", [["X-A", "  b "]])
+        said("no such protocol", "GET", "/", "a", [["Expect", "miracles"]])
+        said("OPTIONS for all of it", "OPTIONS", "*", "a", [])
+        said("a method that is none", "G(T", "/", "a", [])
+        said("a hundred headers and one", "GET", "/", "a", [[f"x-{i}", "1"] for i in 0..101])
+        said("20,000 bytes of headers", "GET", "/", "a", [["x-a", str.repeat("1", 10_000)], ["x-b", str.repeat("1", 10_000)]])
+    })
+}
