@@ -1,0 +1,548 @@
+;;;omg
+
+# Procs, classes and names for types with type parameters (ADR 75), for the fuzzer, as
+# text. A program is made from its types: first what a proc takes and gives, then
+# something in it that is of that type, from what there is at hand. So it is right, and
+# `omg --check` may say nothing at all about it. In every second one a single place gets
+# something that does not fit, and there it has to say something.
+#
+# A type is ["Int"] (also "Float", "String", "Bool", "Any"), ["list", t], ["dict", t],
+# ["opt", t], ["or", a, b], ["proc", [what it takes], what it gives], ["param", name] or
+# ["of", name, [types]].
+
+alloc pa_below := none
+alloc pa_id := 0
+alloc pa_names := 0
+alloc pa_classes := {}      # name: {params, bounds, parent, takes, fields, methods}
+alloc pa_aliases := {}      # name: [params, type]
+alloc pa_shapes := {}       # name: [parameter, name of the method, what it gives]
+alloc pa_procs := {}        # name: {params, bounds, takes, gives}
+alloc pa_to_plant := false  # a mistake is still to be put in
+alloc pa_rigid := false     # inside something with type parameters, where less is certain
+alloc pa_fuel := 0
+
+proc below(n) { return pa_below(n) }
+proc chance(percent) { return below(100) < percent }
+proc pick(xs) { return xs[below(length(xs))] }
+proc fresh(name) { pa_names += 1  return f"{name}{pa_id}_{pa_names}" }
+
+alloc BASE := [["Int"], ["Float"], ["String"], ["Bool"]]
+alloc LITERALS := freeze({Int: ["0", "7", "-3", "1 << 40"], Float: ["0.5", "2.0", "-1.25"], String: ["\"\"", "\"ab\"", "\"ü\""], Bool: ["true", "false"], Any: ["none", "5", "\"any\"", "[1]"]})
+
+proc written(t) {
+    match t[0] {
+        case "list" { return f"[{written(t[1])}]" }
+        case "dict" { return f"{{{written(t[1])}}}" }
+        case "opt" { return t[1][0] in ["or", "proc"] ? f"({written(t[1])})?" : written(t[1]) + "?" }
+        case "or" { return list_join([p[0] == "proc" ? f"({written(p)})" : written(p) for p in t[1:]], " | ") }
+        case "proc" { return f"proc({list_join([written(p) for p in t[1]], ", ")}): {t[2][0] == "or" ? "(" + written(t[2]) + ")" : written(t[2])}" }
+        case "param" { return t[1] }
+        case "of" { return t[1] + (length(t[2]) == 0 ? "" : f"<{list_join([written(p) for p in t[2]], ", ")}>") }
+    }
+    return t[0]
+}
+
+# `t` with types in place of its parameters.
+proc put_in(t, given) {
+    match t[0] {
+        case "param" { return given[t[1]] ?? t }
+        case "list", "dict", "opt" { return [t[0], put_in(t[1], given)] }
+        case "or" { return ["or", put_in(t[1], given), put_in(t[2], given)] }
+        case "proc" { return ["proc", [put_in(p, given) for p in t[1]], put_in(t[2], given)] }
+        case "of" { return ["of", t[1], [put_in(p, given) for p in t[2]]] }
+    }
+    return t
+}
+
+proc handed(names, types) { return {n: types[i] for i, n in names} }
+
+# What a name for a type stands for.
+proc plain(t) {
+    loop t[0] == "of" and has_key(pa_aliases, t[1]) {
+        alloc [params, type] := pa_aliases[t[1]]
+        t := put_in(type, handed(params, t[2]))
+    }
+    return t
+}
+
+# Which types make `pattern` out of `t`? Adds them to `given`, or says false.
+proc matches(pattern, t, given) {
+    if pattern[0] == "param" {
+        if has_key(given, pattern[1]) { return given[pattern[1]] == t }
+        given[pattern[1]] := t
+        return true
+    }
+    if pattern[0] != t[0] { return false }
+    match t[0] {
+        case "list", "dict", "opt" { return matches(pattern[1], t[1], given) }
+        case "or" { return matches(pattern[1], t[1], given) and matches(pattern[2], t[2], given) }
+        case "of" {
+            if pattern[1] != t[1] { return false }
+            for i, p in pattern[2] { if matches(p, t[2][i], given) == false { return false } }
+            return true
+        }
+    }
+    return pattern == t
+}
+
+# Everything that an object of this type has, with what it is: [[name, type]] for
+# fields, [[name, params, takes, gives]] for methods.
+proc members(t) {
+    alloc fields := []
+    alloc methods := []
+    loop t != none {
+        alloc c := pa_classes[t[1]]
+        alloc given := handed(c.params, t[2])
+        for [name, type] in c.fields { append(fields, [name, put_in(type, given)]) }
+        for [name, params, takes, gives] in c.methods { append(methods, [name, params, [put_in(p, given) for p in takes], put_in(gives, given)]) }
+        t := c.parent == none ? none : put_in(c.parent, given)
+    }
+    return [fields, methods]
+}
+
+# --- Types ----------------------------------------------------------------
+
+proc is_of(t, names) { return t[0] == "of" and has_key(names, t[1]) }
+
+# A type to put in for a parameter that has to be `bound`.
+proc argument_for(bound, params, deep) {
+    if bound != none { return pick([["Int"], ["Float"]]) }
+    return some_type(params, deep + 1)
+}
+
+proc some_type(params, deep) {
+    if length(params) > 0 and chance(45) { return ["param", pick(params)] }
+    if deep > 2 or chance(45) { return pick(BASE) }
+    match below(9) {
+        case 0, 1, 2 { return ["list", some_type(params, deep + 1)] }
+        case 3 { return ["dict", some_type(params, deep + 1)] }
+        case 4 {
+            alloc inner := some_type(params, deep + 1)
+            return plain(inner)[0] in ["opt", "param"] or inner[0] == "Any" ? inner : ["opt", inner]
+        }
+        case 5, 6 {
+            if length(pa_classes) == 0 { return pick(BASE) }
+            alloc name := pick(dict_keys(pa_classes))
+            return ["of", name, [argument_for(b, params, deep) for b in pa_classes[name].bounds]]
+        }
+        case 7 {
+            if length(pa_aliases) == 0 { return pick(BASE) }
+            alloc name := pick(dict_keys(pa_aliases))
+            return ["of", name, [some_type(params, deep + 1) for p in pa_aliases[name][0]]]
+        }
+        case 8 { return ["proc", [some_type(params, deep + 1) for i in 0..1 + below(2)], some_type(params, deep + 1)] }
+    }
+}
+
+# --- Something of a type --------------------------------------------------
+#
+# `env` has the names that can be used: [[text, type]]. All these give a text, or none
+# when nothing of that type can be made here.
+
+proc made(t, env, deep := 0) {
+    pa_fuel -= 1
+    if deep > 5 or pa_fuel < 0 { return at_once(t, env, deep) }
+    alloc ways := below(10)
+    if ways < 4 {
+        alloc found := at_hand(t, env, deep)
+        if found != none { return found }
+    }
+    if ways < 7 {
+        alloc found := from_call(t, env, deep)
+        if found != none { return found }
+    }
+    if ways == 7 {
+        alloc a := made(t, env, deep + 1)
+        alloc b := made(t, env, deep + 1)
+        if a != none and b != none { return f"({made(["Bool"], env, deep + 3)} ? {a} : {b})" }
+    }
+    return at_once(t, env, deep)
+}
+
+proc all_made(types, env, deep) {
+    alloc out := []
+    for t in types {
+        alloc one := made(t, env, deep)
+        if one == none { return none }
+        append(out, one)
+    }
+    return out
+}
+
+# A name, or what is in something that has one.
+proc at_hand(t, env, deep) {
+    alloc found := []
+    for [text, type] in env {
+        if type == t { append(found, text) append(found, text) }
+        type := plain(type)
+        if type == t { append(found, text) }
+        if type[0] == "list" and type[1] == t { append(found, text + "[0]") }
+        if type[0] == "opt" and type[1] == t {
+            alloc other := t[0] in LITERALS ? pick(LITERALS[t[0]]) : none
+            if other != none { append(found, f"({text} ?? {other})") }
+        }
+        if deep < 4 and type[0] == "proc" and type[2] == t {
+            alloc args := all_made(type[1], env, deep + 2)
+            if args != none { append(found, f"{text}({list_join(args, ", ")})") }
+        }
+        if is_of(type, pa_classes) {
+            alloc [fields, methods] := members(type)
+            for [name, its] in fields { if its == t { append(found, text + "." + name) } }
+            for [name, params, takes, gives] in methods {
+                if params == [] and gives == t and (deep < 4 or takes == []) {
+                    alloc args := all_made(takes, env, deep + 2)
+                    if args != none { append(found, f"{text}.{name}({list_join(args, ", ")})") }
+                }
+            }
+        }
+    }
+    return length(found) == 0 ? none : pick(found)
+}
+
+# What a proc with type parameters gives, or a method of an object made for it.
+proc from_call(t, env, deep) {
+    alloc names := [name for name in dict_keys(pa_procs)]
+    for tries in 0..3 {
+        if length(names) == 0 { return none }
+        alloc name := pick(names)
+        alloc p := pa_procs[name]
+        alloc given := {}
+        if matches(p.gives, t, given) == false { continue }
+        alloc fits := true
+        for i, param in p.params {
+            if has_key(given, param) == false { given[param] := argument_for(p.bounds[i], [], 2) }
+            if p.bounds[i] != none and given[param] in [["Int"], ["Float"]] == false { fits := false }
+        }
+        if fits == false { continue }
+        alloc args := all_made([put_in(a, given) for a in p.takes], env, deep + 1)
+        if args != none { return f"{name}({list_join(args, ", ")})" }
+    }
+    return none
+}
+
+proc at_once(t, env, deep) {
+    if deep > 9 { return at_hand(t, [], deep) }
+    match t[0] {
+        case "Int", "Float", "String", "Bool", "Any" { return pick(LITERALS[t[0]]) }
+        case "param" { return at_hand(t, env, deep) }
+        case "opt" { return chance(25) ? "none" : made(t[1], env, deep + 1) ?? "none" }
+        case "or" { return made(t[1 + below(2)], env, deep + 1) }
+        case "list" {
+            alloc items := all_made([t[1] for i in 0..1 + below(2)], env, deep + 1)
+            return items == none ? none : f"[{list_join(items, ", ")}]"
+        }
+        case "dict" {
+            alloc value := made(t[1], env, deep + 1)
+            return value == none ? none : f"{{{pick(["a", "b", "\"c d\""])}: {value}}}"
+        }
+        case "proc" {
+            alloc names := [fresh("p") for a in t[1]]
+            alloc body := made(t[2], env + [[n, t[1][i]] for i, n in names], deep + 2)
+            if body == none { return none }
+            alloc types := chance(70)
+            alloc head := list_join([n + (types ? ": " + written(t[1][i]) : "") for i, n in names], ", ")
+            return f"proc({head}){chance(50) ? ": " + result(t[2]) : ""} {{ return {body} }}"
+        }
+        case "of" {
+            if has_key(pa_aliases, t[1]) { return made(plain(t), env, deep + 1) }
+            if has_key(pa_shapes, t[1]) {
+                alloc [param, method, gives] := pa_shapes[t[1]]
+                for name, c in pa_classes {
+                    if length(c.params) == 1 and c.bounds == [none] and c.parent == none { return made(["of", name, t[2]], env, deep + 1) }
+                }
+                return none
+            }
+            alloc args := all_made(takes_of(t), env, deep + 1)
+            return args == none ? none : f"{t[1]}({list_join(args, ", ")})"
+        }
+    }
+}
+
+proc result(t) { return t[0] == "or" ? "(" + written(t) + ")" : written(t) }
+
+proc takes_of(t) {
+    loop true {
+        alloc c := pa_classes[t[1]]
+        alloc given := handed(c.params, t[2])
+        if c.takes != none { return [put_in(p, given) for p in c.takes] }
+        if c.parent == none { return [] }
+        t := put_in(c.parent, given)
+    }
+}
+
+# --- Declarations ---------------------------------------------------------
+
+proc params_text(params, bounds) {
+    return length(params) == 0 ? "" : f"<{list_join([p + (bounds[i] == none ? "" : ": " + bounds[i]) for i, p in params], ", ")}>"
+}
+
+proc some_params(most) {
+    alloc names := [["T"], ["A", "B"], ["K", "V", "R"]][below(most)]
+    return [names, [chance(20) ? "Num" + pa_id : none for n in names]]
+}
+
+proc an_alias() {
+    alloc name := fresh("Name")
+    alloc [params, _] := some_params(2)
+    alloc type := some_type(params, 0)
+    if type[0] == "param" { type := ["opt", type] }
+    pa_aliases[name] := [params, type]
+    return f"type {name}{params_text(params, [none for p in params])} := {written(type)}"
+}
+
+proc a_class() {
+    alloc name := fresh("Box")
+    alloc [params, bounds] := some_params(2)
+    alloc parent := none
+    alloc parents := [p for p in dict_keys(pa_classes) if pa_classes[p].parent == none]
+    if length(parents) > 0 and chance(35) {
+        alloc above := pick(parents)
+        parent := ["of", above, [argument_for(b, params, 1) for b in pa_classes[above].bounds]]
+    }
+    alloc main := ["param", params[0]]
+    alloc held := fresh("held")
+    alloc many := fresh("many")
+    alloc c := {params: params, bounds: bounds, parent: parent, takes: none, fields: [], methods: []}
+    alloc lines := []
+    if parent == none {
+        c.takes := [main]
+        c.fields := [[held, main], [many, ["list", main]]]
+        append(lines, f"alloc {held}: {params[0]}")
+        append(lines, f"alloc {many}: [{params[0]}] := []")
+        append(lines, f"proc init(x: {params[0]}) {{ self.{held} := x  self.{many} := [x] }}")
+        append(c.methods, ["get", [], [], main])
+        append(lines, f"proc get(): {params[0]} {{ return self.{held} }}")
+        if chance(70) {
+            append(c.methods, ["put", [], [main], ["of", name, [["param", p] for p in params]]])
+            append(lines, f"proc put(x: {params[0]}): {written(c.methods[-1][3])} {{ self.{held} := x  append(self.{many}, x)  return self }}")
+        }
+        if chance(60) and length(params) == 1 and bounds[0] == none {
+            append(c.methods, ["change", ["U"], [["proc", [main], ["param", "U"]]], ["of", name, [["param", "U"]]]])
+            append(lines, f"proc change<U>(f: proc({params[0]}): U): {name}<U> {{ return {name}(f(self.{held})) }}")
+        }
+    }
+    pa_classes[name] := c
+    # More methods, from what an object has.
+    pa_rigid := true
+    alloc self_type := ["of", name, [["param", p] for p in params]]
+    for i in 0..below(3) {
+        alloc takes := [some_type(params, 1) for j in 0..below(3)]
+        alloc names := [fresh("a") for t in takes]
+        alloc gives := some_type(params, 1)
+        pa_fuel := 12
+        alloc body := made(gives, [["self", self_type]] + [[n, takes[j]] for j, n in names])
+        if body == none { continue }
+        alloc method := fresh("m")
+        append(c.methods, [method, [], takes, gives])
+        append(lines, f"proc {method}({list_join([n + ": " + written(takes[j]) for j, n in names], ", ")}): {result(gives)} {{ return {body} }}")
+    }
+    pa_rigid := false
+    return f"class {name}{params_text(params, bounds)}{parent == none ? "" : " extends " + written(parent)} {{ {list_join(lines, "\n")} }}"
+}
+
+proc a_shape() {
+    alloc name := fresh("Has")
+    pa_shapes[name] := ["T", "get", ["param", "T"]]
+    return f"interface {name}<T> {{ proc get(): T }}"
+}
+
+# Some statements, which add to `env`.
+proc some_statements(env, params, many) {
+    alloc lines := []
+    for i in 0..many {
+        alloc v := fresh("v")
+        alloc t := some_type(params, 0)
+        pa_fuel := 12
+        match below(6) {
+            case 0, 1, 2 {
+                alloc value := made(t, env)
+                if value == none { continue }
+                append(lines, f"alloc {v}: {written(t)} := {value}")
+                append(env, [v, t])
+            }
+            case 3 {
+                alloc lists := [e for e in env if plain(e[1])[0] == "list"]
+                if length(lists) == 0 { continue }
+                alloc [from, type] := pick(lists)
+                alloc x := fresh("x")
+                alloc item := made(t, env + [[x, plain(type)[1]]])
+                if item == none { continue }
+                append(lines, f"alloc {v}: [{written(t)}] := []")
+                append(lines, f"for {x}{chance(50) ? ": " + written(plain(type)[1]) : ""} in {from} {{ append({v}, {item}) }}")
+                append(env, [v, ["list", t]])
+            }
+            case 4 {
+                alloc boxes := [e for e in env if is_of(e[1], pa_classes)]
+                if length(boxes) == 0 { continue }
+                alloc [box, type] := pick(boxes)
+                alloc puts := [m for m in members(type)[1] if m[0] == "put"]
+                if length(puts) == 0 { continue }
+                alloc value := made(puts[0][2][0], env)
+                if value != none { append(lines, f"{box}.put({value})") }
+            }
+            case 5 { append(lines, a_change(v)) }
+        }
+    }
+    return lines
+}
+
+# Something of this type that is made of nothing but what stands there: no variable and no result
+# with a type has it.
+proc plainly(t) {
+    t := plain(t)
+    match t[0] {
+        case "Int", "Float", "String", "Bool", "Any" { return pick(LITERALS[t[0]]) }
+        case "opt", "or" { return plainly(t[1]) }
+        case "list", "dict" {
+            alloc one := plainly(t[1])
+            return one == none ? none : (t[0] == "list" ? f"[{one}]" : f"{{a: {one}}}")
+        }
+        case "of" {
+            if has_key(pa_shapes, t[1]) { return none }
+            alloc args := [plainly(a) for a in takes_of(t)]
+            return none in args ? none : f"{t[1]}({list_join(args, ", ")})"
+        }
+    }
+    return none
+}
+
+# A list goes into a proc and comes out again as a `T`, into a variable without a type. Nobody has said
+# what may be in it, so it gets something else. `--check` may say nothing about that.
+proc a_change(v) {
+    alloc names := [name for name, p in pa_procs if p.gives[0] == "param" or p.gives[0] == "list" and p.gives[1][0] == "param"]
+    if names == [] { return "" }
+    alloc name := pick(names)
+    alloc p := pa_procs[name]
+    alloc one := p.gives[0] == "param" ? p.gives[1] : p.gives[1][1]
+    alloc given := {param: pick([["Int"], ["String"], ["list", ["Float"]]]) for param in p.params}
+    given[one] := pick([["list", ["Int"]], ["dict", ["Int"]], ["list", ["list", ["Int"]]]])
+    for i, param in p.params { if p.bounds[i] != none { given[param] := ["Int"] } }
+    if given[one] == ["Int"] { return "" }
+    alloc args := [plainly(put_in(a, given)) for a in p.takes]
+    if none in args { return "" }
+    alloc call := f"{name}({list_join(args, ", ")})"
+    alloc change := given[one][0] == "dict" ? ".a := \"other\"" : (given[one][1][0] == "list" and chance(60) ? "[0]" : "")
+    change := change[:1] == "." ? v + change : f"append({v}{change}, \"other\")"
+    if p.gives[0] == "param" { return f"alloc {v} := {call}\n{change}" }
+    return f"for {v} in {call} {{ {change} }}"
+}
+
+proc a_proc() {
+    alloc name := fresh("of")
+    alloc [params, bounds] := some_params(3)
+    alloc takes := [some_type(params, 0) for i in 0..below(3)]
+    # Each parameter stands somewhere, so that a call can say what it is.
+    for p in params { append(takes, chance(60) ? ["param", p] : some_shape(p)) }
+    alloc names := [fresh("a") for t in takes]
+    alloc env := [[n, takes[i]] for i, n in names]
+    pa_rigid := true
+    alloc lines := some_statements(env, params, below(3))
+    alloc gives := some_type(params, 0)
+    pa_fuel := 15
+    alloc body := made(gives, env)
+    if body == none {
+        gives := takes[-1]
+        body := names[-1]
+    }
+    pa_rigid := false
+    append(lines, f"return {body}")
+    pa_procs[name] := {params: params, bounds: bounds, takes: takes, gives: gives}
+    return f"proc {name}{params_text(params, bounds)}({list_join([n + ": " + written(takes[i]) for i, n in names], ", ")}): {result(gives)} {{ {list_join(lines, "\n")} }}"
+}
+
+proc some_shape(p) {
+    alloc free := [name for name, c in pa_classes if length(c.params) == 1 and c.bounds == [none]]
+    if length(pa_shapes) > 0 and length([n for n in free if pa_classes[n].parent == none]) > 0 and chance(30) { return ["of", pick(dict_keys(pa_shapes)), [["param", p]]] }
+    return length(free) > 0 and chance(50) ? ["of", pick(free), [["param", p]]] : ["list", ["param", p]]
+}
+
+# Something that is printed the same everywhere: no proc is in it.
+proc shown(text, t, deep := 0) {
+    t := plain(t)
+    if t[0] in LITERALS { return text }
+    if is_of(t, pa_classes) and deep < 3 { return shown(text + ".get()", [m for m in members(t)[1] if m[0] == "get"][0][3], deep + 1) }
+    return f"type_of({text})"
+}
+
+# --- Mistakes -------------------------------------------------------------
+
+# A type that has nothing in common with `t`, or none.
+proc other_than(t) {
+    t := plain(t)
+    if t[0] in ["Any", "param", "or", "opt"] { return none }
+    if t[0] == "proc" or is_of(t, pa_classes) or is_of(t, pa_shapes) { return pick([["Int"], ["String"]]) }
+    return pick([b for b in BASE + [["list", ["Int"]]] if b[0] != t[0]])
+}
+
+# Is something in this text of a class with a type parameter that nothing which it is made with
+# speaks of? Then the parameter can be anything, and nothing is certain.
+proc is_open(text) {
+    for name, c in pa_classes {
+        alloc said := [type for type in takes_of(["of", name, [["param", p] for p in c.params]])]
+        for p in c.params { if (name + "(") in text and p not in list_join([written(t) for t in said], " ") { return true } }
+    }
+    return false
+}
+
+# A line that is wrong, and that what a call gives or takes shows to be wrong.
+proc a_mistake(env) {
+    for tries in 0..20 {
+        pa_fuel := 20
+        alloc v := fresh("bad")
+        if chance(50) {
+            # `--check` looks three brackets deep, so not further.
+            alloc t := some_type([], 1)
+            alloc wrong := other_than(t)
+            alloc value := from_call(t, env, 4)
+            if wrong != none and value != none and not is_open(value) { return f"alloc {v}: {written(wrong)} := {value}" }
+        } else {
+            alloc boxes := [e for e in env if is_of(e[1], pa_classes)]
+            if length(boxes) == 0 { continue }
+            alloc [box, type] := pick(boxes)
+            alloc methods := [m for m in members(type)[1] if length(m[1]) == 0 and length(m[2]) > 0]
+            if length(methods) == 0 { continue }
+            alloc [name, _, takes, gives] := pick(methods)
+            alloc at := below(length(takes))
+            alloc wrong := other_than(takes[at])
+            if wrong == none { continue }
+            alloc args := all_made(takes, env, 4)
+            if args == none { continue }
+            args[at] := made(wrong, [], 5)
+            if is_open(args[at]) { continue }
+            return f"{box}.{name}({list_join(args, ", ")})"
+        }
+    }
+    return ""
+}
+
+# [text, whether there is a mistake in it]
+proc write(random_below, many, plant) {
+    pa_below := random_below
+    pa_names := 0
+    alloc planted := false
+    alloc text := []
+    for id in 0..many {
+        pa_id := id
+        pa_classes := {}
+        pa_aliases := {}
+        pa_shapes := {}
+        pa_procs := {}
+        append(text, f"type Num{id} := Int | Float")
+        for i in 0..2 + below(3) {
+            append(text, pick([an_alias, a_class, a_class, a_shape])())
+        }
+        for i in 0..2 + below(4) { append(text, a_proc()) }
+        alloc env := []
+        alloc lines := some_statements(env, [], 4 + below(8))
+        for [name, t] in env { append(lines, f"out({shown(name, t)})") }
+        if plant and planted == false {
+            alloc line := a_mistake(env)
+            if line != "" {
+                planted := true
+                append(lines, f"proc wrong{id}() {{ {line} }}\nwrong{id}()")
+            }
+        }
+        append(text, f"try {{ {list_join(lines, "\n")} }} except e{id} {{ caught(e{id}) }}")
+    }
+    return [list_join(text, "\n"), planted]
+}
