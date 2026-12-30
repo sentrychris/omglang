@@ -1,0 +1,674 @@
+;;;omg
+
+# tools/code/search/editor.omg
+#
+# A search editor: a page with the fields of a search at the top and below them all
+# that was found as one text, with the lines around each match. The text can be
+# changed, copied and saved as a file (`.code-search`) that holds the question too.
+#
+#     alloc p := wb.editors.open(editor.fresh(wb), {pinned: true})
+#     p.set_question({text: "found", context: 2})
+#     p.run({})
+#
+# Two models: `body` is the text that one sees. For a file there is the one of the
+# file service besides, which holds the question and the text as they lie on the
+# disk; it follows when others write to the file and is only changed for saving.
+# What a page is that has no file yet: "search-editor:Search-1".
+
+import "std/list" as lists
+import "std/path" as path
+import "std/str" as str
+import "../../draw/canvas.omg" as canvas
+import "../../lib/utf8.omg" as utf8
+import "../../ui/core.omg" as core
+import "../../ui/theme.omg" as theme
+import "../base/event.omg" as event
+import "../base/uri.omg" as uris
+import "../base/util.omg" as util
+import "../files/labels.omg" as labels
+import "../work/groups.omg" as groups
+import "../work/look.omg" as look
+import "../work/prose.omg" as prose
+import "../work/signs.omg" as signs
+import "../work/tool.omg" as tool
+import "asking.omg" as asking
+import "client.omg" as client
+import "colours.omg" as colours
+import "fields.omg" as fields
+import "listing.omg" as listing
+import "view.omg" as view
+
+alloc KIND := "workbench.editor.searchEditor"
+alloc SCHEME := "search-editor"
+alloc ENDING := ".code-search"
+alloc LANGUAGE := "search-result"
+alloc MARKS := "search editor"
+alloc SHOWN := 12                      # characters of the question in the title
+alloc KEPT := 200000                   # so many characters of a text without a file come back after a restart, and
+alloc KEPT_MARKS := 5000               # so many marks
+
+look.define({"debugTokenExpression.string": ["#ce9178", "#a31515", "#f48771", "#a31515"], "debugTokenExpression.number": ["#b5cea8", "#098658", "#89d185", "#098658"]})
+if not signs.drawn("list-selection") {
+    signs.OWN["list-selection"] := [["line", [2.4, 3.4, 13.6, 3.4]], ["line", [2.4, 12.6, 13.6, 12.6]], ["box", 2.4, 6, 11.2, 4, 0]]
+}
+
+# An address for a new one.
+proc fresh(wb): String {
+    alloc n := 1
+    proc is_taken(uri) { return wb.files.get(uri) != none or wb.files.backup != none and wb.files.has_backup(uri) }
+    loop is_taken(f"{SCHEME}:Search-{n}") { n += 1 }
+    return f"{SCHEME}:Search-{n}"
+}
+
+# How many lines around a match: a field for a number.
+class Count extends fields.Words {
+    proc put_in(cps, kind) { return super.put_in([c for c in cps if c >= 48 and c <= 57], kind) }
+    proc number(): Int { return listing.number(self.text()) }
+    proc key(name: String, held: Int): Bool {
+        if held == 0 and (name == "up" or name == "down") {
+            alloc n := self.number() + (name == "up" ? 1 : -1)
+            if n >= 0 {
+                self.put_text("" + n)
+                self.told_change()
+            }
+            return true
+        }
+        return super.key(name, held)
+    }
+}
+
+# The fields above the text.
+class Head extends core.Widget {
+    alloc role := "group"
+    alloc titles := []
+    proc init(page) {
+        super.init()
+        alloc wb := page.wb
+        self.name := "Search"
+        proc typed() { return page.typed() }
+        proc enter() { return page.run({}) }
+        proc changed(on) { return page.run({stay: true}) }
+        proc tip(words, id) { return wb.keys.with_label(words, id) }
+        self.query := fields.Words("Search", {rows: 6, past: past(wb, "search"), hint: "Search", on_change: typed, on_enter: enter, context: {searchInputBoxFocus: true}})
+        self.same_case := self.query.add_switch({icon: "case-sensitive", tip: tip("Match Case", "toggleSearchEditorCaseSensitive"), fn: changed})
+        self.word := self.query.add_switch({icon: "whole-word", tip: tip("Match Whole Word", "toggleSearchEditorWholeWord"), fn: changed})
+        self.regex := self.query.add_switch({icon: "regex", tip: tip("Use Regular Expression", "toggleSearchEditorRegex"), fn: changed})
+        self.around := tool.Tool({icon: "list-selection", tip: tip("Toggle Context Lines", "toggleSearchEditorContextLines"), on: false, run: proc() { page.run({stay: true}) }})
+        self.count := Count("Context Lines", {start: "1", on_change: proc() {
+            self.around.turn_on(self.count.number() > 0)
+            page.typed()
+        }, on_enter: enter})
+        self.count.tip := "Number of lines that are shown before and after each match"
+        self.more := tool.Tool({icon: "ellipsis", tip: tip("Toggle Search Details", "workbench.action.search.toggleQueryDetails"), run: proc() { page.show_details(not self.includes.shown, true) }})
+        self.includes := fields.Words("files to include", {past: past(wb, "include"), hint: "e.g. *.ts, src/**/include", on_change: typed, on_enter: enter, context: {patternIncludesInputBoxFocus: true}})
+        self.only_open := self.includes.add_switch({icon: "book", tip: "Search only in Open Editors", fn: changed})
+        self.excludes := fields.Words("files to exclude", {past: past(wb, "exclude"), hint: "e.g. *.ts, src/**/exclude", on_change: typed, on_enter: enter, context: {patternExcludesInputBoxFocus: true}})
+        self.use_excludes := self.excludes.add_switch({icon: "exclude", tip: "Use Exclude Settings and Ignore Files", on: true, fn: changed})
+        self.words := prose.Prose("", {on_link: proc(href) { page.follow_link(href) }})
+        for w in [self.query, self.around, self.count, self.more, self.includes, self.excludes, self.words] { self.add(w) }
+        self.includes.show(false)
+        self.excludes.show(false)
+        self.words.show(false)
+    }
+    proc wide() { return [theme.px(120), theme.px(400)] }
+    proc tall(w: Int) {
+        alloc h := self.lay(self.x, self.y, w, false)
+        return [h, h]
+    }
+    proc arrange() { return self.lay(self.x, self.y, self.w, true) }
+    # Puts all in its place, or only says how high that is.
+    proc lay(x: Int, y: Int, w: Int, now: Bool): Int {
+        proc put(k, x2, y2, w2, h2) { return now ? k.put(x2, y2, w2, h2) : none }
+        alloc from := y
+        alloc left := x + theme.px(19)
+        alloc room := core.most_of(theme.px(60), w - theme.px(19 + 12))
+        alloc side := theme.px(22 + 4 + 44)
+        y += theme.px(6)
+        alloc h := self.query.heights(room - side - theme.px(5))[1]
+        put(self.query, left, y, room - side - theme.px(5), h)
+        put(self.around, left + room - side, y + theme.px(2), theme.px(22), theme.px(22))
+        put(self.count, left + room - theme.px(44), y, theme.px(44), theme.px(26))
+        y += h + theme.px(4)
+        put(self.more, left + room - theme.px(22), y, theme.px(22), theme.px(18))
+        if now { self.titles := [] }
+        if self.includes.shown {
+            for [field, title] in [[self.includes, "files to include"], [self.excludes, "files to exclude"]] {
+                if now { append(self.titles, [title, left, y, room - theme.px(26)]) }
+                y += theme.px(20)
+                alloc h2 := field.heights(room)[1]
+                put(field, left, y, room, h2)
+                y += h2 + theme.px(4)
+            }
+            y += theme.px(6)
+        } else { y += theme.px(18) }
+        if self.words.shown {
+            alloc h3 := self.words.heights(room)[1]
+            put(self.words, left, y, room, h3)
+            y += h3 + theme.px(8)
+        }
+        return y - from
+    }
+    proc paint() {
+        for [title, x, y, w] in self.titles { core.text_in(utf8.cps(title), "small", x, y, w, theme.px(18), "start", look.c["foreground"]) }
+        return none
+    }
+    proc fields(): List { return self.includes.shown ? [self.query, self.includes, self.excludes] : [self.query] }
+}
+# What was written in the fields before is the same as in the view.
+proc past(wb, which: String) {
+    alloc all := wb.storage.of_folder.get("search.history", {})
+    return fields.Past(all[which] ?? [], proc(list) {
+        alloc now := wb.storage.of_folder.get("search.history", {})
+        now[which] := list
+        wb.storage.of_folder.set("search.history", now)
+    })
+}
+
+# The fields, and the text below them.
+class Board extends core.Widget {
+    alloc clips := true
+    alloc role := "group"
+    proc init(page) {
+        super.init()
+        self.page := page
+        self.name := "Search Editor"
+        self.context := {inSearchEditor: true}
+        self.head := Head(page)
+        self.progress := core.set(tool.Progress(), {delay: 500})
+        for w in [self.head, page.editor, self.progress] { self.add(w) }
+    }
+    proc arrange() {
+        alloc h := core.least_of(self.head.heights(self.w)[1], self.h)
+        self.head.put(self.x, self.y, self.w, h)
+        self.progress.put(self.x, self.y, self.w, theme.px(2))
+        # an empty text has no caret to look at
+        self.page.editor.show(self.page.body.buffer.size > 0)
+        self.page.editor.put(self.x, self.y + h, self.w, core.most_of(0, self.h - h))
+        return none
+    }
+    proc paint() {
+        canvas.fill(self.x, self.y, self.w, self.h, look.c["editor.background"])
+        return none
+    }
+    proc paint_after() {
+        for f in self.head.fields() { f.paint_says() }
+        return none
+    }
+    proc first_focus() { return self.page.in_text ? self.page.editor : self.head.query }
+}
+
+class SearchPage extends groups.Page {
+    alloc says_place := false
+    alloc file := none                 # the model of the file, when there is one
+    alloc asked := none                # the question that the text is the answer to
+    alloc in_text := false             # had the text the keyboard the last time?
+    alloc typing := 0                  # a timer
+    alloc writing := false             # we change one of the models
+    alloc newer := false               # the file has changed while the text here was not saved
+    alloc said := none                 # {version, text, marks}: what state() gives
+
+    # address: that of the text here, when it was open before
+    proc init(wb, uri: String, address: String) {
+        super.init(wb)
+        self.uri := uri
+        self.icon := "search"
+        self.bag := event.Bag()
+        if uris.scheme(uri) == "file" {
+            self.file := wb.files.open(uri, {new: true})
+            wb.files.hold(self.file)
+        }
+        self.body := wb.files.open(address != "" ? address : (self.file == none ? uri : SCHEME + ":" + uri[length("file://"):]), {})
+        self.model := self.body
+        wb.files.hold(self.body)
+        self.body.saver := proc(how, done) { return self.save(how, done) }
+        self.body.wished_name := proc() { return self.wished_name() }
+        self.editor := wb.new_editor({})
+        self.on_move := self.editor.on_cursor
+        self.client := client.Client(wb.win)
+        self.widget := Board(self)
+        self.head := self.widget.head
+        self.set_question(self.file == none ? {} : listing.read(self.file.text())[0])
+        if self.file != none { self.asked := self.question() }
+        self.editor.set_model(self.body)
+        self.body.tokens := colours.Colours(wb, self.body)
+        self.body.on_state.fire("tokens")
+        self.bag.add(self.body.on_change.on(proc(e) { self.after_change() }))
+        self.bag.add(self.body.on_state.on(proc(what) { if what == "dirty" { self.on_change.fire(self) } }))
+        self.bag.add(self.editor.on_focus.on(proc(v) { self.in_text := true }))
+        self.bag.add(self.editor.on_click.on(proc(h) { return self.clicked(h) }))
+        if self.file != none {
+            self.bag.add(self.file.on_change.on(proc(e) { if not self.writing { self.file_changed() } }))
+            self.bag.add(self.file.on_state.on(proc(what) { if what == "name" {
+                self.uri := self.file.uri
+                self.on_change.fire(self)
+            } }))
+        }
+        self.say_again()
+    }
+
+    # --- as a page ---
+
+    proc title(): String {
+        if self.file != none { return "Search: " + str.replace_all(path.basename(self.file.path), ENDING, "") }
+        alloc q := str.trim((self.asked ?? self.question()).text)
+        if q == "" { return "Search" }
+        return "Search: " + (length(q) < SHOWN ? q : q[:SHOWN - 3] + "...")
+    }
+    proc place(how: String): String { return self.file == none ? "" : super.place(how) }
+    proc tip(): String {
+        if self.file != none { return super.tip() }
+        alloc q := str.trim((self.asked ?? self.question()).text)
+        return q == "" ? "Search" : "Search: " + q
+    }
+    proc decoration() { return self.file == none ? none : super.decoration() }
+    proc is_dirty(): Bool { return self.body.is_dirty() }
+    proc can_save(): Bool { return true }
+    proc wished_name(): String {
+        alloc out := ""
+        for c in (self.asked ?? self.question()).text { out += str.is_alnum(c) or c in "_ -" ? c : (out[-1:] == "_" ? "" : "_") }
+        return (str.trim(out) == "" ? "Search" : out) + ENDING
+    }
+    # how.path: into another file, which this page shows from then on.
+    proc save(how: Dict, done: Proc) {
+        alloc wb := self.wb
+        alloc to := how.path ?? none
+        if to == none and self.file == none {
+            if (how.reason ?? "explicit") in ["afterDelay", "focusOut"] { return done(false) }
+            return wb.commands.run("workbench.action.files.saveAs", {model: self.body, done: done})
+        }
+        if self.newer and to == none and not (how.over ?? false) {
+            if (how.reason ?? "explicit") in ["afterDelay", "focusOut"] { return done(false) }
+            return wb.ask(f"The content of '{path.basename(self.file.path)}' is newer. Do you want to overwrite it?", "", ["Overwrite"], proc(answer) {
+                if answer == none { return done(false) }
+                self.newer := false
+                return self.save(how, done)
+            }, {kind: "warning"})
+        }
+        if to != none and (self.file == none or uris.of_path(to) != self.uri) {
+            alloc text := self.whole()
+            alloc m := wb.files.open(uris.of_path(to), {new: true})
+            wb.files.hold(m)
+            m.set_text(text, {})
+            return wb.files.save(m, {reason: "explicit", plain: true, over: true}, proc(ok) {
+                if ok { self.move_to(m) }
+                wb.files.let_go(m)
+                return done(ok)
+            })
+        }
+        self.writing := true
+        self.file.set_text(self.whole(), {})
+        self.writing := false
+        alloc state := self.body.state
+        return wb.files.save(self.file, {**how, plain: true}, proc(ok) {
+            if ok and self.body.state == state { self.body.mark_saved() }
+            return done(ok)
+        })
+    }
+    proc whole(): String { return listing.head(self.asked ?? self.question()) + "\n" + self.body.text() }
+    # The page of the file takes the place of this one.
+    proc move_to(m) {
+        alloc state := self.state()
+        self.body.mark_saved()
+        alloc g := self.group
+        if g == none { return none }
+        alloc p := self.wb.editors.open(m.uri, {kind: KIND, group: g, at: g.place_of(self), pinned: self.pinned})
+        self.wb.editors.drop_as(self, true)
+        if p != none and has_key(p, "take_marks") {
+            p.take_marks(state.marks)
+            p.editor.restore(state.view)
+        }
+        return none
+    }
+    proc revert() {
+        if self.file != none {
+            self.wb.files.revert(self.file)
+            self.take_file()
+        } else { self.body.set_text("", {}) }
+        self.newer := false
+        return self.body.mark_saved()
+    }
+    # Others have written to the file.
+    proc file_changed() {
+        if self.body.is_dirty() {
+            self.newer := true
+            return none
+        }
+        return self.take_file()
+    }
+    proc take_file() {
+        alloc [q, text] := listing.read(self.file.text())
+        self.set_question({**listing.nothing(), **q})
+        self.asked := q
+        self.body.decorate(MARKS, [])
+        self.body.set_text(text, {})
+        self.body.mark_saved()
+        return self.on_change.fire(self)
+    }
+    proc close() {
+        self.bag.empty()
+        if self.typing != 0 { self.wb.win.cancel(self.typing) }
+        self.typing := 0
+        self.client.leave()
+        self.editor.set_model(none)
+        self.wb.files.let_go(self.body)
+        if self.file != none { self.wb.files.let_go(self.file) }
+        return none
+    }
+    proc focus() { return self.wb.win.set_focus(self.widget.first_focus()) }
+    proc state(): Dict {
+        if self.said == none or self.said.version != self.body.version or self.said.dirty != self.is_dirty() {
+            alloc marks := [m.range for m in self.marks()]
+            alloc small := self.file == none and self.body.buffer.size <= KEPT
+            self.said := {version: self.body.version, dirty: self.is_dirty(), text: small and not self.is_dirty() ? self.body.text() : "", marks: length(marks) <= KEPT_MARKS and (small or self.is_dirty()) ? marks : []}
+        }
+        return {
+            question: self.asked ?? self.question(), details: self.head.includes.shown, address: self.body.uri, in_text: self.in_text, view: self.editor.state(), text: self.said.text, marks: self.said.marks
+        }
+    }
+    proc restore(state: Dict) {
+        if not has_key(state, "question") { return none }
+        alloc unsaved := self.body.is_dirty()
+        if self.file == none or unsaved {
+            self.set_question(state.question)
+            self.asked := self.question()
+        }
+        self.show_details(state.details ?? false, false)
+        if self.file == none and not unsaved and (state.text ?? "") != "" and self.body.buffer.size == 0 {
+            self.writing := true
+            self.body.edit([{range: self.body.whole(), text: state.text}], {})
+            self.writing := false
+            self.body.mark_saved()
+        }
+        self.take_marks(state.marks ?? [])
+        self.in_text := state.in_text ?? false
+        if has_key(state, "view") { self.editor.restore(state.view) }
+        self.say_again()
+        return self.on_change.fire(self)
+    }
+    # A second one is on its own, without a file.
+    proc twin() {
+        alloc p := SearchPage(self.wb, fresh(self.wb), "")
+        p.kind := self.kind
+        p.set_question(self.question())
+        p.asked := self.asked
+        p.show_details(self.head.includes.shown, false)
+        p.writing := true
+        p.body.edit([{range: p.body.whole(), text: self.body.text()}], {})
+        p.writing := false
+        if not self.is_dirty() { p.body.mark_saved() }
+        p.take_marks([m.range for m in self.marks()])
+        p.editor.restore(self.editor.state())
+        return p
+    }
+    proc selection() { return self.editor.selections[0] }
+    proc reveal(selection: [Int]) {
+        alloc r := self.body.valid_range(length(selection) == 2 ? [*selection, *selection] : selection)
+        self.editor.set_selections([r], "command")
+        return self.editor.show_place([r[2], r[3]], "center-if-far")
+    }
+
+    # --- the question ---
+
+    proc question(): Dict {
+        alloc h := self.head
+        return {
+            text: h.query.text(), regex: h.regex.on, same_case: h.same_case.on, word: h.word.on, includes: h.includes.text(), excludes: h.excludes.text(), use_excludes: h.use_excludes.on,
+            only_open: h.only_open.on, context: h.around.on ? h.count.number() : 0
+        }
+    }
+    # Only what is there is changed.
+    proc set_question(q: Dict) {
+        alloc h := self.head
+        if has_key(q, "text") { h.query.put_text(q.text) }
+        if has_key(q, "includes") { h.includes.put_text(q.includes) }
+        if has_key(q, "excludes") { h.excludes.put_text(q.excludes) }
+        for [name, t] in [["regex", h.regex], ["same_case", h.same_case], ["word", h.word], ["use_excludes", h.use_excludes], ["only_open", h.only_open]] { if has_key(q, name) { t.turn_on(q[name] == true) } }
+        if has_key(q, "context") {
+            h.around.turn_on(q.context > 0)
+            if q.context > 0 { h.count.put_text("" + q.context) }
+        }
+        if h.includes.text() != "" or h.excludes.text() != "" or not h.use_excludes.on { self.show_details(true, false) }
+        return none
+    }
+    proc show_details(yes: Bool, focus: Bool) {
+        alloc h := self.head
+        if yes == h.includes.shown { return none }
+        h.includes.show(yes)
+        h.excludes.show(yes)
+        if focus and self.wb.win != none { self.wb.win.set_focus(yes ? h.includes : h.query) }
+        self.widget.changed()
+        return none
+    }
+    # The switch for the lines around, one more line or one less.
+    proc more_lines(by: Int) {
+        alloc h := self.head
+        if by == 0 { h.around.turn_on(not h.around.on) } else {
+            alloc n := core.most_of(0, h.count.number() + by)
+            h.count.put_text("" + n)
+            h.around.turn_on(n > 0)
+        }
+        return self.run({stay: true})
+    }
+    # From one field to the next, and into the text behind the last one.
+    proc go_field(by: Int) {
+        alloc list := [*self.head.fields(), self.editor]
+        for i, f in list { if f.focused() {
+            alloc to := i + by
+            if to >= length(list) { return none }
+            alloc next := to < 0 ? self.editor : list[to]
+            self.wb.win.set_focus(next)
+            if next != self.editor { next.select_all() }
+            return none
+        } }
+        return none
+    }
+
+    # --- searching ---
+
+    proc typed() {
+        if self.wb.settings.get("search.searchOnType") == false { return none }
+        if self.typing != 0 { self.wb.win.cancel(self.typing) }
+        self.typing := self.wb.win.after(self.wb.settings.get("search.searchOnTypeDebouncePeriod") ?? 300, proc() {
+            self.typing := 0
+            self.run({typed: true})
+        })
+        return none
+    }
+    # how: {stay: the text stays where it is, typed: only something was typed, results: true, false: do they get the keyboard}
+    proc run(how: Dict) {
+        alloc wb := self.wb
+        alloc h := self.head
+        if self.typing != 0 { wb.win.cancel(self.typing) }
+        self.typing := 0
+        alloc q := self.question()
+        if q.text == "" { return none }
+        self.say("")
+        alloc a := asking.Asking(wb, q)
+        if a.wrong != "" { return self.say(view.plain(a.wrong)) }
+        if a.bad != "" { return h.query.say("error", a.bad) }
+        h.query.say("", "")
+        if not (how.typed ?? false) { for f in h.fields() { f.past.add(f.text()) } }
+        wb.storage.of_folder.set("search.editor", q)
+        self.widget.progress.set_busy(true)
+        self.client.search(a.order, proc(files) { a.put(files) }, proc(end) {
+            self.widget.progress.set_busy(false)
+            if end.wrong != "" { return h.query.say("error", end.wrong) }
+            self.show_results(q, a.results, end.limit, how)
+        })
+        return none
+    }
+    proc is_busy(): Bool { return self.client.is_busy() }
+    proc show_results(q: Dict, r, limited: Bool, how: Dict) {
+        alloc made := listing.write(r, limited, proc(f) { return self.label(f) })
+        alloc e := self.editor
+        alloc was := e.selections[0]
+        alloc top := e.top
+        self.asked := q
+        self.body.decorate(MARKS, [])
+        self.writing := true
+        self.body.stop()
+        self.body.edit([{range: self.body.whole(), text: made.text}], {})
+        self.body.stop()
+        self.writing := false
+        self.take_marks(made.ranges)
+        if self.file == none { self.body.mark_saved() }
+        if how.stay ?? false {
+            e.set_selections([self.body.valid_range(was)], "command")
+            e.roll_to(top)
+        } else {
+            e.set_selections([[0, 0, 0, 0]], "command")
+            e.roll_to(0)
+        }
+        self.widget.changed()
+        if how.results ?? (self.wb.settings.get("search.searchEditor.focusResultsOnSearch") == true) { self.wb.win.set_focus(e) }
+        return self.on_change.fire(self)
+    }
+    # What stands above the matches of a file.
+    proc label(f): String {
+        if not f.is_file { return f.name }
+        if f.folder < 0 { return labels.tilde(f.path) }
+        return length(self.wb.folders) > 1 ? f"{path.basename(self.wb.folders[f.folder])} • {f.rel}" : f.rel
+    }
+    proc after_change() {
+        # it appears, or goes
+        if self.editor.shown != (self.body.buffer.size > 0) { self.widget.changed() }
+        return none
+    }
+
+    # --- the words above the text ---
+
+    proc say(text: String) {
+        alloc w := self.head.words
+        if text != w.text { w.set_text(text) }
+        if w.shown != (text != "") {
+            w.show(text != "")
+            self.widget.changed()
+        }
+        return none
+    }
+    # A question without results, as after a restart.
+    proc say_again() { return self.say(self.question().text != "" and self.body.buffer.size == 0 and not self.is_busy() ? "[Run Search](run:)" : "") }
+    proc follow_link(href: String) {
+        if href[:8] == "command:" { return self.wb.commands.run(href[8:], none) }
+        return self.run({results: true})
+    }
+
+    # --- the matches ---
+
+    proc marks(): List { return self.body.decorations[MARKS] ?? [] }
+    proc take_marks(ranges: List) {
+        return self.body.decorate(MARKS, [{range: r, style: {
+            background: "searchEditor.findMatchBackground", border: "searchEditor.findMatchBorder", color: "editor.findMatchHighlightForeground", ruler: "editorOverviewRuler.findMatchForeground",
+            minimap: "minimap.findMatchHighlight"
+        }} for r in ranges])
+    }
+    # The matches as they are now: those that were deleted are empty.
+    proc ranges(): List { return [m.range for m in self.marks() if m.range[:2] != m.range[2:] or m.range[1] > 0] }
+    proc go(by: Int) {
+        alloc list := self.ranges()
+        if length(list) == 0 { return none }
+        alloc e := self.editor
+        alloc s := e.ordered(e.selections[0])
+        alloc to := none
+        if by > 0 {
+            for r in list { if is_before(s, r) {
+                to := r
+                break
+            } }
+            to := to ?? list[0]
+        } else {
+            for r2 in list[::-1] { if is_before(r2, s) {
+                to := r2
+                break
+            } }
+            to := to ?? list[-1]
+        }
+        e.set_selections([to], "command")
+        e.show_place(to[:2], "center-if-far")
+        return self.wb.win.set_focus(e)
+    }
+    proc select_all_matches() {
+        alloc list := self.ranges()
+        if length(list) == 0 { return none }
+        self.editor.set_selections(list, "command")
+        return self.wb.win.set_focus(self.editor)
+    }
+    # The files that have a caret go, with all that was found in them.
+    proc delete_files() {
+        alloc m := self.body
+        alloc n := m.line_count()
+        proc is_inside(i) {
+            alloc b := m.line(i)
+            return length(b) == 0 or b[0] == 32
+        }
+        alloc blocks := []
+        for s in lists.sort([self.editor.ordered(s2) for s2 in self.editor.selections]) {
+            alloc from := s[0]
+            loop from > 0 and is_inside(from) { from -= 1 }
+            alloc to := s[2] + 1
+            loop to < n and is_inside(to) { to += 1 }
+            if length(blocks) > 0 and from < blocks[-1][1] { blocks[-1][1] := core.most_of(to, blocks[-1][1]) } else { append(blocks, [from, to]) }
+        }
+        alloc edits := [{range: to2 < n ? [from2, 0, to2, 0] : [from2, 0, n - 1, m.line_length(n - 1)], text: ""} for [from2, to2] in blocks]
+        alloc gone := 0
+        alloc after := []
+        for [from3, to3] in blocks {
+            append(after, [from3 - gone, 0, from3 - gone, 0])
+            gone += to3 - from3
+        }
+        return self.editor.edit(edits, after, false)
+    }
+
+    # --- where the results lead ---
+
+    # The file and place for a place in the text: {uri, range, origin} or none.
+    proc target(p: [Int]) { return target_of(self.wb, self.body, self.file == none ? "" : self.file.path, p) }
+    proc clicked(h) {
+        if h.button != 1 or h.part != "text" { return none }
+        alloc s := self.wb.settings
+        if h.clicks == 1 {
+            if s.get("search.searchEditor.singleClickBehaviour") == "peekDefinition" and h.held == 0 and self.target(h.place) != none {
+                self.wb.win.after(0, proc() { self.wb.commands.run("editor.action.peekDefinition", none) })
+            }
+            return none
+        }
+        alloc way := s.get("search.searchEditor.doubleClickBehaviour") ?? "goToLocation"
+        if h.clicks != 2 or way == "selectWord" { return none }
+        alloc t := self.target(h.place)
+        if t == none { return none }
+        h.taken := true
+        if has_key(listing.line(self.body.line(h.place[0])), "path") {
+            # a file: all its places in the box between the lines
+            self.wb.win.after(0, proc() { self.wb.commands.run("editor.action.peekDefinition", none) })
+            return none
+        }
+        # the button comes up over another page then
+        self.wb.win.after(0, proc() { self.open(t, way == "openLocationToSide") })
+        return none
+    }
+    proc open(t: Dict, side: Bool) {
+        if uris.to_path(t.uri) != "" and not file_exists(uris.to_path(t.uri)) { return self.wb.notify.info(f"'{path.basename(uris.to_path(t.uri))}' is not there any more.", []) }
+        return self.wb.editors.open(t.uri, {selection: t.range, preview: true, side: side, reason: "jump"})
+    }
+}
+proc is_before(a: [Int], b: [Int]): Bool { return a[0] < b[0] or a[0] == b[0] and a[1] < b[1] }
+
+# file: the path of the file in which the results lie, or "".
+proc target_of(wb, model, file: String, p: [Int]) {
+    alloc t := listing.target(model, p)
+    if t == none { return none }
+    alloc uri := address_of(wb, t.path, file)
+    return uri == "" ? none : {uri: uri, range: [t.line, t.column, t.line, t.column], origin: t.origin}
+}
+proc address_of(wb, name: String, file: String): String {
+    alloc bare := name[:1] == "/" ? name[1:] : name
+    if bare[:9] == "Untitled-" and str.is_digit(bare[9:]) { return "untitled:" + bare }
+    if path.is_abs(name) { return uris.of_path(name) }
+    if name[:2] == "~/" { return uris.of_path(path.join(env_get("HOME") ?? "/", name[2:])) }
+    alloc roots := wb.folders
+    alloc dot := str_find(name, " • ")
+    if dot > 0 { for r in roots { if path.basename(r) == name[:dot] { return uris.of_path(path.join(r, name[dot + 3:])) } } }
+    if length(roots) == 1 { return uris.of_path(path.join(roots[0], name)) }
+    for r2 in roots { if file != "" and file[:length(r2) + 1] == r2 + "/" { return uris.of_path(path.join(r2, name)) } }
+    return ""
+}

@@ -1,0 +1,228 @@
+;;;omg
+
+# tools/code/search/editor_commands.omg
+#
+# The commands of search editors (editor.omg), with the names and conditions of
+# VS Code, and what they tell the rest of the editor: which files they show, and
+# as a "language" where the results lead (Go to Definition, Peek, the outline,
+# links). Their keys are in ../work/default_keys.omg.
+
+import "../base/uri.omg" as uris
+import "../editor/actions_words.omg" as editor_words
+import "../tasks/variables.omg" as variables
+import "editor.omg" as editor
+import "listing.omg" as listing
+import "view.omg" as view
+
+# What VS Code calls the parts of a question, and their short names there.
+alloc NAMES := {
+    query: "text", filesToInclude: "includes", includes: "includes", filesToExclude: "excludes", excludes: "excludes", isRegexp: "regex", regexp: "regex", isRegex: "regex", isCaseSensitive: "same_case",
+    caseSensitive: "same_case", matchWholeWord: "word", wholeWord: "word", useExcludeSettingsAndIgnoreFiles: "use_excludes", useIgnores: "use_excludes", onlyOpenEditors: "only_open", contextLines: "context"
+}
+
+proc start(wb) {
+    alloc c := wb.commands
+    alloc s := wb.settings
+
+    # --- as a kind of page ---
+
+    wb.files.readers[editor.SCHEME] := proc(uri) {
+        alloc rest := uri[length(editor.SCHEME) + 1:]
+        alloc m := rest[:1] == "/" ? wb.files.get("file://" + rest) : none
+        return {bytes: m == none ? to_bytes([]) : to_bytes(string_bytes(listing.read(m.text())[1])), readonly: false, language: editor.LANGUAGE}
+    }
+    wb.editors.register(editor.KIND, {
+        title: "Search Editor", id: editor.KIND,
+        test: proc(uri) { return uris.scheme(uri) == editor.SCHEME ? 100 : (uri[:5] == "file:" and uri[-length(editor.ENDING):] == editor.ENDING ? 50 : 0) },
+        make: proc(w, uri, how) {
+            alloc state := how.state ?? none
+            alloc address := state == none ? "" : (state.address ?? "")
+            if uri[:5] == "file:" and address[:length(editor.SCHEME) + 2] != editor.SCHEME + ":/" { address := "" }
+            return editor.SearchPage(w, uri, address)
+        }
+    })
+    wb.languages.add({id: editor.LANGUAGE, aliases: ["Search Result"], extensions: [editor.ENDING]})
+    s.set_default("editor.lineNumbers", editor.LANGUAGE, "off")
+
+    # --- where the results lead ---
+
+    proc file_of(m) {
+        for p in wb.editors.pages() { if p.kind == editor.KIND and p.model == m { return p.file == none ? "" : p.file.path } }
+        return m.path
+    }
+    wb.languages.provide("definition", editor.LANGUAGE, {ask: proc(m, how, give) {
+        alloc t := editor.target_of(wb, m, file_of(m), how.at)
+        if t == none { return give(none) }
+        # a file stands for all its places
+        if how.at[0] < m.line_count() and has_key(listing.line(m.line(how.at[0])), "path") {
+            alloc out := []
+            for i in how.at[0] + 1..m.line_count() {
+                alloc l := listing.line(m.line(i))
+                if l != none and has_key(l, "path") { break }
+                if l != none and l.found { append(out, {uri: t.uri, range: [l.number, 0, l.number, 0], target: [l.number, 0, l.number, 0], origin: t.origin}) }
+            }
+            return give(length(out) == 0 ? none : out)
+        }
+        return give([{uri: t.uri, range: t.range, target: t.range, origin: t.origin}])
+    }})
+    proc files_in(m) {
+        alloc out := []
+        for i in 0..m.line_count() {
+            alloc b := m.line(i)
+            if length(b) < 2 or b[0] == 32 or b[length(b) - 1] != 58 { continue }
+            append(out, [i, bytes_to_string(b[:length(b) - 1]), length(b)])
+        }
+        return out
+    }
+    wb.languages.provide("symbols", editor.LANGUAGE, {ask: proc(m, how, give) {
+        alloc list := files_in(m)
+        alloc out := []
+        for k, [i, name, n] in list {
+            alloc last := k + 1 < length(list) ? list[k + 1][0] - 1 : m.line_count() - 1
+            append(out, {name: name, detail: "", kind: "file", range: [i, 0, last, m.line_length(last)], selection: [i, 0, i, n], kids: []})
+        }
+        return give(out)
+    }})
+    wb.languages.provide("links", editor.LANGUAGE, {ask: proc(m, how, give) {
+        alloc out := []
+        alloc file := file_of(m)
+        for [i, name, n] in files_in(m) {
+            alloc uri := editor.address_of(wb, name, file)
+            if uri != "" { append(out, {range: [i, 0, i, n - 1], target: uri, tip: "Open file"}) }
+        }
+        return give(out)
+    }})
+
+    # --- opening ---
+
+    proc active() {
+        alloc p := wb.editors.active
+        return p != none and p.kind == editor.KIND ? p : none
+    }
+    # What is selected, for the question.
+    proc selected() {
+        alloc e := wb.editors.editor()
+        if e == none or e.model == none { return "" }
+        alloc r := e.ordered(e.selections[0])
+        alloc t := e.model.text_in(r)
+        if t != "" or s.get("search.seedWithNearestWord") != true { return t }
+        alloc w := editor_words.word_at(e, r[:2])
+        return w == none ? "" : e.model.text_in([r[0], w[0], r[0], w[1]])
+    }
+    # args: as in VS Code, see NAMES, and showIncludesExcludes, triggerSearch, focusResults, location: "new" or "reuse"
+    proc open(args, side: Bool) {
+        alloc a := type_of(args) == 6 ? args : {}
+        alloc seed := s.get("editor.find.seedSearchStringFromSelection") != "never" ? selected() : ""
+        alloc q := {}
+        alloc bare := variables.now(wb, a, {})
+        for name, v in bare { if has_key(NAMES, name) and v != none { q[NAMES[name]] := v } }
+        if not has_key(q, "text") and seed != "" { q.text := seed }
+        alloc page := none
+        if a.location == "reuse" { for p in wb.editors.pages_by_use() { if p.kind == editor.KIND {
+            page := p
+            break
+        } } }
+        if page != none {
+            wb.editors.open(page, {focus: false})
+            page.set_question(q)
+        } else {
+            alloc usual := s.get("search.searchEditor.defaultNumberOfContextLines")
+            alloc last := s.get("search.searchEditor.reusePriorSearchConfiguration") == true ? wb.storage.of_folder.get("search.editor", none) : none
+            alloc start := {**listing.nothing(), **(last ?? {}), text: ""}
+            if usual != none { start.context := usual }
+            page := wb.editors.open(editor.fresh(wb), {pinned: false, side: side, focus: false})
+            if page == none { return none }
+            page.set_question({**start, **q})
+            wb.editors.keep(page)
+            page.asked := none
+            page.on_change.fire(page)
+        }
+        if type_of(a.showIncludesExcludes ?? none) == 1 { page.show_details(a.showIncludesExcludes, false) }
+        page.group.turn_to(page, false)
+        alloc results := a.focusResults ?? none
+        if not (results ?? false) {
+            page.in_text := false
+            wb.win.set_focus(page.head.query)
+            page.head.query.select_all()
+        }
+        alloc go := a.triggerSearch ?? none
+        if go == true or go != false and s.get("search.searchOnType") != false and page.question().text != "" { page.run(results == none ? {} : {results: results}) }
+        return page
+    }
+    wb.search.in_editor := proc(args, as_new: Bool) { return open({**args, location: as_new ? "new" : "reuse"}, false) }
+    proc cmd(id, title, more, fn) { return c.add(id, {title: title, category: "Search Editor", run: fn, **more}) }
+    cmd("search.action.openNewEditor", "New Search Editor", {}, proc(args) { return open({location: "new", **(type_of(args) == 6 ? args : {})}, false) })
+    cmd("search.action.openEditor", "Open Search Editor", {}, proc(args) { return open({location: "reuse", **(type_of(args) == 6 ? args : {})}, false) })
+    cmd("search.action.openNewEditorToSide", "Open New Search Editor to the Side", {}, proc(args) { return open(args, true) })
+    proc of_view(w) {
+        alloc q := w.question()
+        return {
+            filesToInclude: q.includes, filesToExclude: q.excludes, onlyOpenEditors: q.only_open, isRegexp: q.regex, isCaseSensitive: q.same_case, matchWholeWord: q.word,
+            useExcludeSettingsAndIgnoreFiles: q.use_excludes, showIncludesExcludes: q.includes != "" or q.excludes != "" or not q.use_excludes
+        }
+    }
+    cmd("search.action.openNewEditorFromView", "Open New Search Editor", {icon: "new-file"}, proc(args) {
+        alloc w := wb.views.widget(view.CONTAINER)
+        return open(w == none ? {location: "new"} : {location: "new", query: w.query.text(), **of_view(w)}, false)
+    })
+    # What the view has found, as a text.
+    cmd("search.action.openInEditor", "Open Results in Editor", {when: "hasSearchResult"}, proc(args) {
+        alloc w := wb.views.widget(view.CONTAINER)
+        if w == none or w.results == none or w.results.is_empty() { return none }
+        alloc around := s.get("search.searchEditor.defaultNumberOfContextLines") ?? 0
+        alloc page := wb.editors.open(editor.fresh(wb), {focus: false})
+        if page == none { return none }
+        page.set_question({**w.asked, context: around})
+        wb.editors.keep(page)
+        page.group.turn_to(page, false)
+        if around > 0 and not w.is_partly { page.run({results: true}) } else {
+            page.set_question({context: 0})
+            page.show_results(page.question(), w.results, w.ended != none and w.ended.limit, {results: true})
+        }
+        return page
+    })
+
+    # --- in one that is open ---
+
+    proc in_page(id, title, more, fn) { return cmd(id, title, {when: "inSearchEditor", **more}, proc(args) {
+        alloc p := active()
+        return p == none ? none : fn(p, args)
+    }) }
+    cmd("rerunSearchEditorSearch", "Search Again", {icon: "refresh", when: f"activeEditor == '{editor.KIND}'"}, proc(args) {
+        alloc p := active()
+        return p == none ? none : p.run({stay: true})
+    })
+    wb.menus.add("editor/title", {command: "rerunSearchEditorSearch", group: "navigation", when: f"activeEditor == '{editor.KIND}'"})
+    in_page("search.action.focusQueryEditorWidget", "Focus Search Editor Input", {}, proc(p, args) {
+        wb.win.set_focus(p.head.query)
+        return p.head.query.select_all()
+    })
+    for [id, title, which] in [["search.action.focusFilesToInclude", "Focus Search Editor Files to Include", "includes"], ["search.action.focusFilesToExclude", "Focus Search Editor Files to Exclude", "excludes"]] {
+        in_page(id, title, {}, proc(p, args) {
+            p.show_details(true, false)
+            alloc f := which == "includes" ? p.head.includes : p.head.excludes
+            wb.win.set_focus(f)
+            return f.select_all()
+        })
+    }
+    for [id2, title2, which2] in [["toggleSearchEditorCaseSensitive", "Toggle Match Case", "same_case"], ["toggleSearchEditorWholeWord", "Toggle Match Whole Word", "word"], ["toggleSearchEditorRegex", "Toggle Use Regular Expression", "regex"]] {
+        in_page(id2, title2, {}, proc(p, args) {
+            alloc t := p.head[which2]
+            t.turn_on(not t.on)
+            return p.run({stay: true})
+        })
+    }
+    in_page("toggleSearchEditorContextLines", "Toggle Context Lines", {}, proc(p, args) { return p.more_lines(0) })
+    in_page("increaseSearchEditorContextLines", "Increase Context Lines", {}, proc(p, args) { return p.more_lines(1) })
+    in_page("decreaseSearchEditorContextLines", "Decrease Context Lines", {}, proc(p, args) { return p.more_lines(-1) })
+    in_page("selectAllSearchEditorMatches", "Select All Matches", {}, proc(p, args) { return p.select_all_matches() })
+    in_page("search.searchEditor.action.deleteFileResults", "Delete File Results", {}, proc(p, args) { return p.delete_files() })
+    # What commands of the view do when a search editor is in use (view_commands.omg).
+    c.add("_searchEditor.next", {title: "", run: proc(by) { return active() == none ? none : active().go(by) }})
+    c.add("_searchEditor.field", {title: "", run: proc(by) { return active() == none ? none : active().go_field(by) }})
+    c.add("_searchEditor.details", {title: "", run: proc(args) {
+        alloc p := active()
+        return p == none ? none : p.show_details(not p.head.includes.shown, true)
+    }})
+    return none
+}
