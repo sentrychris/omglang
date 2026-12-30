@@ -39,10 +39,10 @@ items stay in the list for later.
 
 | Lane | On branches | Free, and why it comes first |
 | ---- | ---------- | ---------------------------- |
-| L | L24, L31, L33, L52, L53, L60 to L68, L75 to L81 | **To bring to `main` what waits** ([in this order](docs/handoff/waiting/README.md#what-to-do-in-order-of-value)); after that [what OMG lacks for production](docs/handoff/waiting/production-gaps.md); L59 is small |
+| L | L24, L31, L33, L52, L53, L60 to L68, L75, L79 to L81 | **To bring to `main` what waits** ([in this order](docs/handoff/waiting/README.md#what-to-do-in-order-of-value)); after that [what OMG lacks for production](docs/handoff/waiting/production-gaps.md); L59 is small |
 | T | shorter test runs (T37) | |
 
-**Numbers.** New items take the next free one: L82, K67, D9, G74, I14, T44, P3.
+**Numbers.** New items take the next free one: L83, K67, D9, G74, I14, T44, P3.
 Those below them that are not in this list are given out, to work on branches. New decisions: 135.
 
 ## What only a person can do
@@ -73,6 +73,7 @@ Those below them that are not in this list are given out, to work on branches. N
 | L67 | M | taken | **Windows, macOS and ARM as good as Linux on x86-64**, with tests on real machines. Macs with Intel processors and Windows on ARM have machine code; there are installers and packages, terminals on Windows, windows and sound on macOS. Left: dead keys (L31), the same programs measured on all systems, and accounts for publishing at winget, Homebrew, Scoop, the AUR (the owner) |
 | L68 | M | taken | **What the language promises**: [the specification](docs/spec/README.md), a test for each rule and [what stays between versions](docs/adr/0083-what-stays.md) are there. Left: `--check` says what is `# Outdated since`, and [what 1.0 lacks](docs/production.md) |
 | L75 | S | open | **`omg --cover` says which way an `if` went**, not only which statements ran |
+| L82 | S | open | **Files imported in both branches of an `if` multiply bytecode** ([ADR 108](docs/adr/0108-an-import-runs-where-it-is-reached.md)): each file importing the next in the same way grows exponentially (18 files deep make 126 MB of bytecode; no known program does it) |
 | L59 | S | open | **`udp_open` for one address only** (`connect`), so that the system keeps others out. `tools/names/real.omg` then uses it |
 | L24 | S | mostly finished | **`omg` through C takes `gcc -O1` 311 seconds**, because of a few very large functions. Matters to every system that has no binary of its own. Not measured again since large tables became data |
 | L38 | S | mostly finished | **A profiler that sees into shared libraries.** The other half, workers on Windows, is there |
