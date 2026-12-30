@@ -2791,6 +2791,7 @@ proc os_fork_began(f) {
     # Neither its timer nor its ticks are known here.
     os_nap_timer := 0
     os_ticks := 0
+    os_con_asked := 0
     # The thread of --profile stayed there: see os_profile_over().
     __poke64(rt_entry_rsp + 16, 0)
     if os_ctrl != 0 {
@@ -3101,6 +3102,7 @@ proc os_set_raw(on) {
         return -6
     }
     alloc mode := __peek32(os_scratch)
+    if on and os_con_asked != 0 { os_con_take_back(h) }
     # ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT
     alloc cooked := 7
     if on {
@@ -3200,13 +3202,28 @@ proc os_con_read(h, p, n) {
         return 0
     }
     loop os_con_len == 0 {
-        alloc units := os_tmp(CON_UNITS * 2)
-        alloc cell := os_scratch + 16
-        __poke32(cell, 0)
-        __wincall1(__import("kernel32.dll!SetLastError"), 0)
-        alloc ok := os_u32(__wincall5(__import("kernel32.dll!ReadConsoleW"), h, units, CON_UNITS, cell, 0))
-        alloc e := os_u32(__wincall0(__import("kernel32.dll!GetLastError")))
-        alloc got := __peek32(cell)
+        alloc units := 0
+        alloc ok := 0
+        alloc e := 0
+        alloc got := 0
+        # A thread has the line already, or is about to: os_in_wait().
+        alloc asked := os_con_asked
+        if asked != 0 {
+            loop asked.over == 0 { os_take_answers(100) }
+            os_con_asked := 0
+            units := asked.name
+            ok := __peek32(asked.hints + 4)
+            e := asked.said
+            got := __peek32(asked.hints)
+        } else {
+            units := os_tmp(CON_UNITS * 2)
+            alloc cell := os_scratch + 16
+            __poke32(cell, 0)
+            __wincall1(__import("kernel32.dll!SetLastError"), 0)
+            ok := os_u32(__wincall5(__import("kernel32.dll!ReadConsoleW"), h, units, CON_UNITS, cell, 0))
+            e := os_u32(__wincall0(__import("kernel32.dll!GetLastError")))
+            got := __peek32(cell)
+        }
         alloc first := __peek16(units)
         # The end is asked for only where the line begins and only when lines
         # are read as a whole.
@@ -3222,7 +3239,7 @@ proc os_con_read(h, p, n) {
         if got > 0 {
             os_con_line := __peek16(units + (got - 1) * 2) == 10
         }
-        os_tmp_free(units)
+        if asked != 0 { rt_free(asked, asked.size) } else { os_tmp_free(units) }
         if ok == 0 {
             return 0 - (e == 0 ? 1 : e)
         }
@@ -3241,6 +3258,88 @@ proc os_con_read(h, p, n) {
 }
 
 alloc os_con_line := 1                 # the next that is typed begins a line
+
+# In a task, before standard input is read: until a line has been typed at the console. 1 when it is there or has to be waited
+# for in os_con_read(), 0 when there is no console that gives lines, below 0 when the task is to end.
+#
+# ReadConsoleW comes back with a whole line, and what is typed is shown only while it runs. So a thread calls it, from the
+# first key on. If the task is told to end meanwhile, the thread stays there, and the line is for who reads next.
+alloc os_con_asked := Errand(0)
+
+proc os_in_wait() {
+    loop os_con_len == 0 {
+        alloc h := os_handle(0)
+        if os_raw_on or os_u32(__wincall2(__import("kernel32.dll!GetConsoleMode"), h, os_scratch)) == 0 { return 0 }
+        alloc e := os_con_asked
+        if e == 0 {
+            if rt_co_held_here() { return 1 }
+            alloc r := rt_in_told()
+            if r < 0 { return r }
+            # Another task may have been quicker.
+            if os_con_asked != 0 or os_con_len > 0 { continue }
+            alloc size := __sizeof(Errand) + CON_UNITS * 2
+            e := Errand(rt_alloc(size))
+            __memset(e, 0, size)
+            e.size := size
+            e.typed := 1
+            e.service := h
+            e.name := e + __sizeof(Errand)
+            if os_errand_out(e) == 0 {
+                rt_free(e, size)
+                return 1
+            }
+            rt_errand_sent(e)
+            os_con_asked := e
+        }
+        if e.over {
+            if __peek32(e.hints) != 0 or e.said != 995 { return 1 }
+            # Ctrl-C ended the call, and not what is typed.
+            os_con_asked := 0
+            rt_free(e, e.size)
+        } elif e.task != 0 {
+            rt_co_polled(0, 0, 5)
+            if Co(rt_co_task).fail != 0 { return 0 - E_STOPPED }
+        } elif rt_errand_wait(e) < 0 {
+            return 0 - E_STOPPED
+        }
+    }
+    return 1
+}
+
+# Raw mode wants every key, and a thread reads a line still. An Enter of ours ends that, and what was typed of
+# it comes as keys.
+proc os_con_take_back(h) {
+    alloc e := os_con_asked
+    alloc ours := e.over == 0
+    if ours {
+        alloc key := os_scratch + 64
+        __memset(key, 0, 20)
+        __poke16(key, 1)                   # KEY_EVENT
+        __poke32(key + 4, 1)               # down
+        __poke16(key + 8, 1)               # once
+        __poke16(key + 10, 13)
+        __poke16(key + 12, 28)
+        __poke16(key + 14, 13)
+        __wincall4(__import("kernel32.dll!WriteConsoleInputW"), h, key, 1, os_scratch)
+        alloc tries := 0
+        loop e.over == 0 and tries < 20 {
+            os_take_answers(50)
+            tries := tries + 1
+        }
+        if e.over == 0 { return 0 }
+    }
+    alloc n := __peek32(e.hints)
+    if ours and n > 0 and __peek16(e.name + n * 2 - 2) == 10 { n := n - 1 }
+    if ours and n > 0 and __peek16(e.name + n * 2 - 2) == 13 { n := n - 1 }
+    alloc i := 0
+    loop i < n {
+        if __peek16(e.name + i * 2) != 13 { os_con_push_utf16(__peek16(e.name + i * 2)) }
+        i := i + 1
+    }
+    os_con_line := 1
+    os_con_asked := 0
+    return rt_free(e, e.size)
+}
 
 # What follows ESC in the sequence a VT terminal sends for a
 # navigation key, or 0.
@@ -3659,7 +3758,14 @@ proc os_resolve(host, port, passive) {
 proc os_errand(p) {
     alloc e := Errand(p)
     e.list := 0
-    e.said := os_u32(__wincall4(__import("ws2_32.dll!getaddrinfo"), e.name, e.service, e.hints, p + Errand.list))
+    if e.typed {
+        # What was given back is behind the number of letters.
+        __wincall1(__import("kernel32.dll!SetLastError"), 0)
+        __poke32(e.hints + 4, os_u32(__wincall5(__import("kernel32.dll!ReadConsoleW"), e.service, e.name, CON_UNITS, e.hints, 0)))
+        e.said := os_u32(__wincall0(__import("kernel32.dll!GetLastError")))
+    } else {
+        e.said := os_u32(__wincall4(__import("ws2_32.dll!getaddrinfo"), e.name, e.service, e.hints, p + Errand.list))
+    }
     # 1 says that it is not the answer to a Question.
     if e.queue != 0 { __wincall4(__import("kernel32.dll!PostQueuedCompletionStatus"), e.queue, 0, 1, p) }
     return 0

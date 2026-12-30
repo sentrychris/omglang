@@ -7857,6 +7857,76 @@ static int omg_con_typed(void) {
     return GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mode) != 0;
 }
 
+/* ReadConsoleW comes back with a whole line, and what is typed is shown only while it runs. So in a
+ * task a thread calls it, from the first key on (omg_in_wait). If the task is told to end meanwhile,
+ * the thread stays there, and the line is for who reads next. */
+#ifdef OMG_COROUTINES
+#define OMG_CON_THREAD
+static struct {
+    HANDLE in, out;             /* a pipe: the thread writes a letter when it is back. in: 0 when nothing was asked */
+    int waits;                  /* a task waits for it */
+    volatile LONG over;
+    WCHAR units[256];
+    DWORD got, err;
+    BOOL ok;
+} omg_typed;
+
+static DWORD WINAPI omg_typed_thread(LPVOID x) {
+    DWORD written;
+    (void)x;
+    SetLastError(0);
+    omg_typed.ok = ReadConsoleW(GetStdHandle(STD_INPUT_HANDLE), omg_typed.units, 256, &omg_typed.got, NULL);
+    omg_typed.err = GetLastError();
+    InterlockedExchange(&omg_typed.over, 1);
+    WriteFile(omg_typed.out, "x", 1, &written, NULL);
+    return 0;
+}
+
+static int omg_typed_ask(void) {
+    if (!CreatePipe(&omg_typed.in, &omg_typed.out, NULL, 0)) { omg_typed.in = NULL; return 0; }
+    omg_typed.over = 0;
+    HANDLE t = CreateThread(NULL, 0, omg_typed_thread, NULL, 0, NULL);
+    if (t) { CloseHandle(t); return 1; }
+    CloseHandle(omg_typed.in);
+    CloseHandle(omg_typed.out);
+    omg_typed.in = NULL;
+    return 0;
+}
+
+/* Waits for it, where no other task is held up, and is ready for the next one. */
+static void omg_typed_take(void) {
+    char x;
+    DWORD n;
+    ReadFile(omg_typed.in, &x, 1, &n, NULL);
+    CloseHandle(omg_typed.in);
+    CloseHandle(omg_typed.out);
+    omg_typed.in = NULL;
+}
+
+/* Raw mode wants every key, and a thread reads a line still. An Enter of ours ends that, and what
+ * was typed of it comes as keys. */
+static void omg_typed_back(HANDLE h) {
+    int ours = !omg_typed.over;
+    if (ours) {
+        INPUT_RECORD key;
+        DWORD n;
+        memset(&key, 0, sizeof(key));
+        key.EventType = KEY_EVENT;
+        key.Event.KeyEvent.bKeyDown = 1;
+        key.Event.KeyEvent.wRepeatCount = 1;
+        key.Event.KeyEvent.wVirtualKeyCode = VK_RETURN;
+        key.Event.KeyEvent.wVirtualScanCode = 28;
+        key.Event.KeyEvent.uChar.UnicodeChar = 13;
+        WriteConsoleInputW(h, &key, 1, &n);
+    }
+    omg_typed_take();
+    DWORD n = omg_typed.got;
+    if (ours && n > 0 && omg_typed.units[n - 1] == L'\n') n--;
+    if (ours && n > 0 && omg_typed.units[n - 1] == L'\r') n--;
+    for (DWORD i = 0; i < n; i++) if (omg_typed.units[i] != L'\r') omg_con_push_utf16(omg_typed.units[i]);
+}
+#endif
+
 /* The next byte of what is typed at the console, or EOF at its end. The C
  * library would give it in the code page that the console has for what is
  * typed, an old one with few letters. So this asks for UTF-16. Ctrl-Z at the
@@ -7864,13 +7934,26 @@ static int omg_con_typed(void) {
 static int omg_con_line_byte(void) {
     static int at_start = 1;
     while (omg_con.len == 0) {
-        WCHAR units[256];       /* as UTF-8 never more than OMG_CON_QUEUE */
-        DWORD got = 0;
-        SetLastError(0);
-        BOOL ok = ReadConsoleW(GetStdHandle(STD_INPUT_HANDLE), units, 256, &got, NULL);
+        WCHAR here[256], *units = here;     /* as UTF-8 never more than OMG_CON_QUEUE */
+        DWORD got = 0, err;
+        BOOL ok;
+#ifdef OMG_CON_THREAD
+        if (omg_typed.in) {
+            omg_typed_take();
+            units = omg_typed.units;
+            got = omg_typed.got;
+            ok = omg_typed.ok;
+            err = omg_typed.err;
+        } else
+#endif
+        {
+            SetLastError(0);
+            ok = ReadConsoleW(GetStdHandle(STD_INPUT_HANDLE), units, 256, &got, NULL);
+            err = GetLastError();
+        }
         /* Ctrl-C ends the call and not what is typed. If the program does not
          * count it, it is about to be ended. */
-        if (ok && got == 0 && GetLastError() == ERROR_OPERATION_ABORTED) continue;
+        if (ok && got == 0 && err == ERROR_OPERATION_ABORTED) continue;
         if (!ok || got == 0) return EOF;
         if (at_start && units[0] == 26 && !omg_con.have_saved) return EOF;
         for (DWORD i = 0; i < got; i++) {
@@ -7900,6 +7983,9 @@ static Value omg_builtin_stdin_set_raw(Value v) {
     }
     const DWORD cooked = ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT;
     if (v.v.b) {
+#ifdef OMG_CON_THREAD
+        if (omg_typed.in) omg_typed_back(h);
+#endif
         if (!omg_con.have_saved) {
             omg_con.saved_mode = mode;
             omg_con.have_saved = 1;
@@ -10115,8 +10201,33 @@ static void omg_no_waiting(OmgTcpEntry *e) {
 #ifdef OMG_COROUTINES
 static void omg_in_wait(void) {
 #ifdef _WIN32
+    HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
+    if (!omg_in_task()) return;
+    if (GetFileType(h) != FILE_TYPE_CHAR) { omg_stand_by((omg_sock_t)h, 1, 1); return; }
     /* A console tells of every key, and not of lines. */
-    if (omg_in_task() && GetFileType(GetStdHandle(STD_INPUT_HANDLE)) != FILE_TYPE_CHAR) omg_stand_by((omg_sock_t)GetStdHandle(STD_INPUT_HANDLE), 1, 1);
+    if (omg_con.have_saved || omg_co_held_here()) return;
+    while (omg_con.len == 0 && omg_con_typed()) {
+        if (!omg_typed.in) {
+            if (WaitForSingleObject(h, 0) != WAIT_OBJECT_0) {
+                if (omg_nap(10) == OMG_STOPPED) omg_co_look();
+                continue;
+            }
+            if (!omg_typed_ask()) return;
+        }
+        if (omg_typed.over) {
+            if (!omg_typed.ok || omg_typed.got != 0 || omg_typed.err != ERROR_OPERATION_ABORTED) return;
+            omg_typed_take();           /* Ctrl-C ended the call, and not what is typed */
+        } else if (omg_typed.waits) {
+            if (omg_nap(5) == OMG_STOPPED) omg_co_look();
+        } else {
+            omg_sock_t in = (omg_sock_t)omg_typed.in;
+            char other = 1, want = 1, ready = 0;
+            omg_typed.waits = 1;
+            int r = omg_wait_many(&in, &other, &want, &ready, 1, -1);
+            omg_typed.waits = 0;
+            if (r == OMG_STOPPED) omg_co_look();
+        }
+    }
 #else
     if (omg_in_task()) omg_stand_by(0, 1, 1);
 #endif
