@@ -450,6 +450,9 @@ osn_headphones() {
     osn_wait "$run.log" '^\[OMG-OS\] Console ready'
     osn_type "sh /check/headphones.sh"
     osn_wait "$run.log" '^\[TERM\] That was all'
+    # On a slow machine what was sent to the headphones is still on its way then.
+    osn_wait "$run.room/heard" 'hears 400 Hz'
+    osn_wait "$run.room/heard" 'has the volume 104'
     echo quit >&8 2>/dev/null
     exec 8>&-
     wait "$qemu"
