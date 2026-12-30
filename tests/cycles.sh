@@ -35,7 +35,7 @@ if [ -n "$(omg_c_compiler)" ] && [ "$(omg_default_target)" != c ]; then
     cyc_run "through C" "$CYC_W/through_c"
 fi
 
-cyc_standing="standing inside failed told_to_end values own owner group_of_waiting at_once"
+cyc_standing="standing inside failed told_to_end values own owner group_of_waiting reader reader_inside two_readers at_once"
 for cyc_target in $(omg_default_target) c; do
     [ "$cyc_target" != c ] || [ -n "$(omg_c_compiler)" ] || continue
     "$OMG_NATIVE" --build "$CYC_STANDING" "$CYC_W/standing_$cyc_target" --target "$cyc_target" >/dev/null 2>&1

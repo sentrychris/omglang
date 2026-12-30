@@ -53,10 +53,15 @@ free what is in use: only the test decides that.
 **What makes a step safe.** A step is done where a search was always done: where the program
 is about to make a list, a dict, a closure or a cell, and `rt_cycles_due` is set. No proc of the runtime
 is in the middle of changing one there, and every place that holds a value has a count
-for it, also the stack of a coroutine that waits. So the test sees the truth: what only
-a waiting coroutine holds has a count that no value explains, and stays.
+for it, also the stack of a coroutine that stands still.
 Between two steps a value of the guess can be freed (its number then says so), and
 its place can be used again (it has no number then, and is not in the guess).
+
+**Coroutines.** An object often holds a generator that knows the object: `self.tokens := self.scan()`. So the steps
+and the test also see what the stack of a coroutine that stands still holds: exactly what would be given back if
+nobody held the coroutine any more, and read by the same procs. What runs, or stands on more than 64 KB of
+stack, is not looked into: what it holds has counts that no value explains, and stays. The search of the young
+does not look into any. The stacks count as memory for the limits below.
 
 **The young ones** are still searched in one go, but there are never many: only the
 pages that were taken into use since the last two searches. A list or dict of more
@@ -82,11 +87,32 @@ The interpreter runs on the runtime of machine code, and JavaScript has its own.
 
 `bin/omg benchmarks/pauses.omg --against OTHER --ways x64,c`, Linux x86-64, the best of two:
 
-TABLE
+| | time | | longest pause | | most memory | |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| *machine code* | before | now | before | now | before | now |
+| 300,000 sessions, no circles | 2.5 s | 2.7 s | 5 ms | 6 ms | 179 MB | 181 MB |
+| 300,000 sessions in circles | 2.5 s | 3.8 s | 355 ms | 7 ms | 544 MB | 344 MB |
+| 1,200,000 sessions in circles | 5.3 s | 5.8 s | 907 ms | 22 ms | 1,470 MB | 1,563 MB |
+| 10,000 sessions in circles | 1.8 s | 2.1 s | 15 ms | 4 ms | 32 MB | 24 MB |
+| a tree that only grows | 0.34 s | 0.46 s | 26 ms | 2 ms | 291 MB | 299 MB |
+| chains of 100,000 | 0.8 s | 1.7 s | 56 ms | 5 ms | 171 MB | 88 MB |
+| *through C* | | | | | | |
+| 300,000 sessions, no circles | 3.7 s | 4.2 s | 5 ms | 5 ms | 307 MB | 308 MB |
+| 300,000 sessions in circles | 8.4 s | 7.7 s | 858 ms | 7 ms | 983 MB | 670 MB |
+| 1,200,000 sessions in circles | 12.3 s | 12.4 s | 2,042 ms | 27 ms | 3,244 MB | 2,324 MB |
+| 10,000 sessions in circles | 3.6 s | 6.4 s | 24 ms | 3 ms | 23 MB | 34 MB |
+| a tree that only grows | 0.50 s | 0.58 s | 115 ms | 1 ms | 566 MB | 567 MB |
+| chains of 100,000 | 1.1 s | 3.7 s | 247 ms | 11 ms | 353 MB | 196 MB |
+
+The times of one run differ from those of another by up to a third on this machine, the pauses and the memory do not.
 
 `benchmarks/run.omg`: the same but for `trees` (6 percent slower, through C 8), `json` (2)
 and `omg` building itself (1.5). Where nearly all that a program does is to leave circles behind,
-it needs up to 1.5 times as long, and half to two thirds of the memory.
+as in these, it needs up to 1.5 times as long, through C up to 1.8 times, and in most sizes less memory. Rings
+of more than 1,000 values cost most, 2 to 3 times as much as before: Tarjan's algorithm and four more passes go over them.
+
+30,000 objects with 1,000 bytes that each hold a coroutine which knows them, one after the other: 7 MB
+instead of 195, through C 12 instead of 396.
 
 ## Why not something else
 
@@ -104,7 +130,7 @@ it needs up to 1.5 times as long, and half to two thirds of the memory.
 ## Consequences
 
 - One ring is tested in one go. If a program lets go of a single ring of a million
-  values, a tree whose nodes know their parents, it waits for that test, about 20 ns for each.
+  values, a tree whose nodes know their parents, it waits for that test: 58 ms, and through C 90.
 - The same holds for a large structure without circles: letting go of it
   frees all of it at once, as ever. And a dict that outgrows its table is copied
   in one go: with 1,200,000 keys that takes the 20 ms in the table above.

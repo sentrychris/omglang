@@ -9,7 +9,8 @@
 # and comes back when the proc there stands still or has ended. As a value it is a
 # closure (T_CLOSURE) whose C_NPARAMS is STANDING, with the address of its Co for the code.
 # It has three cells: the proc that it runs, its owner, and the value that it hands out or
-# is handed. So rt_collect() sees all that it holds but for what is on its stack.
+# is handed. That is all that a search of the young values sees of it. A search of everything
+# asks rt_co_sides for what is on its stack too.
 #
 # A coroutine with an owner is a task. co_rest() stands still for whoever ran this
 # coroutine; co_wait() for whoever ran the task, past all coroutines in between.
@@ -84,6 +85,7 @@ proc rt_co_put(c, tag, v) {
 alloc STACK_SIZE := 1048576
 alloc STACK_KEPT := 65536      # at its end: for signals, and to show an error
 alloc STACKS_AT_ONCE := 8
+alloc STACK_COUNTED := 8192    # what each counts for in rt_big_bytes: two pages at least
 alloc rt_stacks := 0
 
 proc rt_stack_new() {
@@ -97,6 +99,7 @@ proc rt_stack_new() {
     }
     alloc low := rt_stacks
     rt_stacks := __peek64(low + STACK_SIZE - 8)
+    rt_big_asked(STACK_COUNTED)
     return low
 }
 
@@ -109,6 +112,7 @@ proc rt_stack_keep(low, used) {
 
 proc rt_stack_give(c) {
     c := Co(c)
+    rt_big_bytes := rt_big_bytes - STACK_COUNTED
     os_stack_free(c.low, STACK_SIZE)
     rt_stack_keep(c.low, c.used)
     c.low := 0
@@ -257,6 +261,7 @@ proc rt_co_make(wt, w, ot, o, is_task) {
         rt_co_poll := rt_co_polled
         rt_co_await := rt_co_awaits
         rt_co_fork := rt_co_forked
+        rt_co_sides := rt_co_sides_of
     }
     alloc c := Co(rt_alloc(CO_SIZE))
     __memset(c, 0, CO_SIZE)
@@ -686,6 +691,75 @@ proc rt_co_gone(v) {
         rt_co_giving := c.next
     }
     rt_co_giving := 0
+    return 0
+}
+
+# --- what it holds, for a search ------------------------------------------------
+#
+# An object often holds a coroutine that knows the object, by a variable on its stack or by
+# the proc that it runs. So a search of everything has to see all that rt_co_gone() would
+# give back, with the same procs that do that. Only what stands still is asked: what runs
+# has values where nobody can tell whose they are, and they count as held from outside. So do those on
+# a stack that is deep: to read it takes long, and it has to be read in one go.
+
+alloc STACK_SEEN := 65536
+alloc rt_co_skip := 0          # so many values were there the last time,
+alloc rt_co_left := 0          # and so many may come now
+alloc rt_co_row := 0           # where in rt_sides
+
+# Calls see(tag, value) for each count that the coroutine v has besides those of its cells.
+proc rt_co_each(v, see) {
+    alloc c := Co(__peek64(v + C_CODE))
+    if c.state != CO_RESTS { return 0 }
+    alloc at := Co(c.inner != 0 ? c.inner : c)
+    loop true {
+        __icall2(see, at.work_tag, at.work)
+        __icall2(see, T_CLOSURE, at.closure)
+        alloc deep := at.low + STACK_SIZE - at.sp
+        if deep <= STACK_SEEN {
+            rt_frames_see := see
+            rt_unwind_frames(__peek64(at.sp + 8), 0, at.low + STACK_SIZE)
+            rt_frames_see := 0
+            rt_step_left := rt_step_left - (deep >> 5)
+        }
+        if at == c { return 0 }
+        at := at.back
+    }
+}
+
+# See rt_sides_of() in core.omg.
+proc rt_co_sides_of(v) {
+    rt_sides_more := 0
+    rt_co_skip := rt_step_item
+    rt_co_left := rt_sides_most
+    rt_co_row := rt_sides
+    alloc i := 0
+    loop i < CO_CAPS {
+        rt_co_side(T_CELL, __peek64(v + C_CAPS + i * 8))
+        i := i + 1
+    }
+    rt_co_each(v, rt_co_side)
+    if rt_sides_more { rt_step_item := rt_step_item + rt_sides_most }
+    rt_step_left := rt_step_left - 2
+    return rt_co_row
+}
+
+proc rt_co_side(tag, v) {
+    if tag < T_LIST or tag > T_CELL or v == 0 { return 0 }
+    if rt_co_skip > 0 {
+        rt_co_skip := rt_co_skip - 1
+        return 0
+    }
+    if rt_co_left == 0 {
+        rt_sides_more := 1
+        return 0
+    }
+    rt_co_left := rt_co_left - 1
+    alloc page := rt_page_of(tag, v)
+    if __peek64(page + PAGE_SIDE) == 0 { return 0 }
+    __poke64(rt_co_row, __peek64(page + PAGE_SIDE) + rt_page_number(page, v) * 4)
+    __poke64(rt_co_row + 8, v + tag)
+    rt_co_row := rt_co_row + 16
     return 0
 }
 
