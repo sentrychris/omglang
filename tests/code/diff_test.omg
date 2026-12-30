@@ -1,0 +1,122 @@
+;;;omg
+
+# tests/code/diff_test.omg
+#
+# Comparing two texts, against what VS Code finds (data/diff.jsonl: its own computer, asked for made-up texts and for versions of files of this
+# repository), merging three (data/merge.jsonl: the classes of its merge editor), the smallest edits, and comparing in another process.
+
+import "std/json" as json
+import "std/str" as str
+import "user.omg" as user
+import "../../tools/code/app.omg" as app
+import "../../tools/code/text/diff.omg" as diff
+import "../../tools/code/text/apart.omg" as apart
+import "../../tools/code/text/merge.omg" as merge
+import "../../tools/code/text/model.omg" as models
+
+alloc t := user.suite("diff")
+proc by(text: String): Bytes { return to_bytes(string_bytes(text)) }
+proc rows(file: String): List { return [json.parse(l) for l in str.split(read_file("tests/code/data/" + file), "\n") if l != ""] }
+
+# --- the same as VS Code ---
+proc short(changes: List): List { return [[*c.old, *c.new, [[*i.old, *i.new] for i in c.inner]] for c in changes] }
+proc same() {
+    alloc bad := []
+    alloc moved := 0
+    alloc all := rows("diff.jsonl")
+    for c in all {
+        alloc r := diff.lines(by(c[0]), by(c[1]), {trim: c[2] == 1, limit: 0, moves: true})
+        alloc got := [short(r.changes), [[*m.old, *m.new, short(m.changes)] for m in r.moves]]
+        if length(c[4]) > 0 { moved += 1 }
+        if json.stringify(got) != json.stringify([c[3], c[4]]) { append(bad, json.stringify([c[0], c[1], c[3], got])[:1000]) }
+    }
+    t.eq(bad[:3], [], f"{length(all)} pairs, {moved} with moved blocks")
+}
+same()
+
+proc merges() {
+    alloc bad := []
+    alloc all := rows("merge.jsonl")
+    for c in all {
+        alloc [b, x, y] := [by(c[0]), by(c[1]), by(c[2])]
+        alloc blocks := merge.blocks(b, x, y)
+        alloc got := []
+        for k in blocks {
+            alloc both := [merge.combined(b, x, y, k, first) for first in [1, 2]]
+            append(got, [k.base, k.one, k.two, k.conflict, k.same, [z == none ? none : [bytes_to_string(l) for l in z] for z in both]])
+        }
+        got := [got, bytes_to_string(merge.result(b, x, y, blocks))]
+        if json.stringify(got) != json.stringify([c[3], c[4]]) { append(bad, json.stringify([c, got])) }
+    }
+    t.eq(bad[:3], [], f"{length(all)} merges")
+}
+merges()
+
+# --- edits ---
+proc edits() {
+    alloc wrong := []
+    for c in rows("diff.jsonl") {
+        alloc m := models.Model(by(c[0]), {uri: "x:a"})
+        m.edit(diff.edits(by(c[0]), by(c[1])), {})
+        if m.text() != c[1] { append(wrong, [c[0], c[1]]) }
+    }
+    t.eq(wrong[:2], [], "the edits make the other text")
+    t.eq(diff.edits(by("a\nb\nc"), by("a\nb\nc")), [], "nothing for the same text")
+    t.eq([[e.range, bytes_to_string(e.text)] for e in diff.edits(by("one\ntwo three\nfour"), by("one\ntwo tree\nfour\n"))], [[[1, 5, 1, 6], ""], [[2, 4, 2, 4], "\n"]], "no more than what is different")
+    for pair in [["", "a"], ["a", ""], ["a\n", "a"], ["a", "a\n"], ["\n", "\n\n"], ["é", "è"], ["a\nb\n", "b\n"], ["x\ny", "x\nz\ny"]] {
+        alloc m2 := models.Model(by(pair[0]), {uri: "x:a"})
+        m2.set_text(pair[1], {})
+        t.eq(m2.text(), pair[1], json.stringify(pair))
+        m2.undo()
+        t.eq(m2.text(), pair[0], json.stringify(pair) + " undone")
+    }
+}
+edits()
+
+# --- large ones ---
+proc large() {
+    alloc lines := [f"line {i} of {i * 7919 % 1000}" for i in 0..100000]
+    alloc a := by(str.join(lines, "\n"))
+    lines[5000] := "another"
+    lines := [*lines[:70000], "new", *lines[70010:]]
+    alloc b := by(str.join(lines, "\n"))
+    alloc from := clock_ms()
+    alloc r := diff.lines(a, b, {})
+    alloc took := clock_ms() - from
+    t.eq([[c.old, c.new] for c in r.changes], [[[5000, 5001], [5000, 5001]], [[70000, 70010], [70000, 70001]]], "100,000 lines")
+    t.check(took < 3000, f"in {took} ms")
+    emit f"100,000 lines compared: {took} ms"
+    alloc x := by(str.join([f"{i * 7919 % 10007}" for i in 0..30000], "\n"))
+    alloc y := by(str.join([f"{i * 6101 % 10009}" for i in 0..30000], "\n"))
+    from := clock_ms()
+    r := diff.lines(x, y, {limit: 50})
+    took := clock_ms() - from
+    t.check(r.gave_up and took < 2000, f"two that have nothing in common are given up in time: {took} ms")
+    t.eq([[c.old, c.new] for c in r.changes], [[[0, 30000], [0, 30000]]], "then they are one difference")
+}
+large()
+
+# --- in another process ---
+proc without_waiting() {
+    alloc u := user.User(app.make([], {state: "", size: [600, 400]}))
+    alloc a := by(str.join([f"line {i}" for i in 0..20000], "\n"))
+    alloc b := by(str.join([i == 77 ? "é" : f"line {i}" for i in 0..20000], "\n"))
+    alloc got := [none, none, none, none]
+    apart.start(u.win, by("a\nb"), by("a\nc"), {}, proc(r) { got[0] := r })
+    t.eq(got[0], none, "never at once")
+    apart.start(u.win, a, b, {}, proc(r) { got[1] := r })
+    apart.start(u.win, b, a, {}, proc(r) { got[2] := r })
+    alloc stop := apart.start(u.win, a, b, {}, proc(r) { got[3] := r })
+    u.turn()
+    stop()
+    u.wait("all are there", proc() { return got[0] != none and got[1] != none and got[2] != none })
+    t.eq([[[c.old, c.new] for c in r.changes] for r in got[:3]], [[[[1, 2], [1, 2]]], [[[77, 78], [77, 78]]], [[[77, 78], [77, 78]]]], "small ones here, large ones there")
+    t.eq([length(u.win.comparers), got[3]], [2, none], "two processes wait for more, and nobody hears of what was stopped")
+    alloc from := clock_ms()
+    apart.start(u.win, a, b, {}, proc(r) { got[3] := r })
+    u.wait("again", proc() { return got[3] != none })
+    emit f"20,000 lines in another process: {clock_ms() - from} ms"
+    t.eq([length(u.win.comparers), got[3]], [2, got[1]], "one of them is used again")
+}
+without_waiting()
+t.finish()

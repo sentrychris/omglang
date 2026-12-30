@@ -1,0 +1,127 @@
+;;;omg
+
+# tools/code/text/apart.omg
+#
+# Comparing texts (diff.omg) without waiting for it: what takes longer than a moment goes to another process, `omg-code --part diff`.
+#
+#     alloc stop := apart.start(win, a, b, {trim, limit, moves}, proc(result) { ... })
+#     stop()                          # nobody wants to know any more
+#
+# fn is never called before start() has returned.
+
+import "std/json" as json
+import "std/bytes" as std_bytes
+import "../base/run.omg" as run
+import "scan.omg" as scan
+import "diff.omg" as diff
+
+alloc AT_ONCE := 30000                 # bytes in both together that are compared here, if it takes
+alloc MOMENT := 6                      # no more ms
+alloc KEPT := 20000                    # ms that a process waits for more work
+
+proc start(win, a, b, options: Dict, fn: Proc): Proc {
+    alloc x := type_of(a) == 5 ? a : a.bytes()
+    alloc y := type_of(b) == 5 ? b : b.bytes()
+    alloc worker := none
+    alloc over := false
+    alloc timer := none
+    proc done(result) {
+        if over { return none }
+        over := true
+        return fn(result)
+    }
+    proc begin() {
+        timer := none
+        if over { return none }
+        if length(x) + length(y) <= AT_ONCE {
+            alloc r := diff.lines(x, y, {**options, limit: MOMENT})
+            if not r.gave_up { return done(r) }
+        }
+        alloc rest := []
+        proc hear(piece) {
+            append(rest, piece)
+            if piece[-1] != 10 { return none }
+            alloc free := worker
+            worker := none
+            keep(win, free)
+            return done(json.parse(bytes_to_string(std_bytes.concat(rest))))
+        }
+        worker := idle_one(win, hear, proc(code) {
+            # it did not live long enough: then here, and not for long
+            if worker != none { return done(diff.lines(x, y, {**options, limit: 300})) }
+            return none
+        })
+        if worker == none { return done(diff.lines(x, y, {**options, limit: 300})) }
+        worker.send(json.stringify({a: length(x), b: length(y), options: options}) + "\n")
+        worker.send(x)
+        return worker.send(y)
+    }
+    timer := win.after(0, begin)
+    return proc() {
+        over := true
+        if timer != none { win.cancel(timer) }
+        if worker != none {
+            alloc busy := worker
+            worker := none
+            busy.kill()
+        }
+        return none
+    }
+}
+# The window keeps those that have nothing to do (`comparers`), with the timer that ends them.
+proc idle_one(win, hear: Proc, ended: Proc) {
+    loop has_key(win, "comparers") and length(win.comparers) > 0 {
+        alloc [program, timer] := list_pop(win.comparers)
+        win.cancel(timer)
+        if not program.running { continue }
+        program.ears["hear"] := hear
+        program.ears["ended"] := ended
+        return program
+    }
+    try { return run.Program(win, run.own("diff"), {speaks: "bytes"}, {hear: hear, ended: ended}) } except e: ValueError { return none }
+}
+proc keep(win, program) {
+    program.ears["ended"] := none
+    program.ears["hear"] := proc(b) { }
+    if not has_key(win, "comparers") { return program.stop() }
+    alloc timer := 0
+    timer := win.after(KEPT, proc() {
+        win.comparers := [o for o in win.comparers if o[1] != timer]
+        program.stop()
+    })
+    append(win.comparers, [program, timer])
+    return none
+}
+# The other side of it: omg-code --part diff. A line of JSON, {a, b, options}, then so many bytes of the one text and of the other; the answer is a line.
+proc serve(args) {
+    alloc input := file_open("/dev/stdin", "rb")
+    alloc rest := to_bytes([])
+    proc more(n) {
+        alloc parts := [rest]
+        alloc have := length(rest)
+        loop have < n {
+            alloc piece := file_read(input, n - have)
+            if length(piece) == 0 { return false }
+            append(parts, piece)
+            have += length(piece)
+        }
+        rest := std_bytes.concat(parts)
+        return true
+    }
+    loop true {
+        alloc at := scan.next(rest, 10, 0, length(rest))
+        if at < 0 {
+            alloc piece := file_read(input, 1)
+            if length(piece) == 0 { return none }
+            rest := rest + piece
+            continue
+        }
+        alloc how := json.parse(bytes_to_string(rest[:at]))
+        rest := rest[at + 1:]
+        if not more(how.a + how.b) { return none }
+        alloc a := rest[:how.a]
+        alloc b := rest[how.a:how.a + how.b]
+        rest := rest[how.a + how.b:]
+        emit json.stringify(diff.lines(a, b, how.options))
+    }
+}
