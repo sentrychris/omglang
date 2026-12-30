@@ -31,6 +31,7 @@ At the end of each page is something to try, with an answer to look at afterward
 Without installing anything you can try most of the first six pages in the
 [playground](https://versyx.digital/omglang/playground/).
 
-When you look for something: [every module of the library](../std/README.md),
+When you look for something: [recipes](recipes.md), short programs for what comes up again and
+again, [every module of the library](../std/README.md),
 [the language on one long page](../03-language-tour.md), and
 [the exact rules](../agents/language.md).

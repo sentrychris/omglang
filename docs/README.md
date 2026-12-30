@@ -11,6 +11,7 @@ worth keeping. The rest of this page is for when you know what you are looking f
 | If you want to...                                  | Read                          |
 | -------------------------------------------------- | ----------------------------- |
 | ...learn OMG, step by step                         | [guide/](guide/README.md)     |
+| ...find a short program for a common job            | [guide/recipes.md](guide/recipes.md) |
 | ...see all of the language on one page             | [03-language-tour.md](03-language-tour.md) |
 | ...know exactly what a line means, or what is allowed | [spec/](spec/README.md), the rules of the language |
 | ...know what a module of the library can do        | [std/](std/README.md), or [all of it on one page](std/all.md) |

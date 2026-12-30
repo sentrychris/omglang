@@ -171,6 +171,12 @@ regex.replace_all("\\s+", "a   b   c", " ")        # "a b c"
 regex.replace_all("\\d+", "2 cups, 3 eggs", proc(m) { return 2 * int(m.text) })       # "4 cups, 6 eggs"
 ```
 
+A text is put in as it is: a `$1` or `\1` means nothing in it. What the groups have found, a proc puts in:
+
+```omg
+regex.replace_all("(\\w+), (\\w+)", "Lovelace, Ada", proc(m) { return m.groups[1] + " " + m.groups[0] })       # "Ada Lovelace"
+```
+
 ## split
 
 ```omg

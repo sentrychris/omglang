@@ -46,6 +46,7 @@ browser. The [playground](https://versyx.digital/omglang/playground/) is made th
 
 | | |
 | --- | --- |
+| [Recipes](recipes.md) | Short programs for what comes up again and again: money, dates, files, a database, other programs, settings, passwords |
 | [The library](../std/README.md) | Every module, with examples. `omg --doc list.sort` shows one of them in the terminal, `omg --doc sort` finds what has to do with a word |
 | [The language tour](../03-language-tour.md) | All of the language on one page, with the finer points |
 | [The exact rules](../agents/language.md) | What is an error, and what comes out, in every case |
