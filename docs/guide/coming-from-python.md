@@ -40,6 +40,7 @@ the     2
 | `if a: ... elif b: ... else: ...` | the same words, with `{ }` |
 | `a if c else b` | `c ? a : b` |
 | `match x: case 1: ... case _: ...` | `match x { case 1 { ... } else { ... } }` |
+| `case n if n < 0:` | `case < 0 { ... }`; any condition stands behind the value, `case 1 if ready { ... }` |
 | `print(x)` | `emit x` |
 | `print(x, file=sys.stderr)` | `cli.warn(text)`, of `std/cli` |
 | `input("Name? ")` | `term.ask("Name?")` of `std/term` |

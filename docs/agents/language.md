@@ -140,6 +140,8 @@ if x < 2 {
 match x {               # structural `==` dispatch; subject evaluated once
     case 0 { emit "zero" }
     case 1, 2, 3 { emit "small" }
+    case < 0 { emit "negative" }        # a comparison without its left side asks x
+    case in 4..=9, is Circle if big { emit "special" }      # any of them, and the condition
     else { emit "other" }
 }
 
@@ -251,7 +253,11 @@ Rules:
 - `match` evaluates its subject once, tests comma-separated `case`
   expressions left-to-right with `==` (short-circuiting on the first
   match), and runs the optional `else` block if none matched. `break`,
-  `continue` and `return` work inside `match` arms.
+  `continue` and `return` work inside `match` arms. In the place of such an
+  expression can stand `== != < <= > >= in`, `not in`, `is` or `is not` with its right side,
+  which means what `x < 0` means, errors too; one comparison, no `and` behind
+  it (`case >= 1 if x < 5`, or `case in 1..5`). `case a, b if c` tries the next arm when
+  `c` is false. `case 1 | 2` is the number 3: values are joined with commas.
 - A call with the wrong number of arguments is a SyntaxError before the
   program begins where the call names what it calls: a proc or class of the
   file, a builtin, `super.init`, or `module.name` of a file that is imported
