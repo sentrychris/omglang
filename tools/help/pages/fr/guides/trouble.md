@@ -51,6 +51,16 @@ La page « Réseau » des paramètres dit ce que l’ordinateur sait. Dans le te
 - D’autres ne peuvent pas joindre un programme d’ici : il lui faut une règle, voir
   [Le réseau](network.md).
 
+## Un appareil Bluetooth ne se connecte pas
+
+Maintenez son bouton Bluetooth, ou celui de mise en marche, jusqu’à ce qu’un voyant clignote :
+alors seulement les autres peuvent le trouver. Appuyez ensuite sur « Chercher des appareils » à la
+page « Bluetooth » des réglages. La même page dit si l’adaptateur de l’ordinateur ne fonctionne
+pas, et pourquoi. Si l’appareil a été connecté entre-temps à un autre ordinateur, choisissez «
+Oublier… » et connectez-le de nouveau. Le mot de passe d’un disque chiffré est demandé avant que
+Bluetooth soit là : il faut pour cela le clavier de l’ordinateur, ou un clavier avec un câble.
+Un casque connecté à un téléphone ne répond souvent à personne d’autre : déconnectez-le d’abord là-bas.
+
 ## Pas de son
 
 Est-il coupé ? La barre a un signe avec un haut-parleur, et dedans un curseur pour chaque

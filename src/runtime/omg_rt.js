@@ -1399,10 +1399,10 @@ function omg_attr(base, name) {
 // there is `__static_types__`. __omg_gives of a class is the first of them. __omg_frozen of a
 // dict is `true`, or the one that whatever is stored into it has to fit.
 
-// Is `up` the class c, or one below it?
+// Is `up` the class c, or one below it? The class itself counts, not a copy of it.
 function _omg_is_below(up, c) {
     for (let steps = 0; up instanceof Map && steps < 100000; up = up.get('__parent__'), steps++) {
-        if (up === c || up.has('__id__') && up.get('__id__') === c.get('__id__')) return true;
+        if (up === c) return true;
     }
     return false;
 }
@@ -1489,7 +1489,7 @@ function _omg_marks(d, name, v) {
         if (tests !== undefined) {
             // A class that is an object of such a class as well.
             const both = new Map(tests);
-            for (const [k, more] of own) both.set(k, both.has(k) ? both.get(k).concat(more) : more);
+            for (const [k, more] of own) if (Array.isArray(more)) both.set(k, Array.isArray(both.get(k)) ? both.get(k).concat(more) : more);
             tests = both;
         } else tests = own;
     }
@@ -2144,51 +2144,6 @@ function _omg_remove(path, what, argc, remove) {
     return null;
 }
 
-// What is at a path: "dir", "other" (a link too), or "" for nothing.
-function _omg_there(path) {
-    try { return _omg_fs.lstatSync(path).isDirectory() ? 'dir' : 'other'; }
-    catch (e) { return ''; }
-}
-
-// Why nothing could be made at `path`. Windows says no more than that
-// something is wrong when it is a place below a file: that is not there.
-function _omg_place_why(path, e) {
-    if (!_omg_on_windows || e.code !== 'EINVAL') return e;
-    const folder = path.replace(/[^\/\\]*$/, '').slice(0, -1);
-    return folder && _omg_there(folder) !== 'dir' ? _omg_no('ENOENT', 'no such file or directory') : e;
-}
-
-// What has the new name already is replaced, as on other systems: a file by
-// a file and an empty folder by a folder. Windows would also put a folder
-// where a file is, and no folder where another is.
-function _omg_windows_rename(was, path) {
-    const what = _omg_there(was);
-    if (what === 'dir' && _omg_there(path) === 'other') throw _omg_no('ENOTDIR', 'not a directory');
-    try { _omg_fs.renameSync(was, path); }
-    catch (e) {
-        const there = _omg_there(path);
-        if (!what || !['EPERM', 'EACCES', 'EEXIST'].includes(e.code) || !there) throw e;
-        if (there !== 'dir') return _omg_windows_replace(was, path, e);
-        if (what !== 'dir') throw _omg_no('EISDIR', 'is a directory');
-        _omg_fs.rmdirSync(path);
-        _omg_fs.renameSync(was, path);
-    }
-}
-
-// Put a file where there is one that somebody has open, or that may not be
-// written. Windows can do that at once, but Node cannot ask for it: so the
-// old file gets another name first, and has it back when that was in vain.
-function _omg_windows_replace(was, path, why) {
-    const aside = path + '.' + process.pid + '-' + Date.now() + '.old';
-    try { _omg_fs.renameSync(path, aside); } catch (e) { throw why; }
-    try { _omg_fs.renameSync(was, path); }
-    catch (e) {
-        _omg_fs.renameSync(aside, path);
-        throw why;
-    }
-    _omg_fs.unlinkSync(aside);
-}
-
 function omg_file_rename(old_path, new_path) {
     if (arguments.length !== 2) {
         omg_panic('TypeError', 'file_rename() expects 2 arguments');
@@ -2201,8 +2156,8 @@ function omg_file_rename(old_path, new_path) {
     if (typeof _omg_fs === 'undefined' || !_omg_fs || typeof _omg_fs.renameSync !== 'function') {
         omg_panic('FileError.Unsupported', 'file_rename() requires file I/O (node-only)');
     }
-    try { (_omg_on_windows ? _omg_windows_rename : _omg_fs.renameSync)(old_path, new_path); }
-    catch (e) { _omg_refused('FileError', "cannot rename '" + old_path + "'", _omg_place_why(new_path, e)); }
+    try { _omg_fs.renameSync(old_path, new_path); }
+    catch (e) { _omg_refused('FileError', "cannot rename '" + old_path + "'", e); }
     return null;
 }
 
@@ -2247,13 +2202,7 @@ function omg_file_open(path, mode, allowed) {
             if (there && mode.startsWith('x')) throw _omg_no('EEXIST', 'it is there already');
             if (there && p.held && there.isSymbolicLink()) throw _omg_no('ELOOP', 'it is a link');
         }
-        try { made = _omg_fs.openSync(path, how | (p.held ? c.O_NOFOLLOW | 0 : 0), perms); }
-        catch (e) {
-            // A hidden file of Windows cannot be made again, only be emptied.
-            if (!_omg_on_windows || e.code !== 'EPERM' || !(how & c.O_TRUNC) || _omg_there(path) !== 'other') throw e;
-            made = _omg_fs.openSync(path, how & ~(c.O_CREAT | c.O_TRUNC));
-            _omg_fs.ftruncateSync(made, 0);
-        }
+        made = _omg_fs.openSync(path, how | (p.held ? c.O_NOFOLLOW | 0 : 0), perms);
         st = _omg_fs.fstatSync(made);
         if (st.isDirectory()) {
             _omg_fs.closeSync(made);
@@ -2486,7 +2435,7 @@ function omg_make_hard_link(old, path) {
     const from = _omg_path_arg(old, expects).at;
     const to = _omg_path_arg(path, expects).at;
     try { _omg_fs.linkSync(from, to); }
-    catch (e) { _omg_refused('FileError', "make_hard_link: cannot make '" + to + "'", _omg_place_why(to, e)); }
+    catch (e) { _omg_refused('FileError', "make_hard_link: cannot make '" + to + "'", e); }
     return null;
 }
 
@@ -2536,12 +2485,6 @@ function omg_disk_space(path) {
     out.set('files_free', omg_int_of(at.ffree));
     out.set('block_size', omg_int_of(unit));
     return out;
-}
-
-// system_authorities(): the certificates that the system trusts. JavaScript has no
-// way to ask for them.
-function omg_system_authorities() {
-    omg_panic('SystemError.Unsupported', 'system_authorities: a program in JavaScript cannot ask the system');
 }
 
 // user_ids(): the numbers of the user this program runs as and of the
@@ -2864,7 +2807,6 @@ const _omg_builtins = {
     make_fifo: omg_make_fifo,
     file_set_owner: omg_file_set_owner,
     user_ids: omg_user_ids,
-    system_authorities: omg_system_authorities,
     terminal_size: omg_terminal_size,
     terminal_settings: omg_terminal_settings,
     umask: omg_umask,
@@ -3469,6 +3411,7 @@ function omg_arity_error(f, got) {
 // the one that takes most arguments first, and `itself` says whether they
 // get the value as their first argument.
 function omg_call_shorter(f, args) {
+    if (f.fn === null) omg_panic('TypeError', 'a coroutine is not called: co_run() goes on with it');
     const all = f.fn.shorter;
     const missing = f.count - args.length;
     if (missing < 1 || !all || missing > all.length) omg_arity_error(f, args.length);

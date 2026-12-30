@@ -54,6 +54,15 @@ case $2 in
         [ -n "$rss" ] && echo "$3 $rss" >> "$DIR/memory" ;;
     # bytes in all and free, files in all and free
     disk) echo "$3 $4 $5 $6" > "$DIR/trouble/disks.new" && mv "$DIR/trouble/disks.new" "$DIR/trouble/disks" ;;
+    # what the kernel says of disks that are not whole: three words for each
+    omgfs)
+        shift 2
+        printf '%s %s %s\n' "$@" > "$DIR/trouble/omgfs.new"
+        mv "$DIR/trouble/omgfs.new" "$DIR/trouble/omgfs" ;;
+    # may the user check a disk?
+    admin) if [ "$3" = yes ]; then : > "$DIR/trouble/omgfs.admin"; else rm "$DIR/trouble/omgfs.admin"; fi ;;
+    # the terminal of the damage script: what it was told to run
+    terminal) shift 2; echo "$*" > "$DIR/terminal" ;;
     # KiB in all and free
     meminfo) printf 'MemTotal: %s kB\nMemFree: 5 kB\nMemAvailable: %s kB\n' "$3" "$4" > "$DIR/trouble/meminfo.new" && mv "$DIR/trouble/meminfo.new" "$DIR/trouble/meminfo" ;;
     # starve PROGRAM [PID KB]: the kernel ends it, as nothing is left
@@ -175,6 +184,15 @@ p = "paint"' ;;
         chmod +x "$DIR/player"
         printf '[Desktop Entry]\nType=Application\nName=Songs\nExec=%s/player %%F\nX-OMG-MusicKeys=true\n' "$DIR" > "$DIR/data/applications/songs.desktop"
         echo installed > "$DIR/songs" ;;
+    # the calendar, with something today and tomorrow, and what it is told to show
+    agenda)
+        printf '[Desktop Entry]\nType=Application\nName=Calendar\nExec=%s/do.sh %s day %%U\n' "$BIN" "$DIR" > "$DIR/data/applications/calendar.desktop"
+        "$BIN/omg-agenda" add Tea "$(date +%Y-%m-%d)" > "$DIR/added"
+        "$BIN/omg-agenda" add Dentist "$(date -d tomorrow +%Y-%m-%d)" 10:00 11:00 >> "$DIR/added" ;;
+    day)
+        [ "$3" = "--day=$(date +%Y-%m-%d)" ] && echo today > "$DIR/opened"
+        exec "$BIN/other" Calendar 300 200 886644 "$DIR/shown" ;;
+    next) sed -n '/region\|grid/,$p' "$DIR/said" | grep -v '20[0-9][0-9]' > "$DIR/next" ;;
     tone) echo $$ > "$DIR/tone.pid"; exec "$BIN/tone" 60 ;;
     quiet) kill "$(cat "$DIR/tone.pid")" ;;
     silence) kill "$(cat "$DIR/pulse.pid")" ;;

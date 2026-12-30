@@ -14,7 +14,7 @@
  * is what a real Mac has to say (tests/macos-window.sh there). */
 
 enum { K_CLASS = 1, K_OBJECT, K_STRING, K_NUMBER, K_DICT, K_ARRAY, K_WINDOW, K_VIEW, K_LAYER, K_BUTTON, K_MENU,
-       K_ITEM, K_APP, K_EVENT, K_SIGNATURE, K_CALL, K_COLOR, K_CURSOR, K_BOARD, K_SURFACE, K_TEXT, K_GONE };
+       K_ITEM, K_APP, K_EVENT, K_SIGNATURE, K_CALL, K_COLOR, K_CURSOR, K_BOARD, K_SURFACE, K_GONE };
 typedef struct Obj {
     long magic; int kind, refs; const char *name; char *text; long n; double box[4]; int type, code, button, precise;
     long flags; struct Obj *window, *target, *view, *layer, *red, *contents, *to; long action; long args[8]; char out[32];
@@ -23,7 +23,7 @@ typedef struct Obj {
 #define MAGIC 0x4F424A4543544F4DL
 static FILE *mw_log;
 static Obj *mw_windows[64], *mw_keywin, *mw_cur, *mw_menu, *mw_string, *mw_plain, *mw_quit_item;
-static int mw_n, mw_pools, mw_at = 1, mw_in_change, mw_named_n, mw_dead;
+static int mw_n, mw_pools, mw_at = 1, mw_in_change, mw_named_n;
 static struct { const char *name; Obj o; } mw_named[64];
 static char *mw_names[256];
 
@@ -122,11 +122,9 @@ static long mw_msg(Obj *o, char *sel, long a, long b, long c, long d) {
     switch (o->kind) {
     case K_CLASS:
         if (IS("alloc")) return (long)mw_make(!strcmp(o->name, "NSWindow") ? K_WINDOW : !strcmp(o->name, "NSMutableArray") ? K_ARRAY :
-            !strcmp(o->name, "NSMenu") ? K_MENU : !strcmp(o->name, "NSMenuItem") ? K_ITEM :
-            !strcmp(o->name, "NSTextView") ? K_TEXT : (stop("alloc of %s", o->name), 0), o->name);
+            !strcmp(o->name, "NSMenu") ? K_MENU : !strcmp(o->name, "NSMenuItem") ? K_ITEM : (stop("alloc of %s", o->name), 0), o->name);
         if (!strcmp(o->name, "NSString") && IS("stringWithUTF8String:")) return (long)mw_str((char *)a);
         if (!strcmp(o->name, "NSNumber") && IS("numberWithLongLong:")) { Obj *n = mw_make(K_NUMBER, "NSNumber"); n->n = a; return (long)n; }
-        if (!strcmp(o->name, "NSArray") && IS("arrayWithObject:")) { Obj *n = mw_make(K_ARRAY, "NSArray"); n->to = (Obj *)a; n->n = 1; return (long)n; }
         if (IS("dictionary")) return (long)mw_make(K_DICT, "NSMutableDictionary");
         if (IS("sharedApplication")) return (long)mw_one(K_APP, "NSApplication");
         if (IS("invocationWithMethodSignature:")) { Obj *i = mw_make(K_CALL, "NSInvocation"); i->to = (Obj *)a; return (long)i; }
@@ -147,7 +145,7 @@ static long mw_msg(Obj *o, char *sel, long a, long b, long c, long d) {
         break;
     case K_CURSOR: if (IS("set")) { mw_cur = o; say("cursor %s", o->name); return 0; } break;
     case K_COLOR: if (IS("CGColor")) return (long)o; break;
-    case K_STRING: if (IS("UTF8String")) return (long)o->text; if (IS("length")) return strlen(o->text); break;
+    case K_STRING: if (IS("UTF8String")) return (long)o->text; break;
     case K_DICT:
         if (IS("setObject:forKey:")) {
             Obj *v = (Obj *)a, *k = (Obj *)b;
@@ -266,22 +264,10 @@ static long mw_msg(Obj *o, char *sel, long a, long b, long c, long d) {
         if (IS("window")) return (long)o->window;
         if (IS("modifierFlags")) return o->flags;
         if (IS("keyCode")) return 0x7F0000 | o->code;
-        /* Two keys become one letter only when both went to a text view before. */
-        if (IS("characters")) return (long)(o->precise || o->flags & 0x80000 ? mw_str(o->text) : o->to);
+        if (IS("characters")) return (long)mw_str(o->text);
         if (IS("charactersIgnoringModifiers")) return (long)o->to;
         if (IS("buttonNumber")) return o->button;
         if (IS("hasPreciseScrollingDeltas")) return 0x7F00 | o->precise;
-        break;
-    case K_TEXT:
-        if (IS("init") || IS("inputContext")) return (long)o;
-        if (IS("discardMarkedText")) return mw_dead = 0;
-        if (IS("interpretKeyEvents:")) {
-            Obj *e = ((Obj *)a)->to;
-            if (e->kind != K_EVENT || e->type != 10) stop("another event than a key for the text view");
-            e->precise = mw_dead;
-            mw_dead = !*e->text && !*e->to->text ? 0 : !*e->text;
-            return 0;
-        }
         break;
     case K_BOARD:
         if (IS("clearContents")) { mw_string = NULL; return 1; }

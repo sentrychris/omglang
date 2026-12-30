@@ -1,0 +1,221 @@
+;;;omg
+
+# tools/apps/code/searching.omg
+#
+# Looking for a text in all files of the project, and putting another in
+# its place. A second process looks (everywhere.omg), and what it finds is
+# shown while it goes on.
+
+import "std/json" as json
+import "std/path" as path
+import "../../lang/errors.omg" as errors
+import "../../lang/say.omg" as say
+import "../../lib/utf8.omg" as utf8
+import "../../ui/core.omg" as core
+import "../../ui/ui.omg" as ui
+import "../edit/files.omg" as files
+import "../edit/search.omg" as search
+import "everywhere.omg" as everywhere
+import "runner.omg" as runner
+import "tree.omg" as tree
+
+alloc PAUSE := 250                 # ms without typing until it looks
+alloc MOST := 5000                 # places that are listed
+
+class Searching {
+    alloc run := none
+    alloc timer := 0
+    alloc found := []              # [{path, hits: [[line, spans, [first, text]], ...]}, ...]
+    alloc shut := {}               # files whose places are not shown
+    alloc total := 0
+    alloc inside := ""             # the folder that it looks in, as seen from the root
+    alloc ready := true
+
+    proc init(desk) {
+        self.desk := desk
+        proc again(x) { self.soon() }
+        self.field := ui.set(ui.Field("Search in all files", "", again), {icon: "search", hint: "Search in all files"})
+        self.field.on_enter := proc(f) { self.start() }
+        self.with := ui.set(ui.Field("Replace with", "", none), {hint: "Replace with", grow: 1})
+        self.with.on_enter := proc(f) { self.ask_to_replace() }
+        self.same_case := ui.set(ui.Check("Match case", false, again), {tip: "A and a are different letters"})
+        self.words := ui.set(ui.Check("Words", false, again), {tip: "Only whole words"})
+        self.pattern := ui.set(ui.Check("Pattern", false, again), {tip: "A regular expression: a+ [0-9] ^ $ | ( )"})
+        self.all := ui.set(ui.Button("Replace all", proc() { self.ask_to_replace() }), {enabled: false})
+        self.where := ui.set(ui.Button("", proc() {
+            self.inside := ""
+            self.start()
+        }), {icon: "close", flat: true, tip: "Search in the whole project"})
+        self.where_name := ui.set(ui.Label(""), {grow: 1, color: "muted"})
+        self.where_row := ui.set(ui.Row([self.where_name, self.where]), {gap: 4, shown: false})
+        self.says := ui.set(ui.Label(""), {color: "muted", role: "status"})
+        self.tree := tree.Tree("Found", proc(row, yes) {
+            if yes { dict_delete(self.shut, row.data.path) } else { self.shut[row.data.path] := true }
+            self.show()
+        })
+        self.tree.fn := proc(t) { self.go(t.chosen(), false) }
+        self.tree.on_open := proc(t) { self.go(t.chosen(), true) }
+        self.pane := ui.set(ui.Column([
+            ui.set(ui.Box(ui.set(ui.Column([
+                self.field, ui.set(ui.Row([self.with, self.all]), {gap: 6}), ui.set(ui.Flow([self.same_case, self.words, self.pattern]), {gap: 10}), self.where_row, self.says
+            ]), {gap: 6})), {pad: 6}),
+            ui.set(self.tree, {grow: 1})
+        ]), {gap: 0})
+    }
+
+    # From somewhere else: look for this, if it is not empty.
+    proc begin(text, inside) {
+        self.inside := inside
+        if text != "" { self.field.set_text(text) }
+        self.desk.win.set_focus(self.field)
+        self.field.select_all()
+        return self.start()
+    }
+    proc soon() {
+        if self.timer != 0 { self.desk.win.cancel(self.timer) }
+        self.timer := self.desk.win.after(PAUSE, proc() {
+            self.timer := 0
+            self.start()
+        })
+        return none
+    }
+    proc looking() { return search.Search(self.field.text(), self.same_case.on, self.words.on, self.pattern.on) }
+    proc stop() {
+        if self.timer != 0 { self.desk.win.cancel(self.timer) }
+        self.timer := 0
+        if self.run != none { self.run.stop() }
+        self.run := none
+        return none
+    }
+    proc start() {
+        self.stop()
+        self.found := []
+        self.shut := {}
+        self.total := 0
+        self.where_row.show(self.inside != "")
+        self.where_name.set_text(say.fill("Only in {1}", [self.inside]))
+        alloc looking := self.looking()
+        self.field.set_bad(looking.wrong)
+        self.show()
+        if looking.is_empty() or self.desk.root == "" {
+            self.says.set_text(self.desk.root == "" ? say.of("No folder is open") : "")
+            return none
+        }
+        self.says.set_text(say.of("Searching ..."))
+        alloc root := self.desk.root + (self.inside == "" ? "" : "/" + self.inside)
+        alloc texts := {}
+        for d in self.desk.docs { if d.path != "" and d.is_changed() { texts[d.path] := d.code.edit.text() } }
+        alloc q := {root: root, files: none, texts: texts, text: self.field.text(), same_case: self.same_case.on, words: self.words.on, pattern: self.pattern.on, most: MOST}
+        self.run := runner.Run(self.desk.win, [*self.desk.me, "--find"], {input: json.stringify(q), lines: proc(list) { self.take(root, list) }}, proc(r) {
+            self.run := none
+            if r.code != 0 { return self.says.set_text(say.fill("It could not be searched: {1}", [r.wrong])) }
+            self.tell()
+        })
+        return none
+    }
+    # Places that somebody else has found: all uses of a name.
+    proc give(name, found) {
+        self.stop()
+        self.found := found
+        self.shut := {}
+        self.total := 0
+        for f in found { for h in f.hits { self.total += length(h[1]) } }
+        self.inside := ""
+        self.where_row.show(false)
+        self.tell()
+        self.says.set_text(say.fill("{1}: {2}", [name, self.says.text]))
+        self.all.enable(false)
+        return self.show()
+    }
+    proc take(root, lines) {
+        for l in lines {
+            alloc one := json.parse(l)
+            append(self.found, {path: root + "/" + one.path, hits: one.hits})
+            for h in one.hits { self.total += length(h[1]) }
+        }
+        self.tell()
+        return self.show()
+    }
+    proc tell() {
+        self.all.enable(self.total > 0 and self.run == none)
+        if self.run != none and self.total == 0 { return none }
+        self.says.set_text(self.total == 0 ? say.of("Nowhere") : say.fill("{1} in {2}", [say.many(self.total, "One place", "{n} places", []), say.many(length(self.found), "a single file", "{n} files", [])]))
+        return none
+    }
+    proc show() {
+        alloc rows := []
+        for f in self.found {
+            alloc name := path.basename(f.path)
+            alloc folder := path.dirname(self.desk.seen(f.path))
+            alloc open := not has_key(self.shut, f.path)
+            alloc n := 0
+            for h in f.hits { n += length(h[1]) }
+            append(rows, {id: f.path, text: name, after: folder == "." ? "" : folder, depth: 0, open: open, note: f"{n}", icon: "file", data: {path: f.path}})
+            if open == false { continue }
+            for [line, spans, [first, text]] in f.hits {
+                append(rows, {
+                    id: f"{f.path}:{line}", text: text, depth: 1, kind: "code", note: f"{line + 1}", data: {path: f.path, line: line, from: spans[0][0], to: spans[0][1]},
+                    marks: [[core.most_of(s[0] - first, 0), core.least_of(s[1] - first, length(text))] for s in spans if s[0] - first < length(text)]
+                })
+            }
+        }
+        return self.tree.set_rows(rows)
+    }
+    proc go(row, stay) {
+        if row == none { return none }
+        if has_key(row.data, "line") == false { return stay ? self.desk.show_place(row.data.path, 0, 0) : none }
+        return self.desk.show_range(row.data.path, row.data.line, row.data.from, row.data.to, stay)
+    }
+
+    # --- replacing ---
+
+    proc ask_to_replace() {
+        # only what this very search has found: not the uses of a name, and not what was
+        # there before somebody wrote another word
+        if self.all.enabled == false or self.timer != 0 or self.run != none { return none }
+        alloc files := say.many(length(self.found), "a single file", "{n} files", [])
+        ui.confirm(self.desk.win, say.of("Replace all?"), say.fill("{1} in {2} will have \"{3}\" in its place. Files that are not open here are written at once.", [
+            say.many(self.total, "One place", "{n} places", []), files, self.with.text()
+        ]), say.of("Replace all"), true, proc() { self.replace() })
+        return none
+    }
+    # Looks again in each file: it may be another one by now.
+    proc replace() {
+        alloc looking := self.looking()
+        alloc new := utf8.encode(self.new_text())
+        alloc n := 0
+        alloc wrong := []
+        for f in self.found {
+            alloc d := self.desk.with_path(f.path)
+            if d != none {
+                alloc list := everywhere.replacing(d.code.edit.lines, looking, new)
+                d.code.take_edits(list)
+                n += length(list)
+                continue
+            }
+            try { n += self.desk.edit_file(f.path, proc(lines) { return everywhere.replacing(lines, looking, new) }) } except e {
+                append(wrong, say.about(self.desk.seen(f.path), errors.told(e)))
+            }
+        }
+        self.desk.files_moved([[f.path, 2] for f in self.found])
+        self.desk.tell(say.many(n, "Replaced in one place", "Replaced in {n} places", []), "text")
+        if length(wrong) > 0 { ui.message(self.desk.win, "Some files were not written", list_join(wrong, "\n"), "error") }
+        return self.start()
+    }
+    proc new_text() {
+        alloc cps := utf8.cps(self.with.text())
+        if self.pattern.on == false { return cps }
+        alloc out := []
+        alloc i := 0
+        loop i < length(cps) {
+            alloc c := cps[i]
+            if c == 92 and i + 1 < length(cps) {
+                i += 1
+                c := cps[i] == 110 ? 10 : (cps[i] == 116 ? 9 : cps[i])
+            }
+            append(out, c)
+            i += 1
+        }
+        return out
+    }
+}

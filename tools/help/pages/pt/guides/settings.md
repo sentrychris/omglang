@@ -1,4 +1,4 @@
-<!-- Translated from English page a6ddd951. -->
+<!-- Translated from English page 4783ea64. -->
 
 # Configurações
 
@@ -22,6 +22,7 @@ isso ali o programa pede a sua senha.
   nome.
 - **Para trabalhar aqui a partir de outro computador**: a página “Acesso remoto”.
 - **Outros devem alcançar um programa daqui**: a página “Firewall”. Veja [A rede](network.md).
+- **Um teclado, um mouse ou fones sem cabo**: a página “Bluetooth” os encontra e conecta.
 - **Sem rede**: veja [Quando algo dá errado](trouble.md).
 - **A tela é bloqueada** depois de dez minutos sem uma tecla, para quem tem senha. Em “Aparência” ainda não se pode
   mudar isso: escreva `lock = 30` no arquivo abaixo para meia hora, ou `0` para nunca.

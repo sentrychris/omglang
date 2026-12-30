@@ -1032,7 +1032,7 @@ the thing called `name` in a folder that `open_dir` has opened. See
 | `disk_space(p)` | `{total, used, free, files, files_free, block_size}` for the disk that a path is on, in bytes; `free` is what this user can still write. `files` is how many files the disk can hold and `files_free` how many more it takes, both 0 where there is no such limit (Windows, some file systems). In JS only with Node 18.15 or later |
 | `umask()`, `umask(mask)` | the permissions that a new file does not get, as an Int; with an argument it sets them and returns the ones before. Always 0 on Windows |
 | `file_set_owner(p, uid, gid)` | whom a file belongs to; `-1` leaves one of them; a link itself, not what it leads to. Returns `none`. On Windows: FileError.Unsupported |
-| `chmod(p, mode)` | permission bits as an Int (`0o755`, or `493`); Windows keeps one of them, whether a file may be written |
+| `chmod(p, mode)` | permission bits as an Int (`0o755`, or `493`); Windows only checks the file exists |
 
 There is no `write_file`: open, write, close. What `file_write` returned
 from is in the file, for every program that looks, before `file_close`
@@ -1110,9 +1110,8 @@ file_close(home)
 | `exit(code)`, `exit_with_error(msg)`, `getpid()` | |
 | `env_get(name)` | value of environment variable `name` as a string, or `none` if unset (or invalid name) |
 | `executable_path()` | path of the running native executable, `false` where there is none |
-| `interrupted()` | count of Ctrl-C / SIGTERM since the first call (which takes them over). On Windows closing the console, logging off and shutting down count too, and the program has five seconds left |
+| `interrupted()` | count of Ctrl-C / SIGTERM since the first call (which takes them over) |
 | `random_bytes(n)` | `n` unpredictable bytes from the system, as a byte list |
-| `system_authorities()` | `{trusted, refused}`: the certificates that Windows and macOS trust as authorities for servers of TLS, and those that they refuse, as lists of byte lists (DER), in no order. What is refused goes before what is trusted. For `std/tls`; most programs want that. SystemError.Unsupported on Linux, where the list is a file, and in JavaScript |
 | `call_builtin(name, args)` | call a builtin by name with a list of up to 5 arguments |
 
 The builtins `co_make`, `co_run`, `co_fail`, `co_value`, `co_rest` and `co_wait` are for the standard

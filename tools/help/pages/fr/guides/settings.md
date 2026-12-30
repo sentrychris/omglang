@@ -1,4 +1,4 @@
-<!-- Translated from English page a6ddd951. -->
+<!-- Translated from English page 4783ea64. -->
 
 # Paramètres
 
@@ -24,6 +24,7 @@ personnes appartiennent à l’ordinateur : le programme y demande donc votre mo
 - **Travailler ici depuis un autre ordinateur** : la page « Connexion à distance ».
 - **D’autres doivent atteindre un programme ici** : la page « Pare-feu ». Voir
   [Le réseau](network.md).
+- **Un clavier, une souris ou un casque sans fil** : la page « Bluetooth » les trouve et les connecte.
 - **Pas de réseau** : voir [Quand quelque chose ne va pas](trouble.md).
 - **L’écran se verrouille** après dix minutes sans une touche, pour ceux qui ont un mot de
   passe. « Apparence » ne permet pas encore de le changer : écrivez `lock = 30` dans le fichier

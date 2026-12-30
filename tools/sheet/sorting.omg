@@ -1,0 +1,426 @@
+;;;omg
+
+# tools/sheet/sorting.omg
+#
+# Rows in another order, rows that a filter hides, and finding.
+#
+#     sorting.sort(w, id, [1, 0, 99, 3], [[2, false], [0, true]])     # by the third column, then
+#                                                                       from Z to A by the first
+#     sorting.filter(w, id, [0, 0, 99, 3])                            # row 0 has the names
+#     sorting.choose(w, id, 2, {values: {"London": true}})
+#     sorting.find(w, "tea", {}, [id, 0, 0])                          # [id, row, column] or none
+#
+# What a filter shows in a column is one of
+#
+#     {values: {text: true, ...}, empty: true}        these texts as they are shown, and empty cells
+#     {tests: [["<", "5"], ...], all: true}           conditions, all of them or one of them; = and <>
+#                                                     understand * and ?
+#     {top: 10, percent: false, bottom: false}        the largest ones
+
+import "std/str" as str
+import "book.omg" as book
+import "format.omg" as format
+import "formula.omg" as formula
+import "grid.omg" as grid
+import "looks.omg" as looks
+import "range.omg" as range
+import "typed.omg" as typed
+import "values.omg" as v
+
+# --- sorting ----------------------------------------------------------------------------------
+
+# The area that belongs together around a cell: as far as there is something beside it.
+proc region(w, id, r, c) {
+    alloc a := [r, c, r, c]
+    alloc [rows, columns] := w.used(id)
+    proc full(r0, c0, r1, c1) {
+        if r0 < 0 or c0 < 0 or r1 >= rows or c1 >= columns { return false }
+        for y in r0..=r1 { for x in c0..=c1 { if grid.value(id, y, x) != none or grid.formula_at(id, y, x) != none { return true } } }
+        return false
+    }
+    # downwards a long way at once, since tables are long
+    alloc again := true
+    loop again {
+        again := false
+        alloc left := a[1] > 0 ? a[1] - 1 : 0
+        alloc right := a[3] + 1 < columns ? a[3] + 1 : a[3]
+        loop full(a[2] + 1, left, a[2] + 1, right) {
+            a[2] += 1
+            again := true
+        }
+        loop full(a[0] - 1, left, a[0] - 1, right) {
+            a[0] -= 1
+            again := true
+        }
+        alloc top := a[0] > 0 ? a[0] - 1 : 0
+        alloc bottom := a[2] + 1 < rows ? a[2] + 1 : a[2]
+        loop full(top, a[1] - 1, bottom, a[1] - 1) {
+            a[1] -= 1
+            again := true
+        }
+        loop full(top, a[3] + 1, bottom, a[3] + 1) {
+            a[3] += 1
+            again := true
+        }
+    }
+    # the cell itself may be empty, and then what is above it or beside it does not begin there
+    loop a[0] < a[2] and not full(a[0], a[1], a[0], a[3]) { a[0] += 1 }
+    loop a[1] < a[3] and not full(a[0], a[1], a[2], a[1]) { a[1] += 1 }
+    loop a[2] > a[0] and not full(a[2], a[1], a[2], a[3]) { a[2] -= 1 }
+    loop a[3] > a[1] and not full(a[0], a[3], a[2], a[3]) { a[3] -= 1 }
+    return a
+}
+# Does the first row have names, and not what the others have?
+proc has_heads(w, id, a) {
+    if a[2] <= a[0] { return false }
+    alloc other := 0
+    for c in a[1]..=a[3] {
+        alloc x := grid.value(id, a[0], c)
+        if x == none { continue }
+        if type_of(x) != 4 { return false }
+        alloc y := grid.value(id, a[0] + 1, c)
+        if y != none and type_of(y) != 4 { other += 1 }
+        # bold names above plain ones
+        if looks.has(w.look(id, a[0], c), "bold") and not looks.has(w.look(id, a[0] + 1, c), "bold") { other += 1 }
+        if looks.has(w.look(id, a[0], c), "fill") and looks.get(w.look(id, a[0], c), "fill", 0) != looks.get(w.look(id, a[0] + 1, c), "fill", 0) { other += 1 }
+    }
+    return other > 0
+}
+
+# -1, 0 or 1 for sorting: numbers, texts, FALSE and TRUE, errors; empty cells are always last.
+proc order_of(a, b, down) {
+    if a == none or b == none { return a == none ? (b == none ? 0 : 1) : -1 }
+    alloc [x, y] := [v.is_error(a), v.is_error(b)]
+    alloc d := x or y ? (x and y ? 0 : (x ? 1 : -1)) : v.order_of(a, b)
+    return down ? 0 - d : d
+}
+# The rows of an area by columns: `keys` are [[column, from the largest one on?], ...]. Rows
+# that are alike stay in their order. What a row looks like goes with it.
+proc sort(w, id, a, keys) {
+    return w.step("Sort", proc() {
+        alloc b := w.book
+        alloc about := w.about_sheet(id)
+        a := w.clipped(id, a, true)
+        w.may_change(id, [a])
+        b.shrink_all()
+        for m in about.merges { if book.touch(m, a) { book.cannot("Rows with merged cells cannot be sorted.") } }
+        w.each_formula(id, a, proc(f, r, c) { if f[7] * f[8] > 1 { book.cannot("One formula fills {1}. It can only be changed as a whole.", v.area_name(f[1], f[2], f[1] + f[7] - 1, f[2] + f[8] - 1)) } })
+        alloc rows := [r for r in a[0]..=a[2] if not has_key(about.filtered, r)]
+        # rows without anything to sort them by stay behind the others, as they are: there may be a million
+        alloc some := []
+        alloc bare := []
+        alloc parts := grid.parts(id, a[1], a[3])
+        for r in rows {
+            alloc yes := false
+            if r >> 7 < length(parts) and length(parts[r >> 7]) > 0 { for key in keys { if grid.value(id, r, key[0]) != none { yes := true } } }
+            append(yes ? some : bare, r)
+        }
+        some := sorted(some, proc(x, y) {
+            for [c, down] in keys {
+                alloc d := order_of(grid.value(id, x, c), grid.value(id, y, c), down)
+                if d != 0 { return d }
+            }
+            return x < y ? -1 : (x == y ? 0 : 1)
+        })
+        return arrange(w, id, a, rows, [*some, *bare])
+    })
+}
+# Rows of an area go, and those below them come up; what is beside it stays.
+proc drop_rows(w, id, a, gone) {
+    return w.step("Delete rows", proc() {
+        w.may_change(id, [a])
+        w.book.shrink_all()
+        for m in w.about_sheet(id).merges { if book.touch(m, a) { book.cannot("Rows with merged cells cannot be sorted.") } }
+        alloc out := {}
+        for r in gone { out[r] := true }
+        arrange(w, id, a, [r2 for r2 in a[0]..=a[2]], [*[r3 for r3 in a[0]..=a[2] if not has_key(out, r3)], *gone])
+        alloc rest := [a[2] - length(gone) + 1, a[1], a[2], a[3]]
+        w.empty(id, rest)
+        for y in rest[0]..=rest[2] { for x in rest[1]..=rest[3] { if grid.look_at(id, y, x) >= 0 { w.book.put_look(id, y, x, -1) } } }
+    })
+}
+# What is in the row order[i] goes to rows[i].
+proc arrange(w, id, a, rows, order) {
+    alloc b := w.book
+    alloc about := w.about_sheet(id)
+    alloc parts := grid.parts(id, a[1], a[3])
+    proc bare(r) { return r >> 7 >= length(parts) or length(parts[r >> 7]) == 0 }
+    alloc cells := []
+    for i0, r2 in order {
+        # nothing to do, or nothing there
+        if r2 == rows[i0] or bare(r2) and bare(rows[i0]) {
+            append(cells, none)
+            continue
+        }
+        alloc row := []
+        for c2 in a[1]..=a[3] { append(row, [grid.value(id, r2, c2), grid.formula_at(id, r2, c2), grid.look_at(id, r2, c2)]) }
+        append(cells, row)
+    }
+    alloc was := {}
+    if length(about.notes) + length(about.links) > 0 { for i1, r5 in rows { was[order[i1]] := r5 } }
+    for i, r3 in rows {
+        if cells[i] == none { continue }
+        for j, cell in cells[i] {
+            alloc c3 := a[1] + j
+            if cell[1] != none {
+                b.put_formula(id, r3, c3, cell[1][3], cell[1][9], 1, 1, cell[1][10], cell[0])
+            } elif cell[0] != none or grid.value(id, r3, c3) != none {
+                b.put(id, r3, c3, cell[0])
+            }
+            if cell[2] != grid.look_at(id, r3, c3) { b.put_look(id, r3, c3, cell[2]) }
+        }
+    }
+    for what in ["notes", "links"] {
+        if length(about[what]) == 0 { continue }
+        alloc new := {}
+        for key in grid.numbers_in(about[what]) {
+            alloc [r4, c4] := grid.place_of(key)
+            alloc moved := c4 >= a[1] and c4 <= a[3] and has_key(was, r4)
+            new[moved ? grid.place(was[r4], c4) : key] := about[what][key]
+        }
+        about[what] := new
+    }
+    return none
+}
+# Merging, because it keeps what is alike in its order and never needs more than n log n steps.
+proc sorted(list, order) {
+    alloc from := list
+    alloc size := 1
+    alloc n := length(list)
+    loop size < n {
+        alloc to := []
+        alloc i := 0
+        loop i < n {
+            alloc [x, mid] := [i, i + size < n ? i + size : n]
+            alloc [y, end] := [mid, i + 2 * size < n ? i + 2 * size : n]
+            loop x < mid and y < end {
+                if order(from[x], from[y]) <= 0 {
+                    append(to, from[x])
+                    x += 1
+                } else {
+                    append(to, from[y])
+                    y += 1
+                }
+            }
+            for k in x..mid { append(to, from[k]) }
+            for k2 in y..end { append(to, from[k2]) }
+            i := end
+        }
+        from := to
+        size *= 2
+    }
+    return from
+}
+
+# --- filters -------------------------------------------------------------------------------------------
+
+# The first row of the area has the names. Without an area the filter goes away.
+proc filter(w, id, a) {
+    return w.step("Filter", proc() {
+        alloc about := w.about_sheet(id)
+        about.filter := a == none ? none : {area: w.clipped(id, a), by: {}}
+        about.filtered := {}
+        w.book.rows_changed()
+    })
+}
+# What is shown of a column, counted from the left side of the filter; none for all.
+proc choose(w, id, column, which) {
+    return w.step("Filter", proc() {
+        alloc about := w.about_sheet(id)
+        if about.filter == none { return none }
+        alloc by := {**about.filter.by}
+        if which == none { dict_delete(by, column) } else { by[column] := which }
+        about.filter := {area: about.filter.area, by: by}
+        apply(w, id)
+    })
+}
+# Look again at what is hidden: values may be different now.
+proc again(w, id) { return w.step("Filter", proc() { return apply(w, id) }) }
+proc apply(w, id) {
+    alloc about := w.about_sheet(id)
+    alloc filter := about.filter
+    if filter == none { return none }
+    alloc a := filter.area
+    # rows that were added below belong to it too
+    alloc end := a[2]
+    alloc rows := w.used(id)[0]
+    loop end + 1 < rows and has_some(id, end + 1, a[1], a[3]) { end += 1 }
+    if end != a[2] {
+        a := [a[0], a[1], end, a[3]]
+        about.filter := {area: a, by: filter.by}
+    }
+    alloc hidden := {}
+    for key in grid.numbers_in(filter.by) {
+        alloc c := a[1] + key
+        alloc fits := test_of(w, id, a, c, filter.by[key])
+        for r in a[0] + 1..=a[2] { if not has_key(hidden, r) and not fits(r) { hidden[r] := true } }
+    }
+    about.filtered := hidden
+    w.book.rows_changed()
+    return none
+}
+proc has_some(id, r, c0, c1) {
+    for c in c0..=c1 { if grid.value(id, r, c) != none { return true } }
+    return false
+}
+proc test_of(w, id, a, c, which) {
+    if has_key(which, "values") {
+        alloc empty := has_key(which, "empty") and which.empty
+        return proc(r) {
+            alloc s := w.shown(id, r, c)
+            return s == "" ? empty : has_key(which.values, s) or has_key(which.values, v.lower(s))
+        }
+    }
+    if has_key(which, "top") {
+        alloc numbers := []
+        for r in a[0] + 1..=a[2] {
+            alloc x := grid.value(id, r, c)
+            if type_of(x) == 3 { append(numbers, x) }
+        }
+        alloc bottom := has_key(which, "bottom") and which.bottom
+        numbers := sorted(numbers, proc(p, q) { return p == q ? 0 : ((p > q) != bottom ? -1 : 1) })
+        alloc n := has_key(which, "percent") and which.percent ? length(numbers) * which.top // 100 : which.top
+        if n < 1 { n := 1 }
+        if length(numbers) == 0 { return proc(r) { return false } }
+        alloc limit := numbers[n < length(numbers) ? n - 1 : length(numbers) - 1]
+        return proc(r) {
+            alloc x := grid.value(id, r, c)
+            return type_of(x) == 3 and (bottom ? x <= limit : x >= limit)
+        }
+    }
+    alloc tests := [range.condition(t[0] + t[1]) for t in which.tests]
+    alloc all := has_key(which, "all") and which.all
+    return proc(r) {
+        alloc x := grid.value(id, r, c)
+        for t in tests { if range.meets(t, x) != all { return not all } }
+        return all
+    }
+}
+# What there is in a column of the filter, to choose from: [[text, how often], ...] in order, and
+# whether some are empty. Only in rows that the other columns show.
+proc choices(w, id, column) {
+    alloc about := w.about_sheet(id)
+    alloc a := about.filter.area
+    alloc c := a[1] + column
+    alloc others := []
+    for key in grid.numbers_in(about.filter.by) { if key != column { append(others, test_of(w, id, a, a[1] + key, about.filter.by[key])) } }
+    alloc found := {}
+    alloc empty := false
+    for r in a[0] + 1..=a[2] {
+        alloc good := true
+        for t in others { if good and not t(r) { good := false } }
+        if not good { continue }
+        alloc s := w.shown(id, r, c)
+        if s == "" { empty := true } elif has_key(found, s) { found[s][1] += 1 } else { found[s] := [s, 1, grid.value(id, r, c)] }
+    }
+    alloc list := sorted([found[k] for k in dict_keys(found)], proc(x, y) { return order_of(x[2], y[2], false) })
+    return [[[x[0], x[1]] for x in list], empty]
+}
+
+# --- finding ----------------------------------------------------------------------------------------------
+
+# The next cell with `text` behind `from` [sheet, row, column], row by row, or none. `how` can have
+#     back: true      the one before it
+#     exact: true     big and small letters count
+#     whole: true     all of the cell has to be it
+#     formulas: true  in what was typed, not in what is shown
+#     all: true       in all sheets
+#     area: [...]     only there
+proc find(w, text, how, from) {
+    alloc want := has(how, "exact") ? text : v.lower(text)
+    if want == "" { return none }
+    alloc sheets := has(how, "all") ? w.shown_sheets() : [from[0]]
+    alloc at := 0
+    for i, id in sheets { if id == from[0] { at := i } }
+    alloc n := length(sheets)
+    alloc back := has(how, "back")
+    # the sheet that it begins in is looked through twice: behind the place, and before it
+    for k in 0..n + 1 {
+        alloc id := sheets[((back ? at - k : at + k) % n + n) % n]
+        alloc hit := find_in(w, id, want, how, back, k == 0 ? [from[1], from[2]] : none, k == n ? [from[1], from[2]] : none)
+        if hit != none { return [id, hit[0], hit[1]] }
+    }
+    return none
+}
+proc has(how, key) { return has_key(how, key) and how[key] }
+proc fits(w, id, r, c, want, how) {
+    if grid.value(id, r, c) == none and grid.formula_at(id, r, c) == none { return false }
+    alloc s := has(how, "formulas") ? w.text(id, r, c) : w.shown(id, r, c, 20)
+    if not has(how, "exact") { s := v.lower(s) }
+    return has(how, "whole") ? s == want : want in s
+}
+proc find_in(w, id, want, how, back, behind, until, parts := none) {
+    if parts == none { parts := grid.parts(id) }
+    alloc a := has_key(how, "area") and how.area != none ? how.area : [0, 0, book.DOWN, book.RIGHT]
+    # the first row and the last one, in the order in which they are looked at
+    alloc from := back ? a[2] : a[0]
+    alloc to := back ? a[0] : a[2]
+    if back and length(parts) * 128 <= from { from := length(parts) * 128 - 1 }
+    if not back and length(parts) * 128 <= to { to := length(parts) * 128 - 1 }
+    if behind != none and (back ? behind[0] < from : behind[0] > from) { from := behind[0] }
+    if until != none and (back ? until[0] > to : until[0] < to) { to := until[0] }
+    alloc r := from
+    loop back ? r >= to : r <= to {
+        alloc columns := parts[r >> 7]
+        if length(columns) == 0 {
+            r := back ? (r >> 7 << 7) - 1 : (r >> 7) + 1 << 7
+            continue
+        }
+        for i in 0..length(columns) {
+            alloc c := columns[back ? length(columns) - 1 - i : i]
+            if c < a[1] or c > a[3] { continue }
+            if behind != none and r == behind[0] and (back ? c >= behind[1] : c <= behind[1]) { continue }
+            if until != none and r == until[0] and (back ? c < until[1] : c > until[1]) { return none }
+            if fits(w, id, r, c, want, how) { return [r, c] }
+        }
+        r += back ? -1 : 1
+    }
+    return none
+}
+# Put `new` in place of what was found in one cell. Whether something has changed.
+proc replace(w, id, r, c, text, new, how) {
+    alloc s := w.text(id, r, c)
+    alloc out := has(how, "exact") ? (has(how, "whole") ? (s == text ? new : s) : str.replace_all(s, text, new)) : replaced(s, text, new, has(how, "whole"))
+    if out == s { return false }
+    w.enter(id, r, c, out)
+    return true
+}
+# The same everywhere, as one step. Returns in how many cells.
+proc replace_all(w, text, new, how, from) {
+    return w.step("Replace", proc() {
+        alloc many := 0
+        how := {**how, formulas: true, back: false}
+        for id in has(how, "all") ? w.shown_sheets() : [from] {
+            alloc at := [-1, -1]
+            alloc want := has(how, "exact") ? text : v.lower(text)
+            alloc parts := grid.parts(id)
+            loop want != "" {
+                alloc hit := find_in(w, id, want, how, false, at[0] < 0 ? none : at, none, parts)
+                if hit == none { break }
+                if replace(w, id, hit[0], hit[1], text, new, how) { many += 1 }
+                at := hit
+            }
+        }
+        return many
+    })
+}
+proc replaced(s, text, new, whole) {
+    alloc low := v.lower(s)
+    alloc want := v.lower(text)
+    if want == "" { return s }
+    if whole { return low == want ? new : s }
+    # letters that have another length when they are small would put it in the wrong place
+    if length(low) != length(s) { return str.replace_all(s, text, new) }
+    alloc out := []
+    alloc i := 0
+    loop i < length(s) {
+        if i + length(want) <= length(s) and low[i:i + length(want)] == want {
+            append(out, new)
+            i += length(want)
+        } else {
+            append(out, s[i])
+            i += 1
+        }
+    }
+    return list_join(out, "")
+}

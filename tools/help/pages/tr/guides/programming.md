@@ -1,4 +1,4 @@
-<!-- Translated from English page f7b4ce4e. -->
+<!-- Translated from English page 7a98ea17. -->
 
 # Program yazmak
 
@@ -54,6 +54,9 @@ testler ve daha fazlası için modüller vardır. Her biri başında içinde ne 
 - `omg` tek başına, bir şeyleri satır satır denemenizi sağlar
 - `omg --profile hello.omg` zamanın nereye gittiğini söyler
 - `omg --test tests` testleri çalıştırır: bkz. [omg](../commands/omg.md)
+
+Birden çok dosyadan oluşan programlar için [OMG Code](../programs/code.md) vardır. Siz yazarken neyin
+yanlış olduğunu söyler ve programı satır satır izler.
 
 ## Masaüstü için bir program
 

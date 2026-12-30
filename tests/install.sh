@@ -35,6 +35,8 @@ in_release() {
     mkdir "$IN_W/$name/examples"
     cp examples/hello_world.omg "$IN_W/$name/examples/"
     cp LICENSE "$IN_W/$name/"
+    # A file that no version had before.
+    if [ "$1" = 9.3.0 ]; then echo new > "$IN_W/$name/NEWS.md"; fi
     if [ -n "$OMG_WINDOWS" ]; then
         file="$name.zip"
         (cd "$IN_W" && powershell.exe -NoProfile -Command "Compress-Archive -Path '$name' -DestinationPath 'release-$1/$file'") >/dev/null
@@ -100,6 +102,72 @@ omg-9.2.0-$IN_KIND" "$(ls "$home/.omg")"
     echo mine > "$home/.local/bin/omg"
     out=$(in_run --from "$IN_W/release-9.2.0")
     assert_eq "$sh: a file of somebody else's stays" "mine omg-9.1.0-$IN_KIND" "$(cat "$home/.local/bin/omg") $(cd "$home/.omg" && ls -d omg-*)"
+    rm "$home/.local/bin/omg"
+    ln -s "../../dev/omg" "$home/.local/bin/omg"
+    out=$(in_run --from "$IN_W/release-9.2.0")
+    assert_contains "$sh: a link of somebody else's, too" "is there and is not from here" "$out"
+    in_run --uninstall >/dev/null
+    assert_eq "$sh: also when omg goes" "../../dev/omg" "$(readlink "$home/.local/bin/omg")"
+    rm "$home/.local/bin/omg"
+
+    # A folder of the person, with names that begin as ours.
+    mkdir -p "$home/src/omg-notes"
+    echo mine > "$home/src/omg-notes/a.omg"
+    in_there() { env -i HOME="$home" SHELL=/bin/bash PATH=/usr/bin:/bin OMG_HOME="$home/src" "$sh" scripts/install.sh "$@" 2>&1; }
+    assert_contains "$sh: a folder that holds other files is refused" "holds files that this script has not put there" "$(in_there --from "$IN_W/release-9.1.0")"
+    mv "$home/src/omg-notes" "$home/omg-notes"
+    in_there --from "$IN_W/release-9.1.0" >/dev/null
+    mv "$home/omg-notes" "$home/src/omg-notes"
+    in_there --from "$IN_W/release-9.2.0" >/dev/null
+    assert_eq "$sh: what is put beside omg later stays" "omg-9.2.0-$IN_KIND omg-notes" "$(cd "$home/src" && ls -d omg-* | tr '\n' ' ' | sed 's/ $//')"
+    in_there --uninstall >/dev/null
+    assert_eq "$sh: also when omg goes from there" "omg-notes" "$(ls "$home/src")"
+
+    # Lines with letters from before UTF-8, and another shell than when it was installed.
+    printf 'export ONE=1\nexport NAME="Ren\351"\nexport TWO=2\n' > "$home/.bashrc"
+    cp "$home/.bashrc" "$home/.bash_profile"
+    cp "$home/.bashrc" "$home/before"
+    in_run --from "$IN_W/release-9.1.0" >/dev/null
+    env -i HOME="$home" SHELL=/bin/zsh LC_ALL=C.UTF-8 PATH=/usr/bin:/bin "$sh" scripts/install.sh --uninstall >/dev/null 2>&1
+    assert_eq "$sh: the files of the shell are the same afterwards" "same same" \
+        "$(cmp -s "$home/before" "$home/.bashrc" && echo same) $(cmp -s "$home/before" "$home/.bash_profile" && echo same)"
+
+    # fish: what it finds without us, with us and after us. It keeps things in files of its own.
+    if [ -x /usr/bin/fish ]; then
+        in_fish() { env -i HOME="$home" SHELL=/usr/bin/fish PATH=/usr/bin:/bin "$@" 2>&1; }
+        in_fish fish -c 'echo $PATH' > "$home/before"
+        in_fish "$sh" scripts/install.sh --from "$IN_W/release-9.1.0" >/dev/null
+        assert_eq "$sh: fish finds omg" "$IN_SAYS once" \
+            "$(in_fish fish -c 'omg --version; count (string match -- "$HOME/.local/bin" $PATH)' | tr '\n' ' ' | sed 's/ 1 $/ once/')"
+        in_fish "$sh" scripts/install.sh --uninstall >/dev/null
+        assert_eq "$sh: and is afterwards as it was" "$(cat "$home/before")" "$(in_fish fish -c 'echo $PATH')"
+    else
+        echo "  (fish skipped: not installed)"
+    fi
+
+    # The same version again, when the new one cannot take the place of the one that is there:
+    # a "mv" that fails the second time.
+    in_run --from "$IN_W/release-9.1.0" >/dev/null
+    mkdir -p "$IN_W/second"
+    printf '#!/bin/sh\ncase "$1" in */new.*/omg-*) exit 1 ;; esac\nexec /bin/mv "$@"\n' > "$IN_W/second/mv"
+    chmod +x "$IN_W/second/mv"
+    out=$(env -i HOME="$home" SHELL=/bin/bash PATH="$IN_W/second:/usr/bin:/bin" "$sh" scripts/install.sh --from "$IN_W/release-9.1.0" 2>&1; echo "$?")
+    assert_eq "$sh: what cannot take its place leaves the old one there" "1 $IN_SAYS installed-by-script omg-9.1.0-$IN_KIND" \
+        "$(echo "$out" | tail -n 1) $(in_new_shell 'omg --version') $(ls "$home/.omg" | tr '\n' ' ' | sed 's/ $//')"
+    in_run --uninstall >/dev/null
+
+    # On a Mac bash reads only one of its files. It is said to be one here, and `uname` is all it asks.
+    mkdir -p "$IN_W/mac"
+    printf '#!/bin/sh\n[ "$*" = -m ] && echo %s || echo Darwin\n' "$(uname -m)" > "$IN_W/mac/uname"
+    chmod +x "$IN_W/mac/uname"
+    rm "$home/.bash_profile"
+    echo 'export FROM_PROFILE=yes' > "$home/.profile"
+    in_mac() { env -i HOME="$home" SHELL=/bin/bash PATH="$IN_W/mac:/usr/bin:/bin" "$sh" -c '. "$1"' sh "$IN_W/shell_file.sh"; }
+    sed -n '/^shell_file()/,/^}/p' scripts/install.sh > "$IN_W/shell_file.sh"
+    echo shell_file >> "$IN_W/shell_file.sh"
+    assert_eq "$sh: on a Mac the file that bash reads already" "$home/.profile" "$(in_mac)"
+    rm "$home/.profile"
+    assert_eq "$sh: or a new one" "$home/.bash_profile" "$(in_mac)"
 }
 
 in_windows() {
@@ -134,6 +202,27 @@ in_windows() {
     stop_program "$busy" 2>/dev/null || kill "$busy" 2>/dev/null
     wait "$busy" 2>/dev/null
     assert_eq "$shell: the new one works" "Hello, World!" "$("$to/bin/omg.exe" "$to/examples/hello_world.omg" | tr -d '\r')"
+    # A terminal that stands in a folder holds it, and a file that the person has put there
+    # is in the way of one that is new. Both times all is as it was.
+    in_there() { LC_ALL=C ls "$to" | tr '\n' ' ' | sed 's/ $//'; "$to/bin/omg.exe" "$to/examples/hello_world.omg" | tr -d '\r'; }
+    (cd "$to/examples" && exec "$to/bin/omg.exe" -e 'sleep_ms(600000)') &
+    busy=$!
+    sleep 1
+    out=$(in_run -From "$IN_W/release-9.2.0" -NoPath)
+    assert_contains "$shell: an update is refused while something holds a folder" "is in use. Close it" "$out"
+    assert_eq "$shell: the version before is still there" "LICENSE bin examples installed-by-script
+Hello, World!" "$(in_there)"
+    out=$(in_run -Uninstall)
+    assert_contains "$shell: nor does it go then" "is in use. Close it" "$out"
+    assert_contains "$shell: and works on" "Hello, World!" "$(in_there)"
+    stop_program "$busy" 2>/dev/null || kill "$busy" 2>/dev/null
+    wait "$busy" 2>/dev/null
+    echo mine > "$to/NEWS.md"
+    out=$(in_run -From "$IN_W/release-9.3.0" -NoPath)
+    assert_contains "$shell: an update is refused when a file is in its way" "The new version cannot take its place" "$out"
+    assert_eq "$shell: that file and the version before are still there" "LICENSE NEWS.md bin examples installed-by-script
+Hello, World! mine" "$(in_there) $(cat "$to/NEWS.md")"
+    rm "$to/NEWS.md"
     out=$(in_run -Uninstall)
     assert_contains "$shell: it takes all away" "omg is gone." "$out"
     assert_eq "$shell: the folder too, and the PATH is as it was" "gone $before" "$([ -e "$to" ] && ls "$to" || echo gone) $(in_user_path)"
@@ -156,6 +245,7 @@ cp -R "$IN_W/release-9.1.0" "$IN_W/damaged"
 for in_file in "$IN_W/damaged"/omg-*; do echo x >> "$in_file"; done
 
 if [ -n "$OMG_WINDOWS" ]; then
+    in_release 9.3.0
     for in_shell in powershell.exe pwsh.exe; do
         if command -v "$in_shell" >/dev/null 2>&1; then in_windows "${in_shell%.exe}"; else echo "  ($in_shell skipped: not installed)"; fi
     done
@@ -177,10 +267,9 @@ for in_chip in x64 arm64; do
     mkdir -p "$IN_W/$in_name/bin"
     cp -R "${OMG_NATIVE%/*}/std" "${OMG_NATIVE%/*}/x64" "$IN_W/$in_name/bin/"
     cp "$OMG_NATIVE" "$IN_W/$in_name/bin/omg"
-    # The programs beside it, which a real archive has too.
-    for in_file in omg-debug omg-lsp omg-pkg; do
-        printf '#!/bin/sh\necho %s\n' "$in_file" > "$IN_W/$in_name/bin/$in_file"
-        chmod +x "$IN_W/$in_name/bin/$in_file"
+    for in_beside in omg-debug omg-lsp omg-pkg $([ "$in_chip" = arm64 ] || echo omg-trace); do
+        printf '#!/bin/sh\necho %s\n' "$in_beside" > "$IN_W/$in_name/bin/$in_beside"
+        chmod +x "$IN_W/$in_name/bin/$in_beside"
     done
     cp -R examples LICENSE CHANGELOG.md "$IN_W/$in_name/"
     [ -n "$OMG_WINDOWS" ] || tar -C "$IN_W" -czf "$in_dist/$in_name.tar.gz" "$in_name"
@@ -229,8 +318,8 @@ if [ "$IN_KIND" = linux-x64 ] && command -v dpkg-deb >/dev/null 2>&1 && command 
     dpkg-deb -x "$in_dist/omglang_${in_version}_amd64.deb" "$IN_W/debian"
     assert_eq ".deb: omg finds its files through its link" "Hello, World!" \
         "$("$IN_W/debian/usr/bin/omg" "$IN_W/debian/usr/share/doc/omglang/examples/hello_world.omg" 2>&1)"
-    assert_eq ".deb: and so do the programs beside it" "omg-debug omg-lsp omg-pkg" \
-        "$(for in_file in omg-debug omg-lsp omg-pkg; do "$IN_W/debian/usr/bin/$in_file"; done 2>&1 | xargs)"
+    assert_eq ".deb: and what belongs to it, the debugger's helper beside it" "omg omg-debug omg-lsp omg-pkg omg-trace" \
+        "$(LC_ALL=C ls "$IN_W/debian/usr/bin" | tr '\n' ' ')$("$IN_W/debian/usr/lib/omglang/omg-trace")"
     assert_eq ".deb: it comes before the version itself" "amd64 yes" \
         "$(dpkg-deb -f "$in_dist/omglang_${in_version}_amd64.deb" Architecture) $(dpkg --compare-versions "$(dpkg-deb -f "$in_dist/omglang_${in_version}_amd64.deb" Version)" lt 9.4.0 && echo yes)"
     assert_eq ".deb: nobody may write to it but root" "" "$(dpkg-deb -c "$in_dist/omglang_${in_version}_arm64.deb" | grep -Ev '^(drwxr-xr-x|-rw-r--r--|-rwxr-xr-x|lrwxrwxrwx) root/root')"

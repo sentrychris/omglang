@@ -434,8 +434,6 @@ proc mac_getrandom(p, n) {
 
 # --- processes ---------------------------------------------------------------------
 
-alloc mac_confined := 0            # after process_confine()
-
 # What a program may do that only works out something with what it has open: a set
 # of rules that comes with the system. It does not keep the program from making
 # memory that can be run, and nothing says so for sockets without a connection.
@@ -445,10 +443,7 @@ proc mac_confine() {
     alloc r := mac_int(__ccall(__import("sandbox_init"), "pure-computation" + S_DATA, 1, why, 0, 0, 0, 0))
     alloc text := __peek64(why)
     rt_free(why, 8)
-    if r == 0 {
-        mac_confined := 1
-        return 0
-    }
+    if r == 0 { return 0 }
     if text != 0 { __ccall(__import("sandbox_free_error"), text, 0, 0, 0, 0, 0, 0) }
     return r < 0 ? r : 0 - EPERM
 }
@@ -724,9 +719,7 @@ proc mac_connect(s, sa, size) {
     size := mac_address(sa, size, to)
     alloc r := mac_int(__ccall(__import("connect"), s, to, size, 0, 0, 0, 0))
     rt_free(to, 128)
-    # A file that is no socket: "Socket operation on non-socket" there, and
-    # "Connection refused" on Linux, as when nobody answers.
-    return r == -38 ? 0 - ECONNREFUSED : r
+    return r
 }
 
 # The file of a local socket is for its owner alone from the start.
@@ -858,10 +851,6 @@ proc mac_dns_lookup(host, family, port) {
     }
     rt_free(hints, 64)
     if found { return DNS_FOUND }
-    if r != 0 and mac_confined {
-        os_no_host := EPERM              # it says that there is no such name
-        return DNS_NO_ANSWER
-    }
     return r == 0 or r == 8 or r == 7 ? DNS_NONE : DNS_NO_ANSWER     # EAI_NONAME, EAI_NODATA
 }
 
@@ -873,123 +862,6 @@ proc mac_library(which, a, b) {
     if which == LIBC_DLCLOSE { return __ccall(__import("dlclose"), a, 0, 0, 0, 0, 0, 0) }
     if which == LIBC_DLERROR { return __ccall(__import("dlerror"), 0, 0, 0, 0, 0, 0, 0) }
     return __ccall(__import("exit"), a, 0, 0, 0, 0, 0, 0)
-}
-
-# --- the certificates of the system ---------------------------------------------------------
-#
-# What the person and the administrator have set for certificates. A setting is a dict of
-# the system (CFDictionary); Security.framework is loaded when it is asked for.
-
-alloc MAC_CERT_SAYS_NOTHING := 0
-alloc MAC_CERT_TRUSTED := 1
-alloc MAC_CERT_REFUSED := 3
-
-proc mac_authorities(trusted, refused) {
-    if mac_library(LIBC_DLOPEN, "/System/Library/Frameworks/Security.framework/Security" + S_DATA, 2) == 0 { return 0 - ENOENT }
-    alloc pool := mac_cf("objc_autoreleasePoolPush", 0, 0, 0, 0)
-    alloc cell := rt_alloc(16)
-    alloc code := 0
-    alloc domain := 0                    # of the person, then of the administrator
-    loop domain < 2 {
-        __poke64(cell, 0)
-        alloc r := mac_cf("SecTrustSettingsCopyCertificates", domain, cell, 0, 0) & 0xFFFFFFFF
-        alloc certs := __peek64(cell)
-        if r == 0 and certs != 0 {
-            alloc n := mac_cf("CFArrayGetCount", certs, 0, 0, 0)
-            alloc i := 0
-            loop i < n {
-                alloc cert := mac_cf("CFArrayGetValueAtIndex", certs, i, 0, 0)
-                alloc says := mac_cert_says(cert, 0, cell)
-                if domain == 1 {
-                    # The person's word goes first, and has been counted.
-                    says := says != MAC_CERT_SAYS_NOTHING ? MAC_CERT_SAYS_NOTHING : mac_cert_says(cert, 1, cell)
-                }
-                if says != MAC_CERT_SAYS_NOTHING { mac_add_cert(says == MAC_CERT_TRUSTED ? trusted : refused, cert) }
-                i := i + 1
-            }
-        } elif r != 0 and r != 0xFFFF9D51 {               # errSecNoTrustSettings: nobody has set anything
-            code := 0 - EIO
-        }
-        if certs != 0 { mac_cf("CFRelease", certs, 0, 0, 0) }
-        domain := domain + 1
-    }
-    rt_free(cell, 16)
-    mac_cf("objc_autoreleasePoolPop", pool, 0, 0, 0)
-    return code
-}
-
-proc mac_cf(name, a, b, c, d) { return __ccall(mac_library(LIBC_DLSYM, 0, name + S_DATA), a, b, c, d, 0, 0, 0) }
-
-proc mac_add_cert(list, cert) {
-    alloc data := mac_cf("SecCertificateCopyData", cert, 0, 0, 0)
-    if data == 0 { return 0 }
-    rt_list_push(list, T_BYTES, rt_bytes_from(mac_cf("CFDataGetBytePtr", data, 0, 0, 0), mac_cf("CFDataGetLength", data, 0, 0, 0)))
-    mac_cf("CFRelease", data, 0, 0, 0)
-    return 0
-}
-
-# What the settings of a domain say about a certificate, for servers of TLS: the first of
-# them that says anything.
-proc mac_cert_says(cert, domain, cell) {
-    __poke64(cell, 0)
-    alloc r := mac_cf("SecTrustSettingsCopyTrustSettings", cert, domain, cell, 0) & 0xFFFFFFFF
-    alloc settings := __peek64(cell)
-    if r != 0 or settings == 0 { return MAC_CERT_SAYS_NOTHING }
-    alloc own := mac_signs_itself(cert)
-    alloc n := mac_cf("CFArrayGetCount", settings, 0, 0, 0)
-    # No setting at all is "always trust this certificate".
-    alloc says := n == 0 and own ? MAC_CERT_TRUSTED : MAC_CERT_SAYS_NOTHING
-    alloc i := 0
-    loop i < n and says == MAC_CERT_SAYS_NOTHING {
-        says := mac_setting_says(mac_cf("CFArrayGetValueAtIndex", settings, i, 0, 0), own, cell)
-        i := i + 1
-    }
-    mac_cf("CFRelease", settings, 0, 0, 0)
-    return says
-}
-
-# Whether who signed the certificate has the same name as whom it is for.
-proc mac_signs_itself(cert) {
-    alloc by := mac_cf("SecCertificateCopyNormalizedIssuerSequence", cert, 0, 0, 0)
-    alloc whom := mac_cf("SecCertificateCopyNormalizedSubjectSequence", cert, 0, 0, 0)
-    alloc same := by != 0 and whom != 0 and (mac_cf("CFEqual", by, whom, 0, 0) & 255) != 0
-    if by != 0 { mac_cf("CFRelease", by, 0, 0, 0) }
-    if whom != 0 { mac_cf("CFRelease", whom, 0, 0, 0) }
-    return same
-}
-
-# What a CFDictionary has for a key, or 0.
-proc mac_cf_field(dict, name) {
-    alloc key := mac_cf("CFStringCreateWithCString", 0, name + S_DATA, 0x08000100, 0)     # UTF-8
-    alloc value := mac_cf("CFDictionaryGetValue", dict, key, 0, 0)
-    mac_cf("CFRelease", key, 0, 0, 0)
-    return value
-}
-
-proc mac_setting_says(setting, own, cell) {
-    # For one program or one name of a server only: that is no answer for all.
-    if mac_cf_field(setting, "kSecTrustSettingsApplication") != 0 { return MAC_CERT_SAYS_NOTHING }
-    if mac_cf_field(setting, "kSecTrustSettingsPolicyString") != 0 { return MAC_CERT_SAYS_NOTHING }
-    alloc policy := mac_cf_field(setting, "kSecTrustSettingsPolicy")
-    if policy != 0 {
-        alloc about := mac_cf("SecPolicyCopyProperties", policy, 0, 0, 0)
-        if about == 0 { return MAC_CERT_SAYS_NOTHING }
-        alloc oid := mac_cf("CFDictionaryGetValue", about, __peek64(mac_library(LIBC_DLSYM, 0, "kSecPolicyOid" + S_DATA)), 0, 0)
-        alloc tls := __peek64(mac_library(LIBC_DLSYM, 0, "kSecPolicyAppleSSL" + S_DATA))
-        alloc same := oid != 0 and (mac_cf("CFEqual", oid, tls, 0, 0) & 255) != 0
-        mac_cf("CFRelease", about, 0, 0, 0)
-        if not same { return MAC_CERT_SAYS_NOTHING }
-    }
-    alloc result := 1                                         # what it means when it is not there
-    alloc number := mac_cf_field(setting, "kSecTrustSettingsResult")
-    if number != 0 {
-        __poke64(cell, 0)
-        mac_cf("CFNumberGetValue", number, 3, cell, 0)       # kCFNumberSInt32Type
-        result := __peek32(cell)
-    }
-    if result == 3 { return MAC_CERT_REFUSED }
-    if result == 2 or (result == 1 and own) { return MAC_CERT_TRUSTED }     # as a root; a root
-    return MAC_CERT_SAYS_NOTHING
 }
 
 # A program is never made in memory alone (os_exec_image): there is no need.
@@ -1082,7 +954,6 @@ alloc mw_calls := 0            # the addresses of the functions, in the order of
 alloc mw_app := 0
 alloc mw_quits := 0            # what "Quit" in the menu adds itself to
 alloc mw_mode := 0             # NSDefaultRunLoopMode
-alloc mw_keys := 0             # a text view that nobody sees, for dead keys
 alloc mw_kept := 0             # events of other windows than the one that was asked for
 alloc mw_kept_n := 0
 alloc mw_cell := 0             # room for a rectangle, then for addresses of arguments
@@ -1377,10 +1248,7 @@ proc mw_mods(flags) {
 # prints. Keys without a letter have one that Apple has made up, from 0xF700 on.
 proc mw_letter(text) {
     alloc p := mw_send(text, "UTF8String", 0, 0, 0, 0)
-    return p == 0 ? 0 : mw_letter_at(p)
-}
-
-proc mw_letter_at(p) {
+    if p == 0 { return 0 }
     alloc a := __peek8(p)
     if a < 128 { return a >= 32 and a < 127 ? a : 0 }
     alloc b := __peek8(p + 1) & 63
@@ -1390,39 +1258,10 @@ proc mw_letter_at(p) {
     return 16777216 + ((a & 7) << 18 | b << 12 | (__peek8(p + 2) & 63) << 6 | (__peek8(p + 3) & 63))
 }
 
-# Dead keys, such as Alt-e and then e for é: AppKit puts the two together by the
-# keyboard that is chosen, but only for a program that hands its keys to a text
-# view. Ours is in no window and gets the keys from a dead one on, up to the one
-# that ends it. After that, "characters" of this key's event is what was written.
-# WIN_SYS_1 says whether a dead key waits.
-proc mw_dead(win, ev, waits) {
-    if mw_keys == 0 { mw_keys := mw_new("NSTextView") }
-    mw_send(mw_keys, "interpretKeyEvents:", mw_send(mw_class("NSArray"), "arrayWithObject:", ev, 0, 0, 0), 0, 0, 0)
-    __poke64(win + WIN_SYS_1, waits)
-    return 0
-}
-
-# What does not go together is written one after the other, such as ´ and x. The
-# program is told the first at once, and here is the rest, for xw_more.
-proc mw_rest(text) {
-    alloc p := mw_send(text, "UTF8String", 0, 0, 0, 0)
-    alloc rest := 0
-    alloc i := 0
-    loop p != 0 and i < 3 and __peek8(p) != 0 {
-        if i > 0 { rest := rest | mw_letter_at(p) << 26 * (i - 1) }
-        p := p + 1
-        loop (__peek8(p) & 192) == 128 { p := p + 1 }
-        i := i + 1
-    }
-    return rest
-}
-
 # A key went down or up: 1 or 9 with the rest in out, or 0 for one that is not told.
-proc mw_key_event(win, ev, flags, down, out) {
+proc mw_key_event(ev, flags, down, out) {
     alloc code := mw_send(ev, "keyCode", 0, 0, 0, 0) & 0xFFFF
     alloc mods := mw_mods(flags)
-    alloc waited := down and __peek64(win + WIN_SYS_1) != 0
-    if waited { mw_dead(win, ev, 0) }
     # Those with Command can be in the menu.
     if down and flags & 0x100000 and mw_yes(mw_send(mw_app, "mainMenu", 0, 0, 0, 0), "performKeyEquivalent:", ev) { return 0 }
     alloc key := mw_key(code)
@@ -1431,18 +1270,8 @@ proc mw_key_event(win, ev, flags, down, out) {
         if key >= 65 and key <= 90 { key := key + 32 }
     } elif key == 0 {
         # Alt makes other letters here, and belongs to them then.
-        alloc text := mw_send(ev, "characters", 0, 0, 0, 0)
-        key := mw_letter(text)
+        key := mw_letter(mw_send(ev, "characters", 0, 0, 0, 0))
         mods := mods & 1
-        if waited {
-            alloc rest := mw_rest(text)
-            if rest != 0 { __poke64(win + WIN_SYS_2, rest | (code + 1 & 255) << 52 | mods << 60) }
-        }
-        if down and key == 0 and mw_send(text, "length", 0, 0, 0, 0) == 0 {
-            if waited { __poke64(win + WIN_SYS_1, 1) } else { mw_dead(win, ev, 1) }
-        }
-    } elif waited and (key == 256 or key == 263) {
-        key := 0                     # Backspace and Escape take the dead key back
     }
     __poke64(out, key)
     __poke64(out + 8, mods)
@@ -1588,10 +1417,6 @@ proc mw_event(win, more, out) {
         alloc keys := __peek64(win + WIN_KEYS)
         if keys != 0 and __peek64(keys + KEYS_HERE) != 0 and mw_send(mw_app, "keyWindow", 0, 0, 0, 0) != id {
             __poke64(keys + KEYS_HERE, 0)
-            if __peek64(win + WIN_SYS_1) {
-                mw_send(mw_send(mw_keys, "inputContext", 0, 0, 0, 0), "discardMarkedText", 0, 0, 0, 0)
-                __poke64(win + WIN_SYS_1, 0)
-            }
             return 10
         }
         alloc ev := 0
@@ -1627,7 +1452,7 @@ proc mw_event(win, more, out) {
             continue
         }
         alloc flags := mw_send(ev, "modifierFlags", 0, 0, 0, 0)
-        alloc kind := key ? mw_key_event(win, ev, flags, what == 10, out) : mw_mouse_event(win, more, ev, what, flags, out)
+        alloc kind := key ? mw_key_event(ev, flags, what == 10, out) : mw_mouse_event(win, more, ev, what, flags, out)
         if kind != 0 { return kind }
     }
     return 0

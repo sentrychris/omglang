@@ -1,4 +1,4 @@
-<!-- Translated from English page 0f64cedc. -->
+<!-- Translated from English page ea59f828. -->
 
 # 看、聽和操作
 
@@ -35,6 +35,10 @@
 - `Ctrl+Shift+H`: 標題清單；按`Enter`移至其中一個
 - `F7`: 頁面中的游標，用方向鍵在文字中移動
 - `H`, `Shift+H`, `1`到`6`: 有游標時，移至下一個標題、上一個標題、該層級的下一個標題
+
+### 紙上的信件
+
+有了掃描器，電腦可以為您讀信。開啟[掃描](../programs/scan.md)，掃描頁面，再用`Tab`移到該頁：螢幕閱讀器會讀出上面寫的內容。在[文件](../programs/documents.md)裡，它對只有圖片的 PDF 檔案也是如此。
 
 ## 不用滑鼠
 

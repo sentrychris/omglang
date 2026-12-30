@@ -1,10 +1,10 @@
-<!-- Translated from English page 02e088d9. -->
+<!-- Translated from English page 241e4f17. -->
 
 # Drukowanie
 
 Drukuje teksty, obrazy i dokumenty oraz pokazuje drukarki i to, co na nie czeka.
 
-„Drukuj…” jest w menu „Plik” [edytora tekstu](edit.md), [Obrazów](pictures.md) i
+„Drukuj…” jest w menu „Plik” [edytora tekstu](edit.md), [edytora dokumentów](writer.md), [Obrazów](pictures.md) i
 [Dokumentów](documents.md), otwiera je też `Ctrl+P`. Okno pokazuje każdą stronę tak, jak wyjdzie z drukarki.
 
 - „Drukarka”: dokąd. „Zapisz jako PDF” tworzy zamiast tego plik, który każdy komputer może otworzyć i

@@ -1,4 +1,4 @@
-<!-- Translated from English page f7b4ce4e. -->
+<!-- Translated from English page 7a98ea17. -->
 
 # כתיבת תוכניות
 
@@ -53,6 +53,9 @@
 - `omg` לבדו מאפשר לנסות דברים, שורה אחר שורה
 - `omg --profile hello.omg` אומר לאן הולך הזמן
 - `omg --test tests` מריץ בדיקות: ראו [omg](../commands/omg.md)
+
+לתוכניות שיש בהן כמה קבצים יש את [OMG Code](../programs/code.md). הוא אומר מה לא בסדר עוד בזמן
+הכתיבה, ועובר על תוכנית שורה אחר שורה.
 
 ## תוכנית לשולחן העבודה
 

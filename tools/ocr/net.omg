@@ -1,0 +1,387 @@
+;;;omg
+
+# tools/ocr/net.omg
+#
+# What a trained network (model.omg) sees in the picture of one line.
+#
+#     alloc seen := net.run(m, gray, width)
+#     seen.steps             # how many places along the line: a third of its width
+#     for i in seen.from[t]..seen.from[t + 1] {
+#         seen.which[i]      # an output that is not unlikely at place t, and how likely it is
+#         seen.odds[i]
+#     }
+#     seen.nothing[t]        # how likely it is that nothing new is there
+#
+# `gray` has a byte for each dot, `m.height` rows of `width`, dark letters on a light ground.
+#
+# Counting is done as Tesseract does it, with whole numbers from -127 to 127 between the
+# layers, and gives the same results but for the last digits. Nearly all the time goes into
+# `_multiply`: 400,000 to 1,800,000 products for each place along the line.
+
+alloc EDGE := 1 << 20
+alloc MASK := (1 << 21) - 1
+
+# tanh and the logistic function, looked up: `FINE` places for each 1.
+alloc FINE := 1024
+alloc FAR := 12
+
+proc _table(low, high) {
+    alloc t := []
+    for i in 0..=FINE * FAR * 2 {
+        alloc e := pow(2.718281828459045, (i - FINE * FAR + 0.0) / FINE)
+        append(t, low + (high - low) * e / (1.0 + e))
+    }
+    return t
+}
+
+alloc _logistic := _table(0.0, 1.0)
+alloc _tanh := _table(-1.0, 1.0)       # of half of it: tanh(x) is this at 2x
+
+# What is less likely is left out.
+alloc FAINT := 0.001
+
+class Seen {
+    proc init(steps) {
+        self.steps := steps
+        self.from := [0]
+        self.which := []
+        self.odds := []
+        self.nothing := []
+    }
+}
+
+# out[row] := the sum of weights[row][k] * v[k]. Three rows at a time: one product of two Ints
+# is three products, and 64 of them fit in before the sums have to be taken apart.
+proc _multiply(w: List, v: List, cols, threes, out: List) {
+    alloc o := 0
+    for r in 0..threes {
+        alloc a := 0
+        alloc b := 0
+        alloc c := 0
+        alloc j := 0
+        loop j < cols {
+            alloc s := 0
+            alloc end := j + 64
+            if end > cols { end := cols }
+            loop j + 8 <= end {
+                s := s + w[o] * v[j] + w[o + 1] * v[j + 1] + w[o + 2] * v[j + 2] + w[o + 3] * v[j + 3] + w[o + 4] * v[j + 4] + w[o + 5] * v[j + 5] + w[o + 6] * v[j + 6] + w[o + 7] * v[j + 7]
+                o := o + 8
+                j := j + 8
+            }
+            loop j < end {
+                s := s + w[o] * v[j]
+                o := o + 1
+                j := j + 1
+            }
+            alloc x := ((s + EDGE) & MASK) - EDGE
+            a := a + x
+            s := (s - x) >> 21
+            x := ((s + EDGE) & MASK) - EDGE
+            b := b + x
+            c := c + ((s - x) >> 21)
+        }
+        out[r * 3] := a
+        out[r * 3 + 1] := b
+        out[r * 3 + 2] := c
+    }
+}
+
+# A Float from -1 to 1 as a whole number from -127 to 127.
+proc _whole(x) {
+    alloc y := x * 127.0
+    return y < 0.0 ? int(y - 0.5) : int(y + 0.5)
+}
+
+proc _place(x) {
+    alloc i := int(x * 1024.0 + 12288.5)
+    return i < 0 ? 0 : i > 24576 ? 24576 : i
+}
+
+# One place of an LSTM: `sums` are the four gates one below the other, `state` is what it
+# knows, `said` what it says, as whole numbers.
+proc _gates(sums: List, scales: List, no, state: List, said: List, at) {
+    alloc logistic := _logistic
+    alloc tanh := _tanh
+    for i in 0..no {
+        alloc p := int(sums[i] * scales[i] * 2048.0 + 12288.5)
+        if p < 0 { p := 0 }
+        if p > 24576 { p := 24576 }
+        alloc new := tanh[p]
+        p := int(sums[no + i] * scales[no + i] * 1024.0 + 12288.5)
+        if p < 0 { p := 0 }
+        if p > 24576 { p := 24576 }
+        new := new * logistic[p]
+        p := int(sums[no * 2 + i] * scales[no * 2 + i] * 1024.0 + 12288.5)
+        if p < 0 { p := 0 }
+        if p > 24576 { p := 24576 }
+        alloc s := state[i] * logistic[p] + new
+        if s > 100.0 { s := 100.0 }
+        if s < -100.0 { s := -100.0 }
+        state[i] := s
+        p := int(sums[no * 3 + i] * scales[no * 3 + i] * 1024.0 + 12288.5)
+        if p < 0 { p := 0 }
+        if p > 24576 { p := 24576 }
+        alloc open := logistic[p]
+        p := int(s * 2048.0 + 12288.5)
+        if p < 0 { p := 0 }
+        if p > 24576 { p := 24576 }
+        s := tanh[p] * open * 127.0
+        said[at + i] := s < 0.0 ? int(s - 0.5) : int(s + 0.5)
+    }
+}
+
+# An LSTM that goes over `n` places, each `stride` numbers behind the one before.
+proc _along(l, v: List, n, back) {
+    alloc ni := l.ni
+    alloc no := l.no
+    alloc out := list_repeat(0, n * no)
+    alloc have := list_repeat(0, l.cols)
+    alloc state := list_repeat(0.0, no)
+    alloc sums := list_repeat(0, l.threes * 3)
+    have[l.cols - 1] := 127
+    for k in 0..n {
+        alloc t := back ? n - 1 - k : k
+        alloc p := t * ni
+        for i in 0..ni { have[i] := v[p + i] }
+        _multiply(l.weights, have, l.cols, l.threes, sums)
+        _gates(sums, l.scales, no, state, out, t * no)
+        p := t * no
+        for i in 0..no { have[ni + i] := out[p + i] }
+    }
+    return out
+}
+
+# The darkest and the lightest of a line, as Tesseract takes them: from the places in its
+# middle row where it gets darker or lighter again.
+proc _ground(gray, width, height) {
+    alloc dark := list_repeat(0, 256)
+    alloc light := list_repeat(0, 256)
+    alloc darks := 0
+    alloc lights := 0
+    alloc o := height // 2 * width
+    for x in 1..width - 1 {
+        alloc a := gray[o + x - 1]
+        alloc b := gray[o + x]
+        alloc c := gray[o + x + 1]
+        if b < a and b <= c or b <= a and b < c {
+            dark[b] += 1
+            darks += 1
+        }
+        if b > a and b >= c or b >= a and b > c {
+            light[b] += 1
+            lights += 1
+        }
+    }
+    if darks == 0 {
+        dark[0] := 1
+        darks := 1
+    }
+    if lights == 0 {
+        light[255] := 1
+        lights := 1
+    }
+    return [_part(dark, darks, 0.25), _part(light, lights, 0.75)]
+}
+
+proc _part(counts, all, share) {
+    alloc want := all * share
+    if want < 1.0 { want := 1.0 }
+    alloc sum := 0
+    alloc i := 0
+    loop i < 256 and sum < want {
+        sum += counts[i]
+        i += 1
+    }
+    return i == 0 ? 0.0 : i - (sum - want) / counts[i - 1]
+}
+
+# Is there nothing but paper in the 25 dots that the place at x, y looks at?
+proc _is_paper(dots, line, x, y) {
+    alloc p := y * line + x
+    alloc end := p + line * 5
+    loop p < end {
+        if dots[p] + dots[p + 1] + dots[p + 2] + dots[p + 3] + dots[p + 4] != 635 { return false }
+        p := p + line
+    }
+    return true
+}
+
+# The first two layers: what is in each corner of 3x3 dots, and the most of nine of those.
+# Gives `width` // 3 columns of `height` // 3 places with 16 numbers each, and for each column how
+# many places from the top are only paper.
+proc _corners(l, dots, width, height) {
+    alloc no := l.no
+    alloc wide := width // 3
+    alloc high := height // 3
+    alloc out := list_repeat(0, wide * high * no)
+    alloc empty := list_repeat(0, wide)
+    alloc rows := l.threes * 3
+    alloc sums := list_repeat(0, rows)
+    alloc most := list_repeat(0, rows)
+    alloc have := list_repeat(0, 10)
+    have[9] := 127
+    alloc line := width + 2            # `dots` has a frame of zeros, one wide
+    alloc paper := _of_paper(l, height)
+    for x in 0..wide {
+        alloc above := true
+        for y in 0..high {
+            alloc o := (x * high + y) * no
+            if x > 0 and x * 3 + 5 <= width {
+                # What it is where nothing is, is known.
+                alloc nothing := y == 0 ? _is_paper_below(dots, line, x * 3) : y * 3 + 5 <= height + 1 and _is_paper(dots, line, x * 3, y * 3)
+                if nothing {
+                    for i in 0..no { out[o + i] := paper[y][i] }
+                    if above { empty[x] := y + 1 }
+                    continue
+                }
+            }
+            above := false
+            for i in 0..rows { most[i] := -1099511627776 }
+            for dx in 0..3 {
+                for dy in 0..3 {
+                    alloc p := (y * 3 + dy) * line + x * 3 + dx
+                    have[0] := dots[p]
+                    have[1] := dots[p + line]
+                    have[2] := dots[p + line * 2]
+                    have[3] := dots[p + 1]
+                    have[4] := dots[p + line + 1]
+                    have[5] := dots[p + line * 2 + 1]
+                    have[6] := dots[p + 2]
+                    have[7] := dots[p + line + 2]
+                    have[8] := dots[p + line * 2 + 2]
+                    _multiply(l.weights, have, 10, l.threes, sums)
+                    for i in 0..no { if sums[i] > most[i] { most[i] := sums[i] } }
+                }
+            }
+            for i in 0..no { out[o + i] := _whole(_tanh[_place(most[i] * l.scales[i] * 2.0)]) }
+        }
+    }
+    return [out, empty, paper]
+}
+
+# The place at the top has the frame above it.
+proc _is_paper_below(dots, line, x) {
+    alloc p := line + x
+    for y in 0..4 {
+        if dots[p] + dots[p + 1] + dots[p + 2] + dots[p + 3] + dots[p + 4] != 635 { return false }
+        p := p + line
+    }
+    return true
+}
+
+# What the first layers give where there is only paper: for each place from the top.
+proc _of_paper(l, height) {
+    alloc no := l.no
+    alloc sums := list_repeat(0, l.threes * 3)
+    alloc out := []
+    for y in 0..height // 3 {
+        alloc most := list_repeat(-1099511627776, no)
+        for dy in 0..3 {
+            alloc have := list_repeat(127, 10)
+            if y + dy == 0 { for k in 0..3 { have[k * 3] := 0 } }
+            _multiply(l.weights, have, 10, l.threes, sums)
+            for i in 0..no { if sums[i] > most[i] { most[i] := sums[i] } }
+        }
+        append(out, [_whole(_tanh[_place(most[i] * l.scales[i] * 2.0)]) for i in 0..no])
+    }
+    return out
+}
+
+# The LSTM that goes down each column. Only what it says at the bottom is kept. All columns
+# begin with paper, so what it knows after so much of that is there already.
+proc _down(l, corners, wide, high) {
+    alloc v := corners[0]
+    alloc empty := corners[1]
+    alloc ni := l.ni
+    alloc no := l.no
+    alloc out := list_repeat(0, wide * no)
+    alloc have := list_repeat(0, l.cols)
+    alloc said := list_repeat(0, no)
+    alloc sums := list_repeat(0, l.threes * 3)
+    have[l.cols - 1] := 127
+    alloc known := [[list_repeat(0.0, no), list_repeat(0, no)]]
+    for y in 0..high {
+        alloc state := known[y][0][:]
+        for i in 0..ni { have[i] := corners[2][y][i] }
+        for i in 0..no { have[ni + i] := known[y][1][i] }
+        _multiply(l.weights, have, l.cols, l.threes, sums)
+        _gates(sums, l.scales, no, state, said, 0)
+        append(known, [state, said[:]])
+    }
+    for x in 0..wide {
+        alloc begin := empty[x]
+        alloc state := known[begin][0][:]
+        for i in 0..no { have[ni + i] := known[begin][1][i] }
+        for y in begin..high {
+            alloc p := (x * high + y) * ni
+            for i in 0..ni { have[i] := v[p + i] }
+            _multiply(l.weights, have, l.cols, l.threes, sums)
+            _gates(sums, l.scales, no, state, said, 0)
+            for i in 0..no { have[ni + i] := said[i] }
+        }
+        for i in 0..no { out[x * no + i] := have[ni + i] }
+    }
+    return out
+}
+
+# The last layer: how likely each letter is, all together 1 at each place.
+proc _odds(l, v: List, n, nothing) {
+    alloc no := l.no
+    alloc seen := Seen(n)
+    alloc have := list_repeat(0, l.cols)
+    alloc sums := list_repeat(0, l.threes * 3)
+    alloc values := list_repeat(0.0, no)
+    have[l.cols - 1] := 127
+    for t in 0..n {
+        for i in 0..l.ni { have[i] := v[t * l.ni + i] }
+        _multiply(l.weights, have, l.cols, l.threes, sums)
+        alloc most := sums[0] * l.scales[0]
+        for i in 0..no {
+            alloc x := sums[i] * l.scales[i]
+            if x > most { most := x }
+        }
+        alloc all := 0.0
+        for i in 0..no {
+            alloc x := sums[i] * l.scales[i] - most
+            x := x > -20.0 ? pow(2.718281828459045, x) : 0.0
+            values[i] := x
+            all := all + x
+        }
+        for i in 0..no {
+            if i == nothing { continue }
+            alloc x := values[i] / all
+            if x > FAINT {
+                append(seen.which, i)
+                append(seen.odds, x)
+            }
+        }
+        append(seen.nothing, values[nothing] / all)
+        append(seen.from, length(seen.which))
+    }
+    return seen
+}
+
+proc run(m, gray, width) {
+    alloc height := m.height
+    alloc ground := _ground(gray, width, height)
+    alloc half := (ground[1] - ground[0]) / 2.0
+    if half <= 0.0 { half := 1.0 }
+    alloc table := []
+    for v in 0..256 {
+        alloc x := ((v - ground[0]) / half - 1.0) * 128.0
+        alloc i := x < 0.0 ? int(x - 0.5) : int(x + 0.5)
+        append(table, i < -127 ? -127 : i > 127 ? 127 : i)
+    }
+    alloc dots := list_repeat(0, (width + 2) * (height + 2))
+    for y in 0..height {
+        alloc o := (y + 1) * (width + 2) + 1
+        for x in 0..width { dots[o + x] := table[gray[y * width + x]] }
+    }
+    alloc wide := width // 3
+    if wide < 1 { return Seen(0) }
+    alloc v := _down(m.down, _corners(m.corner, dots, width, height), wide, height // 3)
+    for l in m.steps {
+        if l.kind == "out" { return _odds(l, v, wide, m.nothing) }
+        v := _along(l, v, wide, l.kind == "back")
+    }
+}

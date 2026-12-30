@@ -1,0 +1,621 @@
+;;;omg
+# Pieces of code that begin again when their program had to leave the processor meanwhile
+# (rseq), the number of the processor in the memory of the program, and membarrier, which
+# makes other threads begin again. tests/os-boot.sh runs this on Linux 6.8 and on OMG OS, and
+# both have to print the same.
+#
+#   urseq            all of it
+#   urseq after      what is left of it after execve
+
+alloc area := 0                         # struct rseq, 32 bytes: cpu_id_start, cpu_id, rseq_cs, flags, node_id, mm_cid
+alloc piece := 0                        # struct rseq_cs, 32 bytes: version, flags, start, length, where it goes on
+alloc room := 0                         # children and threads see this too
+alloc SIGN := 0x53053053
+alloc THREAD := 0x350F00                # what pthread_create asks for, without SETTID and SETTLS
+alloc STACK := 0x10000
+alloc MOST := 4
+alloc COUNTED := 200000
+
+alloc code := 0                         # a page of machine code, and the procs in it:
+alloc spawn := 0
+alloc spin := 0                         # a piece that never ends. When it is left it returns 7
+alloc beside := 0                       # the same without being inside of a piece. 3 when somebody says so
+alloc counts := 0                       # adds to a counter for each processor
+alloc noted := 0
+alloc give_back := 0
+alloc SPIN := 256                       # places of the pieces in the page
+alloc COUNTS := 512
+alloc stacks := 0
+alloc tids := 0
+alloc saw_ip := 0
+alloc saw_piece := 0
+alloc runs := 0
+
+# Behind each area: what the code there counts and looks at.
+alloc SPUN := 256                       # rounds of `spin`
+alloc STOP := 264                       # `beside` is to end
+alloc AGAIN := 272                      # how often `counts` had to begin again
+
+proc call(nr, a, b, c, d) { return __syscall(nr, a, b, c, d, 0, 0) }
+proc rseq(at, len, flags, sign) { return __syscall(334, at, len, flags, sign, 0, 0) }
+proc barrier(command, flags, cpu) { return __syscall(324, command, flags, cpu, 0, 0, 0) }
+
+proc cpu_now() {
+    __syscall(309, mem + 512, 0, 0, 0, 0, 0)
+    return __peek32(mem + 512)
+}
+
+proc stay_on(cpu) {
+    __poke64(mem + 520, 1 << cpu)
+    return call(203, 0, 8, mem + 520, 0)
+}
+
+proc cores() {
+    __poke64(mem + 520, 0)
+    call(204, 0, 8, mem + 520, 0)
+    alloc n := 0
+    alloc left := __peek64(mem + 520)
+    loop left != 0 {
+        n := n + (left & 1)
+        left := __lsr(left, 1)
+    }
+    return n
+}
+
+proc put_code(at, digits) {
+    alloc p := text(digits)
+    alloc i := 0
+    alloc v := 0
+    loop __peek8(p) != 0 {
+        alloc c := __peek8(p)
+        if c != 32 {
+            c := c - 48
+            if c > 9 { c := c - 39 }
+            v := (v << 4 | c) & 255
+            i := i + 1
+            if i % 2 == 0 { __poke8(code + at + i // 2 - 1, v) }
+        }
+        p := p + 1
+    }
+    return code + at
+}
+
+proc put_piece(at, start, length, other) {
+    __memset(at, 0, 32)
+    __poke64(at + 8, start)
+    __poke64(at + 16, length)
+    __poke64(at + 24, other)
+    return at
+}
+
+proc setup() {
+    code := __syscall(9, 0, 4096, 3, 34, -1, 0)
+    # The arguments are on the stack, the last one nearest. As in uthreads.omg.
+    spawn := put_code(0, "488b7c2428 488b742420 488b542418 4c8b542410 4c8b442408 b838000000 0f05 4885c0 7401 c3 58 ffd0 89c7 b83c000000 0f05")
+    #  0 mov rdi, area   5 mov rsi, piece   10 mov [rdi+8], rsi
+    # 14 inc qword [rdi+256]   21 jmp 14   23 ret   26 the sign   30 mov eax, 7   35 ret
+    spin := put_code(SPIN, "488b7c2410 488b742408 48897708 48ff8700010000 ebf7 31c0c3 53300553 b807000000 c3")
+    # 14 cmp dword [rdi+264], 0   21 je 14   23 mov eax, 3   28 ret
+    beside := put_code(384, "488b7c2410 488b742408 48897708 83bf0801000000 74f7 b803000000 c3")
+    #  0 rdi area, rsi piece, rdx counters, rcx which number of the area, r9 how often
+    # 25 mov [rdi+8], rsi   29 mov eax, [rdi+rcx]   32 shl eax, 6   35 mov r8, [rdx+rax]
+    # 39 inc r8   42 mov r10d, 50   48 dec r10d   51 jnz 48   53 mov [rdx+rax], r8
+    # 57 dec r9   60 jnz 25   62 xor eax, eax   64 ret   65 the sign
+    # 69 inc qword [rdi+272]   76 jmp 25
+    counts := put_code(COUNTS, "488b7c2428 488b742420 488b542418 488b4c2410 4c8b4c2408 48897708 8b040f c1e006 4c8b0402 49ffc0 41ba32000000 41ffca 75fb 4c890402 49ffc9 75db 31c0c3 53300553 48ff8710010000 ebcb")
+    noted := put_code(768, "57 56 52 48b80000000000000000 ffd0 4883c418 c3")
+    __poke64(code + 768 + 5, note)
+    give_back := put_code(832, "b80f000000 0f05")
+    call(10, code, 4096, 5, 0)
+    room := __syscall(9, 0, 0x20000, 3, 33, -1, 0)
+    stacks := __syscall(9, 0, STACK * MOST, 3, 34, -1, 0)
+    tids := room + 0x10000
+    area := __syscall(9, 0, 65536, 3, 34, -1, 0)
+    piece := put_piece(area + 1024, code + SPIN + 14, 9, code + SPIN + 30)
+    return 0
+}
+
+# === Asking for It ==========================================================
+
+proc asking() {
+    got("not yet", __peek32(area + 4) == 0xFFFFFFFF)
+    got("to forget what is not there", rseq(area, 32, 1, SIGN))
+    got("not in its place", rseq(area + 8, 32, 0, SIGN))
+    got("too short", rseq(area, 31, 0, SIGN))
+    got("a flag that is none", rseq(area, 32, 2, SIGN))
+    got("a flag too many", rseq(area, 32, 3, SIGN))
+    got("not where programs are", rseq(0x7FFFFFFFFFE0, 32, 0, SIGN))
+    got("longer, not in its place", rseq(area + 16, 64, 0, SIGN))
+    got("longer", rseq(area + 32, 64, 0, SIGN))
+    got("forget the longer one", rseq(area + 32, 64, 1, SIGN))
+    got("33", rseq(area + 32, 33, 0, SIGN))
+    got("and forget it", rseq(area + 32, 33, 1, SIGN))
+    got("here", rseq(area, 32, 0, SIGN))
+    got("the processor", __peek32(area + 4) == cpu_now())
+    got("the same at the start", __peek32(area) == __peek32(area + 4))
+    got("its memory is near", __peek32(area + 20))
+    got("a number for this thread", __peek32(area + 24))
+    got("nothing is going on", __peek64(area + 8))
+    got("again", rseq(area, 32, 0, SIGN))
+    got("somewhere else", rseq(area + 64, 32, 0, SIGN))
+    got("signed otherwise", rseq(area, 32, 0, SIGN + 1))
+    got("forget it, signed otherwise", rseq(area, 32, 1, SIGN + 1))
+    got("another one", rseq(area + 64, 32, 1, SIGN))
+    got("another length", rseq(area, 64, 1, SIGN))
+    got("forget it", rseq(area, 32, 1, SIGN))
+    got("no processor any more", __peek32(area + 4) == 0xFFFFFFFF)
+    got("nor at the start", __peek32(area))
+    got("nor a number", __peek32(area + 24))
+    got("forget it again", rseq(area, 32, 1, SIGN))
+    return got("here again", rseq(area, 32, 0, SIGN))
+}
+
+# === Threads ================================================================
+
+proc start_as(how, slot, what, arg) {
+    alloc top := stacks + (slot + 1) * STACK - 64
+    __poke64(top, what)
+    __poke64(top + 8, arg)
+    return __icall5(spawn, how, top, tids + slot * 4, tids + slot * 4, 0)
+}
+
+proc start(slot, what, arg) { return start_as(THREAD, slot, what, arg) }
+
+proc join(slot) {
+    loop 1 {
+        alloc tid := __peek32(tids + slot * 4)
+        if tid == 0 { return 0 }
+        call(202, tids + slot * 4, 0, tid, 0)
+    }
+    return 0
+}
+
+# === Who Has It =============================================================
+
+proc asks(arg) {
+    __poke64(room, rseq(arg, 32, 0, SIGN))
+    __poke64(room + 8, __peek32(arg + 4) == __peek32(arg))
+    return 5
+}
+
+proc who() {
+    alloc pid := new_child()
+    if pid == 0 {
+        got("a child has it, too", rseq(area, 32, 0, SIGN))
+        got("with the processor", __peek32(area + 4) == cpu_now())
+        quit(0)
+    }
+    ended("it ends", pid)
+    start(0, asks, area + 2048)
+    join(0)
+    got("a thread has none", __peek64(room))
+    got("and gets one", __peek64(room + 8))
+    pid := start_as(0x4111, 0, asks, area + 2048)       # VM, VFORK, SIGCHLD
+    ended("a child that has our memory for a while", pid)
+    got("has none", __peek64(room))
+    got("ours is as it was", rseq(area, 32, 0, SIGN))
+    pid := new_child()
+    if pid == 0 {
+        barrier(256, 0, 0)
+        __poke64(mem + 0x4000, text("/proc/self/exe"))
+        __poke64(mem + 0x4008, text("after"))
+        __poke64(mem + 0x4010, 0)
+        call(59, text("/proc/self/exe"), mem + 0x4000, mem + 0x4010, 0)
+        quit(9)
+    }
+    return ended("after execve", pid)
+}
+
+# === Leaving a Piece ========================================================
+
+proc note(sig, info, context) {
+    runs := runs + 1
+    saw_ip := __peek64(context + 40 + 16 * 8)
+    saw_piece := __peek64(area + 8)
+    __poke32(area + STOP, runs > 2)
+    if runs > 40 { quit(99) }
+    return 0
+}
+
+proc handle(sig) {
+    __poke64(mem + 200, noted)
+    __poke64(mem + 208, 0x04000004)
+    __poke64(mem + 216, give_back)
+    __poke64(mem + 224, 0)
+    return __syscall(13, sig, mem + 200, 0, 8, 0, 0)
+}
+
+# One signal after so many microseconds.
+proc once(us) {
+    __poke64(mem + 256, 0)
+    __poke64(mem + 264, 0)
+    __poke64(mem + 272, 0)
+    __poke64(mem + 280, us)
+    return call(38, 0, mem + 256, 0, 0)
+}
+
+# A signal every so many microseconds, or none any more.
+proc every(us) {
+    __poke64(mem + 256, 0)
+    __poke64(mem + 264, us)
+    __poke64(mem + 272, 0)
+    __poke64(mem + 280, us)
+    return call(38, 0, mem + 256, 0, 0)
+}
+
+# Somebody else on the same processor, who always has something to do.
+proc neighbour() {
+    alloc pid := new_child()
+    if pid == 0 {
+        call(157, 1, 9, 0, 0)
+        loop 1 { __poke64(room + 0x800, __peek64(room + 0x800) + 1) }
+    }
+    return pid
+}
+
+proc leaving() {
+    stay_on(0)
+    alloc other := neighbour()
+    got("somebody else had a turn", __icall2(spin, area, piece))
+    got("the piece is over", __peek64(area + 8))
+    got("it did something", __peek64(area + SPUN) > 0)
+    got("the processor is", __peek32(area + 4))
+    kill(other, 9)
+    ended("the other one", other)
+
+    handle(14)
+    __poke64(area + SPUN, 0)
+    # Somebody else may have a turn before the signal comes, and on a busy computer it may come
+    # just before or after the piece: then once more.
+    alloc left := 7
+    alloc tries := 0
+    saw_ip := 0
+    loop saw_ip - code != SPIN + 30 and tries < 20 {
+        runs := 0
+        left := 7
+        once(20000)
+        loop runs == 0 and left == 7 { left := __icall2(spin, area, piece) }
+        tries := tries + 1
+    }
+    got("a signal", left)
+    got("and saw where it goes on", saw_ip - code - SPIN)
+    got("and no piece any more", saw_piece)
+    got("the piece is over", __peek64(area + 8))
+
+    alloc there := 0
+    tries := 0
+    loop there == 0 and tries < 20 {
+        runs := 0                               # it ends with the third signal
+        __poke32(area + STOP, 0)
+        every(20000)
+        left := __icall2(beside, area, piece)
+        every(0)
+        there := saw_ip - code >= 384 + 14 and saw_ip - code < 384 + 23
+        tries := tries + 1
+    }
+    got("not inside of it", left)
+    got("the handler saw where it was", there)
+    got("it was no piece any more, either", saw_piece)
+    got("and is over", __peek64(area + 8))
+
+    # Without a turn for anybody else nothing begins again: the first call that waits.
+    __poke64(area + 8, piece)
+    sleep(5)
+    return got("a call outside of the piece ends it", __peek64(area + 8))
+}
+
+# What says where it goes on is in a file, and nobody has read it yet.
+proc from_file() {
+    alloc fd := open(text("urseq.tmp"), 0x242)
+    __memset(room + 0x1000, 0, 8192)
+    __memcpy(room + 0x1000 + 4096, piece, 32)
+    got("written", write(fd, room + 0x1000, 8192))
+    call(74, fd, 0, 0, 0)
+    close(fd)
+    alloc drop := open(text("/proc/sys/vm/drop_caches"), 1)
+    put(drop, "3")
+    close(drop)
+    fd := open(text("urseq.tmp"), 0)
+    alloc at := __syscall(9, 0, 8192, 1, 2, fd, 0)
+    alloc other := neighbour()
+    got("a piece in a file", __icall2(spin, area, at + 4096))
+    kill(other, 9)
+    wait_for(other, 0)
+    handle(14)
+    runs := 0
+    alloc later := 7
+    call(28, at, 8192, 4, 0)                    # MADV_DONTNEED: nobody has read it again
+    drop := open(text("/proc/sys/vm/drop_caches"), 1)
+    put(drop, "3")
+    close(drop)
+    every(20000)
+    loop runs == 0 and later == 7 { later := __icall2(spin, area, at + 4096) }
+    every(0)
+    got("and a signal", later)
+    got("the handler saw where it goes on", saw_ip - code - SPIN)
+    alloc again := __syscall(9, 0, 8192, 1, 2, fd, 0)
+    close(open(text("urseq.tmp"), 0x201))
+    alloc pid := new_child()
+    if pid == 0 {
+        handle(7)
+        handle(11)
+        every(20000)
+        quit(__icall2(spin, area, again + 4096))
+    }
+    ended("behind the end of the file", pid)
+    close(fd)
+    return call(87, text("urseq.tmp"), 0, 0, 0)
+}
+
+# === What Is Wrong ==========================================================
+
+proc wrong(name, what) {
+    alloc pid := new_child()
+    if pid == 0 {
+        alloc bad := area + 4096
+        put_piece(bad, code + SPIN + 14, 9, code + SPIN + 30)
+        alloc at := bad
+        alloc run := spin
+        runs := 0
+        __poke32(area + STOP, 0)
+        if what == 1 { __poke64(bad + 24, code + SPIN + 29) }
+        if what == 2 { __poke32(bad, 1) }
+        if what == 3 { __poke32(bad + 4, 1) }
+        if what == 4 { __poke32(area + 16, 1) }
+        if what == 5 { at := 0x1000 }
+        if what == 6 { at := 1 << 62 }
+        if what == 7 { __poke64(bad + 24, code + SPIN + 16) }
+        if what == 8 { __poke64(bad + 8, 1 << 62) }
+        if what == 9 { __poke64(bad + 16, -1) }
+        if what == 10 {
+            at := bad + 4097 - 32               # over the edge of a page, too
+            __memcpy(at, bad, 32)
+        }
+        if what == 11 or what == 12 {
+            # The page of the area goes, after it was asked for in the child.
+            rseq(area, 32, 1, SIGN)
+            alloc own := __syscall(9, 0, 4096, 3, 34, -1, 0)
+            if rseq(own, 32, 0, SIGN) != 0 { quit(50) }
+            every(20000)
+            if what == 11 { call(11, own, 4096, 0, 0) } else { call(10, own, 4096, 1, 0) }
+            __icall2(beside, area, 0)
+            quit(51)
+        }
+        if what == 13 { handle(11) }
+        if what == 13 { __poke32(bad, 1) }
+        if what == 14 or what == 15 or what == 16 { run := beside }
+        if what == 14 { __poke32(bad + 4, 1) }
+        if what == 15 { __poke32(bad, 1) }
+        if what == 16 { __poke64(bad + 24, code + SPIN + 29) }
+        if what == 17 { __poke64(bad + 24, 1 << 62) }
+        if what == 18 { __poke64(bad + 24, code + SPIN + 14 + 9) }
+        if what == 19 { __poke64(bad + 16, 0) }
+        if what == 20 { __poke64(bad + 24, 2) }
+        every(20000)
+        quit(__icall2(run, area, at))
+    }
+    return ended(name, pid)
+}
+
+proc wrongs() {
+    handle(14)
+    wrong("as it should be", 0)
+    wrong("not signed", 1)
+    wrong("another kind of piece", 2)
+    wrong("flags that are gone", 3)
+    wrong("flags of the area", 4)
+    wrong("a piece where nothing is", 5)
+    wrong("a piece where nothing can be", 6)
+    wrong("it goes on inside of itself", 7)
+    wrong("it begins nowhere", 8)
+    wrong("it is too long", 9)
+    wrong("on two pages", 10)
+    wrong("the area is gone", 11)
+    wrong("nobody may write to the area", 12)
+    wrong("a handler does not help", 13)
+    wrong("flags, and it is not inside", 14)
+    wrong("another kind, and it is not inside", 15)
+    wrong("not signed, and it is not inside", 16)
+    wrong("it goes on nowhere", 17)
+    wrong("it goes on at its end, not signed", 18)
+    wrong("it is empty", 19)
+    return wrong("it goes on before anything", 20)
+}
+
+# === Counters without Locks =================================================
+
+proc counting(slot) {
+    alloc own := room + 0x4000 + slot * 1024
+    if rseq(own, 32, 0, SIGN) != 0 { return 1 }
+    alloc it := put_piece(own + 512, code + COUNTS + 29, 28, code + COUNTS + 69)
+    __icall5(counts, own, it, room + 0x6000, 0, COUNTED)
+    __icall5(counts, own, it, room + 0x8000, 4, COUNTED)
+    __icall5(counts, own, it, room + 0xA000, 24, COUNTED)
+    return 0
+}
+
+proc sum(at) {
+    alloc n := 0
+    alloc i := 0
+    loop i < 128 {
+        n := n + __peek64(at + i * 64)
+        i := i + 1
+    }
+    return n
+}
+
+proc counters() {
+    alloc n := cores()
+    __poke64(mem + 520, -1)
+    call(203, 0, 8, mem + 520, 0)
+    __memset(room + 0x4000, 0, 0x8000)
+    alloc i := 0
+    loop i < MOST {
+        start(i, counting, i)
+        i := i + 1
+    }
+    i := 0
+    alloc again := 0
+    loop i < MOST {
+        join(i)
+        again := again + __peek64(room + 0x4000 + i * 1024 + AGAIN)
+        i := i + 1
+    }
+    got("by the processor at the start", sum(room + 0x6000))
+    got("by the processor", sum(room + 0x8000))
+    got("by the thread's number", sum(room + 0xA000))
+    got("some had to begin again", again > 0)
+    # No more numbers than processors, or threads.
+    n := cores()
+    if n > MOST + 1 { n := MOST + 1 }
+    alloc high := 0
+    i := 0
+    loop i < 128 {
+        if __peek64(room + 0xA000 + i * 64) != 0 { high := i }
+        i := i + 1
+    }
+    return got("the numbers are small", high < n)
+}
+
+# === Barriers ===============================================================
+
+proc spinning(cpu) {
+    if cpu >= 0 { stay_on(cpu) }
+    alloc own := room + 0x4000
+    rseq(own, 32, 0, SIGN)
+    __poke64(room, __icall2(spin, own, piece))
+    return 0
+}
+
+# A thread on another processor, if there is one, begins again.
+proc again(name, command, flags, cpu, wants) {
+    __poke64(room, 0)
+    __memset(room + 0x4000, 0, 512)
+    start(0, spinning, wants)
+    loop __peek64(room + 0x4000 + SPUN) < 1000 { __syscall(24, 0, 0, 0, 0, 0, 0) }
+    alloc r := barrier(command, flags, cpu)
+    alloc was := __peek64(room + 0x4000 + SPUN)
+    got(name, r)
+    sleep(5)
+    got("nobody went on in it", __peek64(room + 0x4000 + SPUN) == was)
+    join(0)
+    return got("it begins again", __peek64(room))
+}
+
+proc barriers() {
+    got("what there is", barrier(0, 0, 0))
+    got("with a flag", barrier(0, 1, 0))
+    got("a flag for another command", barrier(8, 1, 0))
+    got("a flag that is none", barrier(128, 2, 0))
+    got("two at once", barrier(3, 0, 0))
+    got("none that there is", barrier(1024, 0, 0))
+    got("nobody has asked", barrier(512, 0, 0))
+    got("everybody", barrier(1, 0, 0))
+    got("everybody who asked", barrier(2, 0, 0))
+    got("this program", barrier(8, 0, 0))
+    got("this program's code", barrier(32, 0, 0))
+    got("this program's pieces", barrier(128, 0, 0))
+    got("those of one processor", barrier(128, 1, 0))
+    got("ask for everybody", barrier(4, 0, 0))
+    got("and what is asked for", barrier(512, 0, 0))
+    got("ask for this one", barrier(16, 0, 0))
+    got("this program", barrier(8, 0, 0))
+    got("still not its code", barrier(32, 0, 0))
+    got("and what is asked for", barrier(512, 0, 0))
+    got("ask for its code", barrier(64, 0, 0))
+    got("its code", barrier(32, 0, 0))
+    got("and what is asked for", barrier(512, 0, 0))
+    got("ask for its pieces", barrier(256, 0, 0))
+    got("ask with a flag", barrier(256, 1, 0))
+    got("and what is asked for", barrier(512, 0, 0))
+    got("its pieces", barrier(128, 0, 0))
+    got("those on a processor that is not there", barrier(128, 1, 99999))
+    got("those on none", barrier(128, 1, -1))
+    alloc pid := new_child()
+    if pid == 0 {
+        got("a child has asked for", barrier(512, 0, 0))
+        got("and may", barrier(128, 0, 0))
+        quit(0)
+    }
+    ended("it ends", pid)
+    stay_on(0)
+    alloc far := stay_on(1) == 0 ? 1 : 0
+    stay_on(0)
+    again("pieces everywhere", 128, 0, 0, far)
+    return again("pieces on one processor", 128, 1, far, far)
+}
+
+# === Debuggers ==============================================================
+
+proc looked_at() {
+    alloc pid := new_child()
+    if pid == 0 {
+        call(101, 0, 0, 0, 0)
+        kill(my_pid(), 19)
+        rseq(area, 32, 1, SIGN)
+        kill(my_pid(), 19)
+        quit(0)
+    }
+    wait_for(pid, 0)
+    __memset(mem + 1024, 0, 64)
+    got("a debugger asks", call(101, 0x420F, pid, 24, mem + 1024))
+    got("where", __peek64(mem + 1024) == area)
+    got("how long", __peek32(mem + 1032))
+    got("signed", __peek32(mem + 1036))
+    got("flags", __peek32(mem + 1040))
+    __memset(mem + 1024, 0, 64)
+    got("a part of it", call(101, 0x420F, pid, 10, mem + 1024))
+    got("where", __peek64(mem + 1024) == area)
+    got("how long", __peek64(mem + 1032))
+    got("nowhere to put it", call(101, 0x420F, pid, 24, 8))
+    call(101, 7, pid, 0, 0)
+    wait_for(pid, 0)
+    __memset(mem + 1024, 255, 64)
+    got("when there is none", call(101, 0x420F, pid, 24, mem + 1024))
+    got("where", __peek64(mem + 1024))
+    got("how long", __peek32(mem + 1032))
+    got("signed", __peek32(mem + 1036))
+    call(101, 7, pid, 0, 0)
+    return ended("it ends", pid)
+}
+
+proc main(stack) {
+    raw_start()
+    setup()
+    if __peek64(stack) > 1 {
+        got("it is gone", rseq(area, 32, 0, SIGN))
+        got("no barrier is asked for", barrier(512, 0, 0))
+        quit(0)
+    }
+    __poke32(area + 4, 0xFFFFFFFF)
+    asking()
+    who()
+    say("barriers")
+    say_end()
+    alloc some := 64
+    loop some <= 256 {
+        alloc only := new_child()
+        if only == 0 {
+            got("ask for only one", barrier(some, 0, 0))
+            got("what is asked for", barrier(512, 0, 0))
+            got("and this program", barrier(8, 0, 0))
+            quit(0)
+        }
+        ended("it ends", only)
+        some := some * 4
+    }
+    alloc pid := new_child()
+    if pid == 0 {
+        barriers()
+        quit(0)
+    }
+    wait_for(pid, 0)
+    leaving()
+    from_file()
+    wrongs()
+    counters()
+    looked_at()
+    say("pieces done")
+    say_end()
+    return quit(0)
+}

@@ -2,8 +2,8 @@
 
 # tools/video/drawn.omg
 #
-# Subtitles that are pictures, as discs have them: those of Blu-ray (PGS) and of DVD
-# (VobSub), in a film or in files beside it (.sup, and .idx with .sub).
+# Subtitles that are pictures: those of Blu-ray (PGS), of DVD (VobSub) and of television
+# (DVB, ETSI EN 300 743), in a film, or in files beside it (.sup, and .idx with .sub).
 #
 #     alloc r := drawn.Reader(track)       # a track of film.omg whose format is in FORMATS
 #     r.take(packet)                       # its packets, one after the other
@@ -22,8 +22,9 @@
 # more than a thousand.
 
 import "std/str" as str
+import "../lib/inflate.omg" as inflate
 
-alloc FORMATS := ["pgs", "vobsub"]
+alloc FORMATS := ["pgs", "vobsub", "dvbsub"]
 alloc ENDS := ["idx", "sup"]
 alloc MOST := 1 << 27                  # bytes of a file that are read
 alloc FAR := 1 << 60                   # nobody has said yet when it ends
@@ -78,7 +79,7 @@ class Reader {
         self.cues := Cues()
         self.name := f"{track.id}"
         self.open := none              # the one that nothing has ended yet
-        self.maker := track.format == "pgs" ? Bluray() : Dvd(track.config)
+        self.maker := track.format == "pgs" ? Bluray() : track.format == "dvbsub" ? Television(track.config) : Dvd(track.config)
     }
 
     proc take(packet) {
@@ -376,29 +377,401 @@ proc unpack_dvd(b, fields, w, h) {
     return out
 }
 
+# --- television --------------------------------------------------------------------------------------
+
+# A packet is a row of segments. A page (0x10) says which regions are on the screen and
+# where; a region (0x11) is a canvas, on which objects (0x13) are drawn and stay; a
+# family of colours (0x12) has a table for canvases with 4, one with 16 and one with
+# 256 colours; 0x14 says for how large a screen all this is. The numbers in it last until
+# a page begins anew.
+#
+# A canvas is kept as the way in which it was made: {before, fill, objects, deep}: on
+# what is it drawn, or else with which colour does it begin; what is drawn, as rows of
+# [segment, x, y]; and how often that goes on. `before` is a canvas or the pixels.
+alloc DEEP := 24
+alloc MOST_PLACES := 512               # objects in a region
+alloc MOST_WORK := 1 << 24             # bytes of them that are painted for one canvas
+
+class Television {
+    proc init(config) {
+        # the numbers of what belongs to these subtitles; there may be others in between
+        self.own := length(config) >= 4 ? [u16(config, 0), u16(config, 2)] : []
+        self.forget()
+    }
+    proc forget() {
+        self.w := 720
+        self.h := 576
+        self.left := 0
+        self.top := 0
+        self.page := none
+        self.regions := {}
+        self.objects := {}
+        self.colours := {}
+        return none
+    }
+    proc take(b) {
+        alloc p := 0
+        alloc fresh := false
+        self.sent := {}
+        self.composed := {}
+        loop p + 6 <= length(b) and b[p] == 0x0F {
+            alloc end := p + 6 + u16(b, p + 4)
+            if end > length(b) { break }
+            alloc kind := b[p + 1]
+            if length(self.own) == 0 or u16(b, p + 2) in self.own {
+                alloc s := b[p + 6:end]
+                if kind == 0x10 { self.begin(s) }
+                elif kind == 0x11 { self.region(s) }
+                elif kind == 0x12 { self.palette(s) }
+                elif kind == 0x13 { self.object(s) }
+                elif kind == 0x14 { self.screen(s) }
+                if kind >= 0x10 and kind <= 0x14 { fresh := true }
+            }
+            p := end
+        }
+        if not fresh { return [] }
+        self.draw()
+        return self.page == none ? [] : [self.shown()]
+    }
+    proc screen(s) {
+        if length(s) < 5 { return none }
+        alloc w := u16(s, 1) + 1
+        alloc h := u16(s, 3) + 1
+        # nobody has a screen like that
+        if w > 16 * h or h > 16 * w { return none }
+        self.w := w
+        self.h := h
+        alloc part := s[0] & 8 != 0 and length(s) >= 13
+        self.left := part ? u16(s, 5) : 0
+        self.top := part ? u16(s, 9) : 0
+        return none
+    }
+    proc begin(s) {
+        if length(s) < 2 { return none }
+        # 1 says all again for who begins here, and 2 begins anew
+        if s[1] >> 2 & 3 != 0 {
+            self.regions := {}
+            self.objects := {}
+            self.colours := {}
+        }
+        self.page := {long: s[0] * 1000000, places: []}
+        for p in 2..length(s) - 5 { if p % 6 == 2 { append(self.page.places, [f"{s[p]}", u16(s, p + 2), u16(s, p + 4)]) } }
+        return none
+    }
+    proc region(s) {
+        if length(s) < 10 { return none }
+        alloc id := f"{s[0]}"
+        alloc version := s[1] >> 4
+        alloc w := u16(s, 2)
+        alloc h := u16(s, 4)
+        alloc depth := s[6] >> 2 & 7
+        if w * h == 0 or w * h > LARGEST or depth < 1 or depth > 3 { return none }
+        alloc old := has_key(self.regions, id) ? self.regions[id] : none
+        # all of them together are no larger than one can be
+        alloc all := w * h
+        for other in dict_keys(self.regions) { if other != id { all += self.regions[other].w * self.regions[other].h } }
+        if all > LARGEST { return none }
+        if old != none and (old.w != w or old.h != h or old.depth != depth) { old := none }
+        # nothing new
+        if old != none and old.version == version { return none }
+        alloc one := {w: w, h: h, depth: depth, version: version, colours: f"{s[7]}", canvas: none, places: []}
+        if old == none or s[1] & 8 != 0 {
+            one.canvas := {before: none, fill: depth == 3 ? s[8] : depth == 2 ? s[9] >> 4 : s[9] >> 2 & 3, objects: [], deep: 0}
+        } else { one.canvas := old.canvas }
+        alloc p := 10
+        loop p + 6 <= length(s) and length(one.places) < MOST_PLACES {
+            append(one.places, [f"{u16(s, p)}", u16(s, p + 2) & 0xFFF, u16(s, p + 4) & 0xFFF])
+            alloc kind := s[p + 2] >> 6
+            p += kind == 1 or kind == 2 ? 8 : 6
+        }
+        self.regions[id] := one
+        self.composed[id] := true
+        return none
+    }
+    proc palette(s) {
+        if length(s) < 2 { return none }
+        alloc id := f"{s[0]}"
+        # others may still use the one from before
+        alloc all := [t[:] for t in (has_key(self.colours, id) ? self.colours[id] : COLOURS)]
+        alloc p := 2
+        loop p + 4 <= length(s) {
+            alloc which := s[p]
+            alloc flags := s[p + 1]
+            alloc c := none                # Y, Cr, Cb, how much shines through
+            if flags & 1 != 0 {
+                if p + 6 > length(s) { break }
+                c := [s[p + 2], s[p + 3], s[p + 4], s[p + 5]]
+                p += 6
+            } else {
+                alloc v := u16(s, p + 2)
+                c := [v >> 8 & 0xFC, v >> 2 & 0xF0, v << 2 & 0xF0, v << 6 & 0xC0]
+                p += 4
+            }
+            alloc v := c[0] == 0 ? 0 : seen([c[0], c[2], c[1], 255 - c[3]], false)
+            for i in 0..3 { if flags & 0x80 >> i != 0 and which < length(all[i]) { all[i][which] := v } }
+        }
+        self.colours[id] := all
+        return none
+    }
+    proc object(s) {
+        if length(s) < 3 { return none }
+        alloc id := f"{u16(s, 0)}"
+        if not has_key(self.objects, id) or self.objects[id] != s { self.sent[id] := true }
+        self.objects[id] := s
+        return none
+    }
+    # What is new goes onto the canvases.
+    proc draw() {
+        for id, r in self.regions {
+            alloc now := []
+            for place in r.places {
+                if has_key(self.objects, place[0]) and (has_key(self.composed, id) or has_key(self.sent, place[0])) {
+                    append(now, [self.objects[place[0]], place[1], place[2]])
+                }
+            }
+            if length(now) == 0 { continue }
+            alloc c := r.canvas
+            alloc before := c.deep >= DEEP ? painted(c, r.w, r.h, r.depth) : c
+            r.canvas := {before: before, fill: 0, objects: now, deep: c.deep >= DEEP ? 1 : c.deep + 1}
+        }
+        return none
+    }
+    proc shown() {
+        alloc pieces := []
+        alloc many := 0
+        for place in self.page.places {
+            if not has_key(self.regions, place[0]) { continue }
+            alloc r := self.regions[place[0]]
+            many += r.w * r.h
+            if many > LARGEST { break }
+            append(pieces, {
+                kind: "dvbsub", x: self.left + place[1], y: self.top + place[2], w: r.w, h: r.h, depth: r.depth, canvas: r.canvas,
+                colours: (has_key(self.colours, r.colours) ? self.colours[r.colours] : COLOURS)[r.depth - 1]
+            })
+        }
+        return {after: 0, long: self.page.long, w: self.w, h: self.h, pieces: pieces}
+    }
+}
+
+# The colours that are there before anybody names one: 4, 16 and 256, as pixels() has them.
+proc first_colours() {
+    alloc few := [0, packed(255, 255, 255, 255), packed(0, 0, 0, 255), packed(128, 128, 128, 255)]
+    alloc some := []
+    for i in 0..16 {
+        alloc v := i < 8 ? 255 : 128
+        append(some, i == 0 ? 0 : packed((i & 1) * v, (i >> 1 & 1) * v, (i >> 2 & 1) * v, 255))
+    }
+    alloc many := []
+    for i in 0..256 {
+        if i < 8 {
+            append(many, i == 0 ? 0 : packed((i & 1) * 255, (i >> 1 & 1) * 255, (i >> 2 & 1) * 255, 64))
+            continue
+        }
+        alloc parts := [(i >> k & 1) * 85 + (i >> k + 4 & 1) * 170 for k in 0..3]
+        if i >= 128 { parts := [v // 2 + (i & 8 == 0 ? 128 : 0) for v in parts] }
+        append(many, packed(parts[0], parts[1], parts[2], i & 0x88 == 8 ? 128 : 255))
+    }
+    return [few, some, many]
+}
+
+# The number of the colour of each pixel of a canvas.
+proc painted(c, w, h, depth) {
+    alloc steps := []
+    loop type_of(c) == 6 {
+        append(steps, c)
+        c := c.before
+    }
+    alloc out := c == none ? bytes_repeat(0, w * h) : c[:]
+    if c == none and steps[-1].fill != 0 {
+        alloc fill := steps[-1].fill
+        for i in 0..w * h { out[i] := fill }
+    }
+    # Each step may paint all of it once. More than that, one on the other, is nothing that
+    # anybody sends, and may take minutes: then the last are missing.
+    alloc left := (DEEP + 8) * w * h + 16384
+    if left > MOST_WORK { left := MOST_WORK }
+    for i in 0..length(steps) {
+        for o in steps[length(steps) - 1 - i].objects {
+            alloc s := o[0]
+            left -= s[2] >> 2 & 3 == 2 and length(s) >= 9 ? length(s) + u16(s, 3) * u16(s, 5) // 8 : length(s)
+            if left < 0 { return out }
+            paint(out, w, h, depth, s, o[1], o[2])
+        }
+    }
+    return out
+}
+
+# One object, a segment, with its first pixel at x, y.
+proc paint(out, w, h, depth, s, x, y) {
+    alloc way := s[2] >> 2 & 3
+    # 1 stands for "leave what is there"
+    alloc keep := s[2] & 2 != 0 ? 1 : -1
+    if way == 2 { return paint_packed(out, w, h, keep, s, x, y) }
+    if way != 0 or length(s) < 7 { return none }
+    # every second row, and then the others, which may be the same
+    alloc middle := 7 + u16(s, 3)
+    alloc end := middle + u16(s, 5)
+    if end > length(s) { return none }
+    # what the 4 and the 16 colours of a row stand for on canvases with more of them
+    alloc first := [depth == 2 ? [0, 7, 8, 15] : [0, 0x77, 0x88, 0xFF], [i * 17 for i in 0..16]]
+    alloc maps := first[:]
+    paint_rows(out, w, h, depth, keep, maps, s, 7, middle, x, y)
+    if end > middle { paint_rows(out, w, h, depth, keep, maps, s, middle, end, x, y + 1) }
+    else { paint_rows(out, w, h, depth, keep, first, s, 7, middle, x, y + 1) }
+    return none
+}
+
+# `n` bits from the bit `p` on, eight at most. Behind the end there are zeros.
+proc bits(s, p, n) {
+    alloc i := p >> 3
+    alloc v := (i < length(s) ? s[i] << 8 : 0) | (i + 1 < length(s) ? s[i + 1] : 0)
+    return v >> 16 - n - (p & 7) & (1 << n) - 1
+}
+
+proc paint_rows(out, w, h, depth, keep, maps, s, from, end, x0, y) {
+    alloc p := from
+    alloc x := x0
+    loop p < end {
+        alloc kind := s[p]
+        p += 1
+        if kind == 0xF0 {
+            x := x0
+            y += 2
+        } elif kind == 0x20 {
+            if p + 2 > end { return none }
+            if depth == 2 { maps[0] := [s[p] >> 4, s[p] & 15, s[p + 1] >> 4, s[p + 1] & 15] }
+            p += 2
+        } elif kind == 0x21 {
+            if p + 4 > end { return none }
+            if depth == 3 { maps[0] := [s[p + i] for i in 0..4] }
+            p += 4
+        } elif kind == 0x22 {
+            if p + 16 > end { return none }
+            maps[1] := [s[p + i] for i in 0..16]
+            p += 16
+        } elif kind >= 0x10 and kind <= 0x12 {
+            alloc size := 2 << kind - 0x10               # bits of a pixel
+            if kind - 0x0F > depth { return none }
+            alloc map := kind - 0x0F < depth ? maps[kind - 0x10] : none
+            alloc q := p * 8
+            loop q < end * 8 {
+                alloc c := bits(s, q, size)
+                alloc n := 1
+                q += size
+                if c == 0 {
+                    # how often, and which. No pixel at all: here ends the row, or this part of it
+                    n := 0
+                    alloc more := 0                      # so many bits say how often,
+                    alloc least := 0                     # and that is added
+                    if size == 2 {
+                        if bits(s, q, 1) == 1 { [q, more, least] := [q + 1, 3, 3] }
+                        elif bits(s, q, 2) == 1 { [q, n] := [q + 2, 1] }
+                        else {
+                            alloc way := bits(s, q + 2, 2)
+                            q += 4
+                            if way == 1 { n := 2 } elif way == 2 { [more, least] := [4, 12] } elif way == 3 { [more, least] := [8, 29] }
+                        }
+                    } elif size == 4 {
+                        alloc way := bits(s, q, 4)
+                        q += 4
+                        if way == 0 { n := 0 } elif way < 8 { n := way + 2 } elif way < 12 {
+                            n := way - 4
+                            c := bits(s, q, 4)
+                            q += 4
+                        } elif way < 14 { n := way - 11 } elif way == 14 { [more, least] := [4, 9] } else { [more, least] := [8, 25] }
+                    } else {
+                        n := bits(s, q, 8)
+                        q += 8
+                        if n > 127 {
+                            n := n & 127
+                            c := bits(s, q, 8)
+                            q += 8
+                        }
+                    }
+                    if more > 0 {
+                        n := bits(s, q, more) + least
+                        c := bits(s, q + more, size)
+                        q += more + size
+                    }
+                    if n == 0 { break }
+                }
+                if map != none { c := map[c] }
+                alloc stop := x + n
+                if y < h and c != keep { for i in x..(stop < w ? stop : w) { out[y * w + i] := c } }
+                x := stop
+            }
+            p := q + 7 >> 3
+        }
+    }
+    return none
+}
+
+# Rows packed as PNG files have them, a byte for each pixel.
+proc paint_packed(out, w, h, keep, s, x0, y0) {
+    if length(s) < 9 { return none }
+    alloc wide := u16(s, 3)
+    alloc high := u16(s, 5)
+    if wide * high == 0 or wide * high > LARGEST { return none }
+    alloc [b, got] := inflate.first(s[9:9 + u16(s, 7)], (wide + 1) * high)
+    alloc above := list_repeat(0, wide)
+    for y in 0..got // (wide + 1) {
+        alloc from := y * (wide + 1)
+        alloc way := b[from]
+        alloc row := []
+        alloc left := 0
+        alloc corner := 0
+        for x in 0..wide {
+            alloc up := above[x]
+            alloc v := b[from + 1 + x]
+            if way == 1 { v += left } elif way == 2 { v += up } elif way == 3 { v += left + up >> 1 } elif way == 4 {
+                # the nearest of the three to left + up - corner
+                alloc a := abs(up - corner)
+                alloc c := abs(left - corner)
+                alloc d := abs(left + up - 2 * corner)
+                v += a <= c and a <= d ? left : c <= d ? up : corner
+            }
+            v := v & 255
+            append(row, v)
+            left := v
+            corner := up
+            if v != keep and x0 + x < w and y0 + y < h { out[(y0 + y) * w + x0 + x] := v }
+        }
+        above := row
+    }
+    return none
+}
+
 # --- pixels ------------------------------------------------------------------------------------------
 
 # Blue, green, red and how much it covers, as the numbers of pixels() are.
 proc packed(r, g, b, a) { return (b * a + 127) // 255 | (g * a + 127) // 255 << 16 | (r * a + 127) // 255 << 32 | a << 48 }
 proc fit(v) { return v < 0 ? 0 : v > 255 ? 255 : floor(v + 0.5) }
 
+# The same for a colour [Y, Cb, Cr, how much it covers]. Those of HD are BT.709, others
+# BT.601; black is 16 and white 235.
+proc seen(c, hd) {
+    alloc [kr, kb] := hd ? [0.2126, 0.0722] : [0.299, 0.114]
+    alloc kg := 1.0 - kr - kb
+    alloc y := (c[0] - 16) * 255.0 / 219.0
+    alloc u := (c[1] - 128) * 255.0 / 224.0
+    alloc v := (c[2] - 128) * 255.0 / 224.0
+    return packed(fit(y + 2.0 * (1.0 - kr) * v), fit(y - 2.0 * kb * (1.0 - kb) / kg * u - 2.0 * kr * (1.0 - kr) / kg * v), fit(y + 2.0 * (1.0 - kb) * u), c[3])
+}
+alloc COLOURS := first_colours()
+
 proc pixels(piece) {
     alloc table := list_repeat(0, 256)
+    if piece.kind == "dvbsub" {
+        # some may have a number that nobody gave a colour
+        for i, c in piece.colours { table[i] := c }
+        return [table[c] for c in painted(piece.canvas, piece.w, piece.h, piece.depth)]
+    }
     if piece.kind == "vobsub" {
         for i, c in piece.colours { table[i] := packed(c >> 16, c >> 8 & 255, c & 255, piece.covers[i] * 17) }
         alloc of := unpack_dvd(piece.data, piece.fields, piece.w, piece.h)
         return [table[c] for c in of]
     }
-    # those of HD are BT.709, others BT.601; black is 16 and white 235
-    alloc [kr, kb] := piece.hd ? [0.2126, 0.0722] : [0.299, 0.114]
-    alloc kg := 1.0 - kr - kb
-    for i, c in piece.colours {
-        if c == 0 { continue }
-        alloc y := (c[0] - 16) * 255.0 / 219.0
-        alloc u := (c[1] - 128) * 255.0 / 224.0
-        alloc v := (c[2] - 128) * 255.0 / 224.0
-        table[i] := packed(fit(y + 2.0 * (1.0 - kr) * v), fit(y - 2.0 * kb * (1.0 - kb) / kg * u - 2.0 * kr * (1.0 - kr) / kg * v), fit(y + 2.0 * (1.0 - kb) * u), c[3])
-    }
+    for i, c in piece.colours { if c != 0 { table[i] := seen(c, piece.hd) } }
     alloc of := unpack_bluray(piece.data, piece.whole[0], piece.whole[1])
     alloc [x, y, w, h] := piece.part
     if [x, y, w, h] == [0, 0, *piece.whole] { return [table[c] for c in of] }

@@ -1,0 +1,365 @@
+;;;omg
+
+# tools/os/foreign/corestorage.omg
+#
+# Core Storage, which Macs had from 2011 until APFS came in 2017. macOS encrypted disks with it: sticks, those
+# of Time Machine and, as FileVault 2, its own. Inside is one volume, mostly with HFS+.
+#
+#     alloc v := corestorage.look(d)      # {name, notes, is_plain, ...}
+#     alloc r := corestorage.unlock(v, "password")      # a Disk, or a sentence why not
+#
+# What the numbers mean was found out by Joachim Metz for libfvde: "FileVault Drive Encryption (FVDE)".
+#
+# What there is to know about the volumes is in blocks of 8 KiB that are encrypted with a key at the beginning
+# of the disk, so that everybody can read them. They are a ring in which each group of changes is written behind
+# the last one. Every thing in it has a number, and of the blocks with the same number the newest counts.
+#
+# The files are encrypted with a key that is in there as well, in a list written as text (a "plist"), once for each
+# password. On the disk that macOS itself starts from that list is empty, and is instead in a file on another
+# partition, "Recovery HD".
+
+import "../../lang/say.omg" as say
+import "../../lib/inflate.omg" as inflate
+import "../../lib/pbkdf2.omg" as pbkdf2
+import "../../lib/xts.omg" as xts
+import "apfs_keys.omg" as keys
+import "disk.omg" as disk
+import "luks.omg" as luks
+import "plist.omg" as plist
+import "std/bytes" as bytes
+import "std/list" as lists
+import "std/str" as str
+
+alloc u16 := disk.u16
+alloc u32 := disk.u32
+alloc u48 := disk.u48
+alloc u64 := disk.u64
+
+alloc BLOCK := 8192                     # of the ring
+alloc HEAD := 64                        # and what each begins with
+alloc MOST := 256 * 1_048_576           # bytes in the ring
+alloc MOST_TEXT := 16 * 1_048_576       # bytes in a list
+alloc MOST_TURNS := 20_000_000          # of the slow calculation, for all passwords together
+
+alloc IS_GROUP := 0x13                  # kinds of blocks: a group of changes begins, or goes on,
+alloc IS_MORE_OF_GROUP := 0x14
+alloc IS_TOP := 0x18                    # where the families are,
+alloc IS_FAMILY := 0x19                 # volumes with the same key,
+alloc IS_VOLUME := 0x1A
+alloc IS_MORE_TEXT := 0x24
+alloc IS_FAMILIES := 0x105
+alloc IS_PIECES := 0x305                # where the parts of a volume are,
+alloc IS_BASE := 0x505                  # and from where that counts
+
+alloc WHAT := "what Core Storage has written about this disk"
+
+proc _wrong() { return disk.damaged(WHAT) }
+
+proc is_at(d) {
+    if d.size < 16 * 1_048_576 { return false }
+    alloc b := d.read(0, 128)
+    return b[88:90] == to_bytes([0x43, 0x53]) and u16(b, 8) == 1 and u16(b, 10) == 0x10 and u32(b, 96) in [4096, 8192, 16384]
+}
+
+proc _is_right(b) { return disk.crc32c(u32(b, 4), b, 8, length(b) - 8) == u32(b, 0) }
+
+# --- what is known about it --------------------------------------------------------------
+
+proc look(d) {
+    alloc h := d.read(0, 512)
+    if not _is_right(h) {
+        # There is another one in the last block.
+        h := d.read(d.size - u32(h, 96), 512)
+        if h[88:90] != to_bytes([0x43, 0x53]) or not _is_right(h) { _wrong() }
+    }
+    alloc ring := _ring(d, h)
+    alloc top := [b for b in ring.newest if u16(b, 10) == IS_TOP]
+    if length(top) == 0 { _wrong() }
+    alloc families := _thing(ring, u64(top[0], HEAD), IS_FAMILIES)
+    alloc many := u32(families, HEAD)
+    if many > (BLOCK - HEAD - 8) // 16 { _wrong() }
+    alloc of := [u64(families, HEAD + 8 + i * 16) for i in 0..many]
+    alloc volumes := [b for b in ring.newest if u16(b, 10) == IS_VOLUME and u64(b, HEAD) in of]
+    if length(volumes) == 0 { panic("not supported: there is no volume on this disk") }
+    if length(volumes) > 1 { panic("not supported: there are several volumes in this Core Storage") }
+    alloc b := volumes[0]
+    alloc about := _read(ring, b, HEAD + 56)
+    alloc name := plist.get(about, "com.apple.corestorage.lv.name", plist.STRING) ?? ""
+    alloc size := plist.get(about, "com.apple.corestorage.lv.size", plist.INT)
+    alloc v := {
+        disk: d, name: name, notes: [], is_plain: false, users: [], keys: [], elsewhere: false,
+        family: _id(plist.get(about, "com.apple.corestorage.lv.familyUUID", plist.STRING)),
+        pieces: _pieces(ring, d, b, u32(h, 96), size), size: size
+    }
+    alloc f := _thing(ring, u64(b, HEAD), IS_FAMILY)
+    if _is_wiped(f) {
+        v.elsewhere := true
+        return v
+    }
+    alloc context := plist.get(_read(ring, f, HEAD + 40), "com.apple.corestorage.lvf.encryption.context", plist.DICT)
+    if context == none {
+        v.is_plain := true
+        return v
+    }
+    alloc now := plist.get(context, "ConversionInfo", plist.DICT) ?? {}
+    if not ((plist.get(now, "ConversionStatus", plist.STRING) ?? "Complete") in ["Complete", "NoConversion"]) {
+        disk.unsupported(say.of("The Mac is not ready with encrypting this disk, or with taking that back. Attach it to the Mac, and let it finish"))
+    }
+    alloc wanted := plist.get(now, "TargetContext", plist.INT)
+    v.keys := [k for k in plist.get(context, "WrappedVolumeKeys", plist.LIST) ?? [] if type_of(k) == plist.DICT and (wanted == none or plist.get(k, "VolumeKeyIndex", plist.INT) == wanted)]
+    v.is_plain := length([k for k in v.keys if plist.get(k, "BlockAlgorithm", plist.STRING) != "None"]) == 0
+    v.keys := [k for k in v.keys if plist.get(k, "BlockAlgorithm", plist.STRING) == "AES-XTS"]
+    if not v.is_plain and length(v.keys) == 0 { panic("not supported: this disk is encrypted in a way that is not known here") }
+    v.users := [u for u in plist.get(context, "CryptoUsers", plist.LIST) ?? [] if type_of(u) == plist.DICT and plist.get(u, "PassphraseWrappedKEKStruct", plist.BYTES) != none]
+    alloc hints := {}
+    for u in v.users {
+        alloc hint := str.trim(plist.get(u, "PassphraseHint", plist.STRING) ?? "")
+        if hint != "" and not (hint in hints) {
+            hints[hint] := true
+            append(v.notes, say.fill("The hint for its password is: {1}", [hint]))
+        }
+    }
+    return v
+}
+
+# {newest: the newest block of each thing, by: {number of the thing: that}}
+proc _ring(d, h) {
+    alloc unit := u32(h, 96)
+    alloc newest := none
+    for i in 0..4 {
+        alloc at := _bytes(h, 104 + i * 8, unit)
+        if at == 0 or at + 4 * BLOCK > d.size { continue }
+        alloc b := d.read(at, BLOCK)
+        if u16(b, 10) != 0x11 or not _is_right(b) or newest != none and u64(b, 16) <= u64(newest[0], 16) { continue }
+        newest := [b, at]
+    }
+    if newest == none { _wrong() }
+    alloc from := u32(newest[0], HEAD + 156)
+    if from < BLOCK or from > u32(h, 100) - 48 { _wrong() }
+    alloc place := d.read(newest[1] + from, 48)
+    alloc many := _bytes(place, 8, unit) // BLOCK
+    alloc copies := []
+    for at in [32, 40] {
+        if u16(place, at + 6) != 0 { panic("not supported: this is only one of the disks of a Core Storage") }
+        append(copies, u48(place, at) * unit)
+    }
+    if many < 1 or many * BLOCK > MOST { _wrong() }
+    alloc key := {**xts.key(h[176:192] + h[304:320]), sector: BLOCK}
+    if u32(h, 168) != 16 or u32(h, 172) != 2 { panic("not supported: a Core Storage with a cipher that is not known here") }
+
+    alloc blocks := list_repeat(none, many)
+    alloc groups := {}
+    for from in copies {
+        if from < unit or from + many * BLOCK > d.size { _wrong() }
+        for i in 0..many {
+            if blocks[i] != none { continue }
+            alloc b := none
+            try { b := d.raw(from + i * BLOCK, BLOCK) } except e { continue }
+            if length(b) < BLOCK or b[:16] == NOTHING { continue }
+            xts.open(key, b, 0, BLOCK, i)
+            if u16(b, 8) != 1 or u32(b, 48) != BLOCK or not (_is_wiped(b) or _is_right(b)) { continue }
+            blocks[i] := b
+            alloc group := f"{u64(b, 16)}"
+            if not (group in groups) { groups[group] := [] }
+            append(groups[group], i)
+        }
+    }
+    # After a crash the last group can be there only in part. Of older ones what is no longer needed is gone.
+    alloc last := 0
+    for g in lists.sort([0 - int(g) for g in groups]) {
+        if g < 0 and _is_whole(blocks, groups[f"{-g}"]) {
+            last := -g
+            break
+        }
+    }
+    if last == 0 { _wrong() }
+    alloc by := {}
+    for b in blocks {
+        if b == none or u64(b, 16) > last { continue }
+        alloc nr := _number(b, 24)
+        if nr == 0 { continue }
+        if not (nr in by) or u64(by[nr], 16) < u64(b, 16) { by[nr] := b }
+    }
+    return {by: by, newest: [by[nr] for nr in by]}
+}
+alloc NOTHING := bytes_repeat(0, 16)
+
+# `of` are the places of the blocks of a group.
+proc _is_whole(blocks, of) {
+    alloc begins := false
+    of := lists.sort(of)
+    # How many of them follow each other from there on, in a ring: the second time around those at its end
+    # know what comes at the beginning.
+    alloc follow := {}
+    for _ in 0..2 {
+        for k in 0..length(of) {
+            alloc i := of[length(of) - 1 - k]
+            alloc next := (i + 1) % length(blocks)
+            alloc n := next in follow ? follow[next] + 1 : 1
+            follow[i] := n > length(blocks) ? length(blocks) : n
+        }
+    }
+    for i in of {
+        alloc b := blocks[i]
+        if not (u16(b, 10) in [IS_GROUP, IS_MORE_OF_GROUP]) { continue }
+        begins := true
+        alloc n := u32(b, HEAD + 44)
+        if n < 1 or n > follow[i] { return false }
+    }
+    return begins
+}
+
+# What is no longer to be read has this in place of a sum: "LVFwiped".
+alloc WIPED := string_bytes("LVFwiped")
+proc _is_wiped(b) { return b[:8] == WIPED }
+
+# So many blocks of the disk, in bytes
+proc _bytes(b, at, unit) { return u16(b, at + 6) != 0 ? _wrong() : u48(b, at) * unit }
+
+proc _number(b, at) { return b[at + 7] >= 128 ? 0 : u64(b, at) }
+
+proc _thing(ring, nr, kind) {
+    if not (nr in ring.by) or u16(ring.by[nr], 10) != kind { _wrong() }
+    return ring.by[nr]
+}
+
+# Where the parts of a volume are: [from, to, where], in bytes, one behind the other.
+proc _pieces(ring, d, b, unit, size) {
+    if size == none or size < unit or size > 1 << 60 or size % 512 != 0 { _wrong() }
+    alloc nr := u64(b, HEAD + 8)
+    if nr in ring.by and u16(ring.by[nr], 10) == IS_PIECES - 1 { panic("not supported: a volume of Core Storage in very many pieces") }
+    alloc list := _thing(ring, nr, IS_PIECES)
+    # One that was there before it was encrypted counts from its old beginning.
+    alloc begins := 0
+    alloc base := u64(b, HEAD + 48)
+    if base != 0 {
+        alloc l := _thing(ring, base, IS_BASE)
+        if u32(l, HEAD) != 1 { panic("not supported: a volume of Core Storage in several places") }
+        if u16(l, HEAD + 22) != 0 { panic("not supported: this is only one of the disks of a Core Storage") }
+        begins := u48(l, HEAD + 16) * unit
+    }
+    alloc out := []
+    alloc many := u32(list, HEAD)
+    if many < 1 or many > (BLOCK - HEAD - 8) // 40 { _wrong() }
+    alloc all := 0
+    for i in 0..many {
+        alloc at := HEAD + 8 + i * 40
+        alloc n := u32(list, at + 16) * unit
+        if u16(list, at + 38) != 0 { panic("not supported: this is only one of the disks of a Core Storage") }
+        alloc where := begins + u48(list, at + 32) * unit
+        if n == 0 or _bytes(list, at + 8, unit) != all or where < unit or where + n > d.size { _wrong() }
+        append(out, [all, all + n, where])
+        all += n
+    }
+    if all < size { _wrong() }
+    return out
+}
+
+# --- lists that are written as text --------------------------------------------------------
+
+# The one that a block has. At `at` are how long it is, twice, where it is in the block, and how much of it. The rest
+# is in other blocks, and it can be compressed.
+proc _read(ring, b, at) {
+    alloc [packed, plain, from, here] := [u32(b, at), u32(b, at + 4), u32(b, at + 8), u32(b, at + 12)]
+    if packed < 1 or packed > MOST_TEXT or plain > MOST_TEXT or from < HEAD or from + here > BLOCK or here > packed { _wrong() }
+    alloc parts := [b[from:from + here]]
+    alloc left := packed - here
+    alloc next := u16(b, 10) == IS_FAMILY ? u64(b, HEAD + 32) : 0
+    alloc seen := {}
+    loop left > 0 {
+        # One that leads to itself would give the same again and again.
+        if next in seen { _wrong() }
+        seen[next] := true
+        alloc more := _thing(ring, next, IS_MORE_TEXT)
+        alloc n := u32(more, HEAD + 8)
+        if n < 1 or n > BLOCK - HEAD - 16 or n > left { _wrong() }
+        append(parts, more[HEAD + 16:HEAD + 16 + n])
+        left -= n
+        next := u64(more, HEAD)
+    }
+    alloc text := disk.joined(parts)
+    if packed != plain {
+        text := inflate.zlib(text, plain)
+        if type_of(text) != plist.BYTES or length(text) != plain { _wrong() }
+    }
+    # There can be zeros behind it.
+    alloc end := length(text)
+    loop end > 0 and text[end - 1] == 0 { end -= 1 }
+    alloc out := none
+    try {
+        out := plist.read(text[:end])
+    } except e { _wrong() }
+    return type_of(out) == plist.DICT ? out : _wrong()
+}
+
+# An identifier that is written like 1F01CA34-5F6C-4123-AC0C-B0A256889DB2
+proc _id(text) {
+    if text == none { _wrong() }
+    alloc out := none
+    try { out := to_bytes(bytes.from_hex(str.replace_all(text, "-", ""))) } except e { }
+    return out != none and length(out) == 16 ? out : _wrong()
+}
+
+# --- the volume ------------------------------------------------------------------------------
+
+# What `text` opens: a Disk, or a sentence why it does not. Without a password when it is not encrypted.
+proc unlock(v, text) {
+    if v.is_plain { return _volume(v, none) }
+    alloc left := MOST_TURNS
+    # The recovery key has only capital letters.
+    alloc tries := [text]
+    alloc other := str.to_upper(str.trim(text))
+    if other != text and length(other) == 29 and length(str.split(other, "-")) == 6 { append(tries, other) }
+    for u in v.users {
+        alloc b := u["PassphraseWrappedKEKStruct"]
+        alloc of := plist.get(u, "KeyEncryptingKeyIdent", plist.STRING)
+        if length(b) < 172 or u32(b, 0) != 3 or u32(b, 4) != 16 or u32(b, 24) != 16 or u32(b, 28) != 24 { continue }
+        alloc turns := u32(b, 168)
+        for said in tries {
+            left -= turns
+            if turns < 1 { _wrong() }
+            if left < 0 { disk.unsupported(say.of("it would take too long to try this password")) }
+            alloc second := keys.unwrapped(pbkdf2.derive("sha256", string_bytes(said), b[8:24], turns, 16), b[32:56])
+            if second == none { continue }
+            for k in v.keys {
+                if plist.get(k, "KeyEncryptingKeyIdent", plist.STRING) != of { continue }
+                alloc w := plist.get(k, "KEKWrappedVolumeKeyStruct", plist.BYTES)
+                if w == none or length(w) < 32 or u32(w, 0) != 2 or u32(w, 4) != 24 { _wrong() }
+                alloc key := keys.unwrapped(second, w[8:32])
+                if key == none { disk.damaged("the key of this volume") }
+                return _volume(v, xts.key(key + pbkdf2.hash("sha256", key + v.family)[:16]))
+            }
+            disk.damaged("the key of this volume is missing")
+        }
+    }
+    return say.of(luks.WRONG)
+}
+
+proc _volume(v, key) {
+    alloc [d, pieces] := [v.disk, v.pieces]
+    return disk.Disk(proc(at, n) {
+        alloc skip := at % 512
+        alloc all := (skip + n + 511) // 512 * 512
+        alloc parts := []
+        alloc from := at - skip
+        alloc low := 0
+        alloc high := length(pieces) - 1
+        loop low < high {
+            alloc mid := (low + high + 1) // 2
+            if pieces[mid][0] <= from { low := mid } else { high := mid - 1 }
+        }
+        alloc left := all
+        loop left > 0 {
+            alloc [begins, ends, where] := pieces[low]
+            alloc more := ends - from < left ? ends - from : left
+            append(parts, d.raw(where + from - begins, more))
+            from += more
+            left -= more
+            low += 1
+        }
+        alloc b := disk.joined(parts)
+        if length(b) != all { panic(say.of("the disk cannot be read")) }
+        if key != none { xts.open(key, b, 0, all, (at - skip) // 512) }
+        return skip == 0 and all == n ? b : b[skip:skip + n]
+    }, v.size)
+}

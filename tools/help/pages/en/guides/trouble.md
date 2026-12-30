@@ -27,8 +27,8 @@ long as nothing fits, programs cannot save.
 
 ## The disk is damaged
 
-When the system says that something on the disk was damaged, or a file cannot be read, type this
-in a terminal:
+When something on a disk was damaged, a message says that it should be checked. "Check" in it opens a
+terminal that asks for your password. If a file cannot be read, you can type the same yourself:
 
     admin fsck
 
@@ -57,6 +57,15 @@ The page "Network" of the settings says what the computer knows. In the terminal
   network.
 - Others cannot reach a program here: it needs a rule, see
   [The network](network.md).
+
+## Something on Bluetooth does not connect
+
+Hold its button for Bluetooth, or that for switching on, until a light blinks: only then can
+others find it. Then push "Look for devices" on the page "Bluetooth" of the settings. The same
+page says when the adapter of the computer does not work, and why. If the device has been with
+another computer since, choose "Forget…" and connect it anew. The password of an encrypted disk is
+asked for before Bluetooth is there: that takes the keyboard of the computer, or one with a cable.
+Headphones that are with a phone often do not answer anybody else: end that there first.
 
 ## No sound
 

@@ -227,7 +227,7 @@ And the rest:
 | `file_info(path, true)` | the same for what a link leads to |
 | `file_set_mtime(path, ms)` | say when it was last changed |
 | `file_set_times(path, read, written)` | set when it was read and written last; `none` leaves one of the two |
-| `chmod(path, mode)` | set a file's permission bits (`0o755`, or `493`, is `rwxr-xr-x`); Windows keeps one of them, whether a file may be written |
+| `chmod(path, mode)` | set a file's permission bits (`0o755`, or `493`, is `rwxr-xr-x`); on Windows it only checks the file exists |
 | `umask()`, `umask(mask)` | the permission bits that new files do not get; with an argument, sets them and returns the ones before |
 | `file_set_owner(path, uid, gid)` | whom a file belongs to; `-1` leaves the user or the group as it is (not on Windows) |
 | `make_link(target, path)` | make a link at `path` that leads to `target`, which is kept as it is written and need not exist |
@@ -257,7 +257,6 @@ And the rest:
 | `time_set(ms)` | sets the clock of the machine; only its administrator may |
 | `clock_adjust(changes)` | how the system steers its clock, for a program that keeps the time; `{}` only asks. Linux only |
 | `random_bytes(n)` | `n` bytes that nobody can guess |
-| `system_authorities()` | the certificates that Windows or macOS trusts for servers, and those it refuses: `{trusted, refused}`, each a list of byte lists (DER). Most programs want `std/tls`, not this (not on Linux) |
 
 ```omg
 alloc before := clock_ms()
@@ -290,7 +289,7 @@ them.
 | `fork()` | make a copy of this program, which goes on from here as well: 0 in the copy, and the number of the copy in the one that called it. On Windows it takes as long as [starting a program](08-windows.md) ([`std/workers`](std/workers.md) is easier) |
 | `signal_action(name[, how])` | what happens when a signal comes, `"default"`, `"ignore"` or `"count"`; with `how`, change it |
 | `signals_seen()` | the names of the counted signals that came since the last call |
-| `interrupted()` | how many times the program has been asked to stop (Ctrl-C, SIGTERM; on Windows also when its console is closed or the user logs off, and then it has five seconds); from the first call on, those are counted instead of ending it |
+| `interrupted()` | how many times the program has been asked to stop (Ctrl-C, SIGTERM); from the first call on, those are counted instead of ending it |
 | `terminal_group([group])` | the process group that has the terminal, or `none`; with `group`, give it to that one |
 | `user_ids()` | who the program runs as: a dict with `uid`, `gid` and `groups` (not on Windows) |
 | `getpid()` | the number of this process |
@@ -305,7 +304,7 @@ them.
 | `stdin_read_key()` | the next byte that a key has sent, or `false` if none was pressed. It does not wait |
 | `terminal_size(t)` | `[rows, columns]` of the terminal behind stdin (0), stdout (1) or stderr (2), or `none` when it is no terminal |
 | `terminal_settings(t)`, `terminal_settings(t, changes)` | how it treats keys and output, as the system has it (Unix) |
-| `pty_spawn(argv)`, `pty_read(p)`, `pty_write(p, text)`, `pty_resize(p, rows, columns)`, `pty_close(p)` | a program in a terminal of its own, as in a terminal window ([more](03-language-tour.md#starting-programs)) |
+| `pty_spawn(argv)`, `pty_read(p)`, `pty_write(p, text)`, `pty_resize(p, rows, columns)`, `pty_close(p)` | a program in a terminal of its own, as in a terminal window (not on Windows; [more](03-language-tour.md#starting-programs)) |
 
 `examples/games/` has games that use the first two.
 

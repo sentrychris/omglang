@@ -21,10 +21,10 @@ only when the maintainer has said so for this version.
 | `omg-VERSION-macos-x64.tar.gz` | macOS on Intel's processors: the same |
 | `omg-VERSION-windows-x64.zip` | Windows x86-64: the same with `bin/omg.exe` |
 | `omg-VERSION-windows-arm64.zip` | the same for Windows on 64-bit ARM |
-| `omg-VERSION-c.tar.gz` | everything else: the same with `omg.c`, one file to compile, and `omg-debug.c`, another one for who wants the debugger. `omg-pkg` and `omg-lsp` are bytecode there, started by scripts |
+| `omg-VERSION-c.tar.gz` | everything else: the same with `omg.c`, one file to compile, and `omg-debug.c`, another one for who wants the debugger. `omg-pkg` and `omg-lsp` are bytecode there, started by scripts; `omg-pkg.c` is for who wants packages from the web, for which an interpreter is slow |
 | `omglang_VERSION_{amd64,arm64}.deb` | Debian, Ubuntu and what is made from them: the archive for Linux as a package |
 | `omglang-VERSION.{x86_64,aarch64}.rpm` | Fedora, openSUSE and the like: the same |
-| `omg-os-VERSION.zip` | OMG OS with its desktop and programs: `omgos.vhd` and the scripts that start it in QEMU and VirtualBox. 180 MB, and 768 unpacked |
+| `omg-os-VERSION.zip` | OMG OS with its desktop and programs: `omgos.vhd` and the scripts that start it in QEMU and VirtualBox. 180 MB, and 1024 unpacked |
 | `omg-os-kernel-VERSION.zip` | The same with the kernel and its console alone |
 | `omg-language-support-N.vsix` | the VS Code extension |
 | `SHA256SUMS` | checksums of the files above |

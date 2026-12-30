@@ -174,7 +174,6 @@ alloc EDQUOT := 122
 alloc E_NO_HOST := 1000        # ours: a host name that has no address
 alloc E_NO_ANSWER := 1001      # ours: no name server answered
 
-alloc SIGPIPE := 13
 alloc SIGCONT := 18
 # What wait4 and waitid are asked, and what they say.
 alloc WAIT_EVERYTHING := 10    # WUNTRACED | WCONTINUED
@@ -298,7 +297,6 @@ proc os_write_all(fd, p, n) {
         alloc r := os_sys3(SYS_WRITE, fd, p, n)
         if r < 0 {
             if r != 0 - EINTR {
-                if fd == 1 and r == 0 - EPIPE { os_out_unread() }
                 return r
             }
         } else {
@@ -307,17 +305,6 @@ proc os_write_all(fd, p, n) {
         }
     }
     return 0
-}
-
-# Nobody reads the output any longer, as in `prog | head -1`, and the signal
-# that ends a program then did not: who started it has it ignored, as
-# systemd does for services. A program that would write for ever must end all the
-# same, unless it was the one that asked for that.
-proc os_out_unread() {
-    if os_sig_how != 0 and __peek8(os_sig_how + SIG_KINDS * 2 + SIGPIPE) != 0 { return 0 }
-    os_sig_action(SIGPIPE, SIG_USUAL)
-    os_sig_block(1, 1 << (SIGPIPE - 1))
-    return os_sys2(SYS_KILL, os_sys1(SYS_GETPID, 0), SIGPIPE)
 }
 
 # Whether an error says that there is no room: a full disk, or as much
@@ -726,16 +713,6 @@ proc os_tell(fd) {
     return os_sys3(SYS_LSEEK, fd, 0, 1)
 }
 
-# How many bytes there are from where a descriptor stands to the end of its file, as far as
-# the system says it before they are read: 0 for a pipe, and for the files of /proc.
-proc os_left(fd) {
-    alloc buf := rt_alloc(160)
-    alloc r := os_sys2(SYS_FSTAT, fd, buf)
-    alloc size := r == 0 and __peek32(buf + ST_MODE) & 61440 == 32768 ? __peek64(buf + 48) : 0
-    rt_free(buf, 160)
-    return size > 0 ? size - os_tell(fd) : 0
-}
-
 # A struct stat of what is at a path into `buf`: 0, or a negative errno.
 proc os_statat(at, cpath, buf) {
     return __syscall(SYS_NEWFSTATAT, at, cpath, buf, at == OS_HERE ? 0 : AT_NOFOLLOW, 0, 0)
@@ -1030,15 +1007,10 @@ proc os_list_dir(at, path, list) {
 proc os_mkdir(at, cpath) {
     alloc r := os_sys3(SYS_MKDIRAT, at, cpath, 511)
     if r == 0 - EEXIST {
-        alloc buf := rt_alloc(160)
-        alloc seen := os_statat(at, cpath, buf)
-        alloc mode := __peek32(buf + ST_MODE)
-        rt_free(buf, 160)
-        if seen == 0 and (mode & 61440) == 16384 {
+        alloc mode := os_mode(at, cpath)
+        if mode >= 0 and (mode & 61440) == 16384 {
             return 0
         }
-        # Who gave up its rights on macOS hears that the name is taken, and may not look by what.
-        if seen == 0 - EPERM { return seen }
     }
     return r
 }
@@ -1157,74 +1129,12 @@ proc os_clock_us() {
 }
 
 # Nanoseconds of a clock of the system. 63 bits are enough up to 2262.
-alloc os_clock_words := 0      # what os_clock_find() left: the arguments of a call of C, and
-alloc os_clock_fn := 0         # clock_gettime() of the system's library, 0: there is none
-
 proc os_clock_ns(which) {
-    if os_clock_words == 0 { os_clock_find() }
-    alloc ts := os_clock_words + 144
-    alloc words := os_clock_words
-    if os_clock_fn != 0 {
-        __poke64(words + 48, which)
-        __poke64(words + 56, ts)
-        __ffi_call(os_clock_fn, words, words + 96, 0)
-    } else {
-        os_sys2(SYS_CLOCK_GETTIME, which, ts)
-    }
-    return __peek64(ts) * 1000000000 + __peek64(ts + 8)
-}
-
-# Linux puts a small library into the memory of every program, the vDSO, which reads
-# the clock without a call of the system: that is three to six times as fast. Its
-# place stands behind the environment, with what else the kernel says of itself.
-proc os_clock_find() {
-    os_clock_words := os_alloc(160)
-    __memset(os_clock_words, 0, 160)
-    if OS_MAC or os_envp == 0 { return 0 }
-    alloc p := os_envp
-    loop __peek64(p) != 0 { p := p + 8 }
-    p := p + 8
-    loop __peek64(p) != 33 {                     # AT_SYSINFO_EHDR
-        if __peek64(p) == 0 { return 0 }
-        p := p + 16
-    }
-    alloc file := __peek64(p + 8)
-    if file == 0 { return 0 }
-    # The headers of an ELF file: how far it lies from the addresses in it, and
-    # where it says what it has.
-    alloc off := 0
-    alloc has := 0
-    alloc head := file + __peek64(file + 32)
-    alloc i := 0
-    loop i < __peek16(file + 56) {
-        alloc kind := __peek32(head + i * 56)
-        if kind == 1 { off := file + __peek64(head + i * 56 + 8) - __peek64(head + i * 56 + 16) }
-        if kind == 2 { has := file + __peek64(head + i * 56 + 8) }
-        i := i + 1
-    }
-    alloc names := 0
-    alloc symbols := 0
-    alloc hash := 0
-    loop has != 0 and __peek64(has) != 0 {
-        if __peek64(has) == 4 { hash := off + __peek64(has + 8) }
-        if __peek64(has) == 5 { names := off + __peek64(has + 8) }
-        if __peek64(has) == 6 { symbols := off + __peek64(has + 8) }
-        has := has + 16
-    }
-    # How many there are only a table of hashes says, which newer ones have in another
-    # form. But the names begin where the symbols end.
-    alloc n := hash != 0 ? __peek32(hash + 4) : (names - symbols) // 24
-    if names == 0 or symbols == 0 or n < 1 or n > 1000 { return 0 }
-    loop n > 0 {
-        n := n - 1
-        # "__vdso_clock_gettime", and "__kernel_clock_gettime" on ARM
-        alloc name := names + __peek32(symbols + n * 24) + (OS_ARM64 ? 9 : 7)
-        alloc right := __peek64(name) == 0x65675F6B636F6C63 and __peek32(name + 8) == 0x6D697474 and __peek16(name + 12) == 101
-        if right and __peek16(symbols + n * 24 + 6) != 0 {
-            os_clock_fn := off + __peek64(symbols + n * 24 + 8)
-        }
-    }
-    return 0
+    alloc ts := rt_alloc(16)
+    os_sys2(SYS_CLOCK_GETTIME, which, ts)
+    alloc ns := __peek64(ts) * 1000000000 + __peek64(ts + 8)
+    rt_free(ts, 16)
+    return ns
 }
 
 # How the system steers its clock: the struct timex at p (see
@@ -2423,9 +2333,7 @@ proc os_sig_watch(mask) {
 proc os_signal_action(sig, how) {
     os_sig_start()
     alloc former := __peek8(os_sig_how + sig)
-    if how < 0 { return former }
-    if how == former {
-        __poke8(os_sig_how + SIG_KINDS * 2 + sig, 1)       # the program wants it so
+    if how < 0 or how == former {
         return former
     }
     alloc bit := 1 << (sig - 1)
@@ -3000,14 +2908,6 @@ proc os_random(p, n) {
         }
     }
     return 0
-}
-
-# system_authorities(): put the certificates that the system trusts for servers
-# into one list, and those that it refuses into the other. 0, a negative errno, or
-# 1 where there is nobody to ask: on Linux they are files.
-proc os_authorities(trusted, refused) {
-    if OS_MAC { return mac_authorities(trusted, refused) }
-    return 1
 }
 
 # --- the domain name system ----------------------------------------------------
@@ -4309,14 +4209,6 @@ proc xw_old_page(page) {
     return ""
 }
 
-# The character at p, as Unicode counts them: one of those up to 65535.
-proc xw_char(p) {
-    alloc c := __peek8(p)
-    if c >= 224 { return ((c & 15) << 12) | ((__peek8(p + 1) & 63) << 6) | (__peek8(p + 2) & 63) }
-    if c >= 192 { return ((c & 31) << 6) | (__peek8(p + 1) & 63) }
-    return c
-}
-
 # A key symbol from those times: the number of its character in the
 # runtime's numbering, or 0.
 proc xw_old_key(sym) {
@@ -4350,7 +4242,12 @@ proc xw_old_key(sym) {
             }
         }
         if p >= end or at != low { return 0 }
-        c := xw_char(p)
+        c := __peek8(p)
+        if c >= 224 {
+            c := ((c & 15) << 12) | ((__peek8(p + 1) & 63) << 6) | (__peek8(p + 2) & 63)
+        } elif c >= 192 {
+            c := ((c & 31) << 6) | (__peek8(p + 1) & 63)
+        }
         if c == 32 { return 0 }
     }
     if c == 0 { return 0 }
@@ -4359,8 +4256,7 @@ proc xw_old_key(sym) {
 
 # Which key a key symbol is, in the runtime's own numbering (see
 # rt_win_key_name): the character for the printable ones, 256 and up
-# for the rest, 0 for a key that is not reported. A dead key is XW_DEAD
-# and its symbol, which xw_typed makes something of.
+# for the rest, 0 for a key that is not reported.
 proc xw_key(sym) {
     if sym >= 32 and sym < 127 { return sym }
     # Characters past ASCII go out as 16777216 plus their Unicode number
@@ -4369,7 +4265,6 @@ proc xw_key(sym) {
     if sym >= 160 and sym <= 255 { return 16777216 + sym }
     if sym >= 16777216 + 160 and sym <= 16777216 + 1114111 { return sym }
     if sym > 255 and sym <= 8364 { return xw_old_key(sym) }
-    if __peek64(xw_dead(sym) + S_BYTES) != 0 { return XW_DEAD + sym }
     if sym >= 65456 and sym <= 65465 { return 48 + sym - 65456 }    # the number pad
     if sym == 65450 { return 42 }
     if sym == 65451 { return 43 }
@@ -4402,116 +4297,6 @@ proc xw_key(sym) {
     if sym == 65379 or sym == 65438 { return 269 }
     if sym >= 65470 and sym <= 65481 { return 270 + sym - 65470 }
     return 0
-}
-
-# --- two keys for one letter ---
-#
-# A dead key such as ´ writes nothing, and the e after it becomes é. The
-# server leaves that to programs. The rules are those of
-# tools/desktop/compose.omg, and the letters those of marks.omg beside it.
-
-alloc XW_DEAD := 33554432
-
-# Of the dead key with this symbol: what it writes alone, and then each
-# letter it goes onto with what the two become. "" for any other key.
-proc xw_dead(sym) {
-    if sym < 0xfe50 or sym > 0xfe6e { return "" }
-    if sym == 0xfe50 { return "`AÀEÈIÌOÒUÙaàeèiìoòuùÜǛüǜNǸnǹЕЀИЍеѐиѝĒḔēḕŌṐōṑWẀwẁÂẦâầĂẰăằÊỀêềÔỒôồƠỜơờƯỪưừYỲyỳVǛvǜ" }    # grave
-    if sym == 0xfe51 { return "´AÁEÉIÍOÓUÚYÝaáeéiíoóuúyýCĆcćLĹlĺNŃnńRŔrŕSŚsśZŹzźÜǗüǘGǴgǵÅǺåǻÆǼæǽØǾøǿΑΆΕΈΗΉΙΊΟΌΥΎΩΏαάεέηήιίοόυύωώГЃКЌгѓкќÇḈçḉĒḖēḗÏḮïḯKḰkḱMḾmḿÕṌõṍŌṒōṓPṔpṕŨṸũṹWẂwẃÂẤâấĂẮăắÊẾêếÔỐôốƠỚơớƯỨưứVǗvǘϊΐϋΰ" }    # acute
-    if sym == 0xfe52 { return "^AÂEÊIÎOÔUÛaâeêiîoôuûCĈcĉGĜgĝHĤhĥJĴjĵSŜsŝWŴwŵYŶyŷZẐzẑẸỆẹệỌỘọộÁẤáấÀẦàầÃẪãẫÉẾéếÈỀèềẼỄẽễÓỐóốÒỒòồÕỖõỗ" }    # circumflex
-    if sym == 0xfe53 { return "~AÃNÑOÕaãnñoõIĨiĩUŨuũVṼvṽÂẪâẫĂẴăẵEẼeẽÊỄêễÔỖôỗƠỠơỡƯỮưữYỸyỹÓṌóṍÖṎöṏÚṸúṹ" }    # tilde
-    if sym == 0xfe54 { return "¯AĀaāEĒeēIĪiīOŌoōUŪuūÜǕüǖÄǞäǟȦǠȧǡÆǢæǣÖȪöȫÕȬõȭYȲyȳИӢиӣУӮуӯGḠgḡḶḸḷḹṚṜṛṝÉḖéḗÈḔèḕÓṒóṓÒṐòṑVǕvǖ" }    # macron
-    if sym == 0xfe55 { return "˘AĂaăEĔeĕGĞgğIĬiĭOŎoŏUŬuŭУЎИЙийуўЖӁжӂАӐаӑЕӖеӗÁẮáắÀẰàằÃẴãẵ" }    # breve
-    if sym == 0xfe56 { return "˙CĊcċEĖeėGĠgġIİiıZŻzżAȦaȧOȮoȯBḂbḃDḊdḋFḞfḟHḢhḣMṀmṁNṄnṅPṖpṗRṘrṙSṠsṡŚṤśṥŠṦšṧṢṨṣṩTṪtṫWẆwẇXẊxẋYẎyẏſẛjȷLĿlŀ" }    # abovedot
-    if sym == 0xfe57 { return "¨AÄEËIÏOÖUÜaäeëiïoöuüyÿYŸΙΪΥΫιϊυϋЕЁІЇеёіїАӒаӓӘӚәӛЖӜжӝЗӞзӟИӤиӥОӦоӧӨӪөӫЭӬэӭУӰуӱЧӴчӵЫӸыӹHḦhḧÕṎõṏŪṺūṻWẄwẅXẌxẍtẗÍḮíḯÚǗúǘÙǛùǜ" }    # diaeresis
-    if sym == 0xfe58 { return "°AÅaåUŮuůwẘyẙÁǺáǻ" }    # abovering
-    if sym == 0xfe59 { return "˝OŐoőUŰuűУӲуӳ" }    # doubleacute
-    if sym == 0xfe5a { return "ˇCČcčDĎdďEĚeěLĽlľNŇnňRŘrřSŠsšTŤtťZŽzžAǍaǎIǏiǐOǑoǒUǓuǔÜǙüǚGǦgǧKǨkǩƷǮʒǯjǰHȞhȟǲǅVǙvǚ" }    # caron
-    if sym == 0xfe5b { return "¸CÇcçGĢgģKĶkķLĻlļNŅnņRŖrŗSŞsşTŢtţEȨeȩDḐdḑHḨhḩĆḈćḉĔḜĕḝ" }    # cedilla
-    if sym == 0xfe5c { return "˛AĄaąEĘeęIĮiįUŲuųOǪoǫ" }    # ogonek
-    if sym == 0xfe60 { return "\u{323}BḄbḅDḌdḍHḤhḥKḲkḳLḶlḷMṂmṃNṆnṇRṚrṛSṢsṣTṬtṭVṾvṿWẈwẉZẒzẓAẠaạÂẬâậĂẶăặEẸeẹÊỆêệIỊiịOỌoọÔỘôộƠỢơợUỤuụƯỰưựYỴyỵ" }    # belowdot
-    if sym == 0xfe61 { return "\u{309}AẢaảÂẨâẩĂẲăẳEẺeẻÊỂêểIỈiỉOỎoỏÔỔôổƠỞơởUỦuủƯỬưửYỶyỷBƁbɓCƇcƈDƊdɗFƑfƒGƓgɠhɦKƘkƙmɱNƝnɲPƤpƥqʠrɼsʂəɚTƬtƭVƲvʋZȤzȥ" }    # hook
-    if sym == 0xfe62 { return "\u{31b}OƠoơUƯuưÓỚóớÒỜòờÚỨúứÙỪùừ" }    # horn
-    if sym == 0xfe63 { return "/OØoøDĐdđHĦhħLŁlłTŦtŧbƀIƗZƵzƶGǤgǥBɃiɨAȺCȻcȼEɆeɇJɈjɉɩᵼȷɟÓǾóǿpᵽRɌrɍUɄuʉYɎyɏ" }    # stroke
-    if sym == 0xfe6e { return ",SȘsșTȚtț" }    # belowcomma
-    return ""
-}
-
-# How many bytes xw_char took for the character c.
-proc xw_char_size(c) { return c < 128 ? 1 : (c < 2048 ? 2 : 3) }
-
-# A character in the numbering of xw_key.
-proc xw_char_key(c) { return c < 127 ? c : 16777216 + c }
-
-# What a dead key writes with Space after it, or pressed twice.
-proc xw_alone(sym) { return xw_char_key(xw_char(xw_dead(sym) + S_DATA)) }
-
-# What the character c becomes with a dead key before it, or 0.
-proc xw_marked(sym, c) {
-    alloc all := xw_dead(sym)
-    alloc p := all + S_DATA
-    alloc end := p + __peek64(all + S_BYTES)
-    p := p + xw_char_size(xw_char(p))
-    loop p < end {
-        alloc letter := xw_char(p)
-        p := p + xw_char_size(letter)
-        alloc whole := xw_char(p)
-        if letter == c { return whole }
-        p := p + xw_char_size(whole)
-    }
-    return 0
-}
-
-# A key went down in a window: which one the program is told, or 0. In
-# WIN_SYS_1 are the dead keys that wait, two at most, and in WIN_SYS_2
-# what the program is told after this one (see xw_more).
-proc xw_typed(win, key, mods, code) {
-    alloc waits := __peek64(win + WIN_SYS_1)
-    if key == 0 or (waits == 0 and key < XW_DEAD) { return key }
-    __poke64(win + WIN_SYS_1, 0)
-    # Shortcuts have no dead keys.
-    if mods & 6 { return key < XW_DEAD ? key : xw_alone(key - XW_DEAD) }
-    # Backspace and Escape take the dead key back, the others that print
-    # nothing do what they do.
-    if key >= 256 and key < 16777216 { return key == 256 or key == 263 ? 0 : key }
-    alloc first := waits & 65535
-    alloc second := waits >> 16
-    alloc rest := 0
-    if key >= XW_DEAD {
-        alloc sym := key - XW_DEAD
-        if sym == waits { return xw_alone(sym) }
-        if second == 0 {
-            __poke64(win + WIN_SYS_1, waits == 0 ? sym : waits | sym << 16)
-            return 0
-        }
-        __poke64(win + WIN_SYS_1, sym)
-        rest := xw_alone(second)
-    } else {
-        alloc c := key < 256 ? key : key - 16777216
-        # With two of them, in the order that works.
-        alloc whole := xw_marked(first, c)
-        if second != 0 {
-            if whole != 0 { whole := xw_marked(second, whole) }
-            if whole == 0 { whole := xw_marked(first, xw_marked(second, c)) }
-        }
-        if whole != 0 { return xw_char_key(whole) }
-        # One after the other then. Space only says that no letter is meant.
-        rest := c == 32 ? 0 : key
-        if second != 0 { rest := xw_alone(second) | rest << 26 }
-    }
-    if rest != 0 { __poke64(win + WIN_SYS_2, rest | code << 52 | mods << 60) }
-    return xw_alone(first)
-}
-
-# The rest of what a key wrote: 26 bits for each of two characters, 8 for
-# the number of the key and the others for what was held down with it.
-proc xw_more(win, more, out) {
-    __poke64(out, more & 0x3FFFFFF)
-    __poke64(out + 8, more >> 60)
-    __poke64(out + 16, more >> 52 & 255)
-    alloc next := more >> 26 & 0x3FFFFFF
-    __poke64(win + WIN_SYS_2, next == 0 ? 0 : next | more >> 52 << 52)
-    return 1
 }
 
 # The keyboard: ask which symbols each key code stands for. Asked when
@@ -4921,8 +4706,6 @@ proc xw_selection_request(q) {
 # now, which matters while a key is down. Any window that has
 # to be painted again is, whichever the program asks about.
 proc os_win_event(win, out) {
-    alloc more := __peek64(win + WIN_SYS_2)
-    if more != 0 { return xw_more(win, more, out) }
     if OS_MAC { return mac_win_event(win, out) }
     alloc q := xw_q
     alloc at := 0                                # kept events that were looked at
@@ -4967,18 +4750,12 @@ proc os_win_event(win, out) {
             }
         } elif code == 2 or code == 3 {          # KeyPress, KeyRelease
             alloc key := xw_key_of(q)
-            if code == 2 {
-                key := xw_typed(win, key, xw_mods(q), __peek8(q + 1))
-            } elif key >= XW_DEAD {
-                key := 0
-            }
             __poke64(out, key)
             __poke64(out + 8, xw_mods(q))
             __poke64(out + 16, __peek8(q + 1))
             if code == 3 { return 9 }
             if key != 0 { return 1 }
         } elif code == 10 {                      # FocusOut
-            __poke64(win + WIN_SYS_1, 0)
             return 10
         } elif code == 4 or code == 5 or code == 6 {
             # ButtonPress, ButtonRelease, MotionNotify

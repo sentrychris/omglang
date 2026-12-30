@@ -169,13 +169,7 @@ __asm__(
 #ifdef OMG_COROUTINES
 #ifndef _WIN32
 #include <sys/mman.h>
-/* For processors that omg_switch() is not written for. Only there: Apple's
- * header is an error for a program that does not ask for old rules. */
-#if defined(OMG_UCONTEXT) || !(defined(__aarch64__) || defined(__x86_64__) && !defined(__ILP32__))
-#undef OMG_UCONTEXT
-#define OMG_UCONTEXT 1
-#include <ucontext.h>
-#endif
+#include <ucontext.h>     /* for processors that omg_switch() is not written for */
 #endif
 #ifndef __has_feature
 #define __has_feature(WHAT) 0
@@ -442,11 +436,7 @@ static inline Value omg_unset(void) {
 /* Milliseconds on a clock that nobody sets. */
 static int64_t omg_ticks(void) {
 #ifdef _WIN32
-    /* GetTickCount64 moves in steps of about 15 ms. */
-    LARGE_INTEGER rate, now;
-    QueryPerformanceFrequency(&rate);
-    QueryPerformanceCounter(&now);
-    return (int64_t)(now.QuadPart / rate.QuadPart * 1000 + now.QuadPart % rate.QuadPart * 1000 / rate.QuadPart);
+    return (int64_t)GetTickCount64();
 #else
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -1022,24 +1012,19 @@ static const char *omg_win_part(unsigned long e) {
 }
 
 /* e is what GetLastError or WSAGetLastError says. */
-/* What the system says about an error of its own, in UTF-8. */
-static void omg_win_text(unsigned long e, char *text, int size) {
-    wchar_t wtext[256];
-    DWORD n = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, e, 0, wtext, 256, NULL);
-    while (n > 0 && (wtext[n - 1] == L'\r' || wtext[n - 1] == L'\n' || wtext[n - 1] == L' ')) n--;
-    if (n == 256) n--;
-    wtext[n] = 0;
-    if (n == 0 || WideCharToMultiByte(CP_UTF8, 0, wtext, -1, text, size, NULL, NULL) <= 0) strcpy(text, "error");
-}
-
 OMG_NORETURN static void omg_fail_win(const char *group, unsigned long e, const char *fmt, ...) {
     char what[512], kind[64], text[512];
+    wchar_t wtext[256];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(what, sizeof(what), fmt, ap);
     va_end(ap);
     snprintf(kind, sizeof(kind), "%s%s", group, omg_win_part(e));
-    omg_win_text(e, text, (int)sizeof(text));
+    DWORD n = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, e, 0, wtext, 256, NULL);
+    while (n > 0 && (wtext[n - 1] == L'\r' || wtext[n - 1] == L'\n' || wtext[n - 1] == L' ')) n--;
+    if (n == 256) n--;
+    wtext[n] = 0;
+    if (n == 0 || WideCharToMultiByte(CP_UTF8, 0, wtext, -1, text, (int)sizeof(text), NULL, NULL) <= 0) strcpy(text, "error");
     omg_panicf(kind, "%s: %s (os error %lu)", what, text, e);
 }
 #endif
@@ -1279,7 +1264,9 @@ static void omg_give_back(OmgBlock *b) {
 typedef struct OmgSpot {        /* where somebody left a stack */
 #if defined(_WIN32)
     LPVOID fiber;
-#elif defined(OMG_UCONTEXT)
+#elif defined(OMG_UCONTEXT) || !(defined(__aarch64__) || defined(__x86_64__) && !defined(__ILP32__))
+#undef OMG_UCONTEXT
+#define OMG_UCONTEXT 1
     ucontext_t at;
 #else
     void *sp;
@@ -1502,20 +1489,9 @@ static int omg_is_full(int e) {
     return e == ENOSPC || e == EFBIG;
 }
 
-#ifndef _WIN32
-static void omg_out_unread(void);
-#endif
-
 static void omg_out_failed(void) {
     int e = errno;
     clearerr(stdout);
-#ifndef _WIN32
-    if (e == EPIPE) omg_out_unread();
-#else
-    /* Nobody reads it any longer, as in `prog | head -1`: other systems end a
-     * program by a signal then. */
-    if (e == EPIPE || (e == EINVAL && (_doserrno == ERROR_NO_DATA || _doserrno == ERROR_PIPE_NOT_CONNECTED))) exit(1);
-#endif
     if (omg_is_full(e)) {
         omg_fail("FileError", e, "cannot write the output");
     }
@@ -1788,13 +1764,6 @@ static inline int64_t omg_shr_i64(int64_t a, int64_t b, int ln) {
  * Every domain, division-by-zero, and i64-range check preserves exact OMG
  * error kinds and line numbers without touching omg_current_line on the hot
  * path. */
-
-#if defined(_WIN32) && defined(__GNUC__) && defined(__x86_64__)
-/* gcc makes old floating point instructions (fprem) of fmod, which Windows on
- * ARM translates wrongly: 1.0 // 0.1 was 10.0. So it may not know the function. */
-static double (*volatile omg_fmod)(double, double) = fmod;
-#define fmod(a, b) omg_fmod(a, b)
-#endif
 
 /* a % b: the remainder with the sign of b, exact. A zero is 0.0. */
 static double omg_f64_mod(double a, double b) {
@@ -2832,19 +2801,6 @@ static Value omg_bytes_from(const void *p, size_t n) {
     return v;
 }
 
-/* The same without copying them: `p` has room for `room` bytes, comes from malloc
- * and belongs to the list from now on. */
-static Value omg_bytes_take(char *p, size_t n, size_t room) {
-    Value v;
-    v.tag = OMG_BYTES;
-    v.v.y = omg_bytes_alloc(0);
-    omg_block(0, room);
-    v.v.y->data = (unsigned char *)p;
-    v.v.y->len = omg_room((int64_t)n);
-    v.v.y->cap = omg_room((int64_t)room);
-    return v;
-}
-
 /* error_trail(): where the error that was caught last came from.
  * error_trail_back(text, places) has the runtime know them again, right before
  * the error with this text is raised again. Only the compiler writes calls of
@@ -3718,14 +3674,10 @@ static OmgDict *omg_dict_in(OmgDict *d, const char *key) {
     return i >= 0 && d->entries[i].val.tag == OMG_DICT ? d->entries[i].val.v.d : NULL;
 }
 
-/* Is `up` the class c, or one below it? */
+/* Is `up` the class c, or one below it? The class itself counts, not a copy of it. */
 static int omg_is_below(OmgDict *up, OmgDict *c) {
-    int id = omg_dict_find_n(c, "__id__", 6);
     for (int steps = 0; up && steps < 100000; up = omg_dict_in(up, "__parent__"), steps++) {
         if (up == c) return 1;
-        int its = omg_dict_find_n(up, "__id__", 6);
-        if (id >= 0 && its >= 0 && c->entries[id].val.tag == OMG_INT && up->entries[its].val.tag == OMG_INT
-            && c->entries[id].val.v.i == up->entries[its].val.v.i) return 1;
     }
     return 0;
 }
@@ -3839,6 +3791,12 @@ OMG_NOINLINE static void omg_types_store(OmgDict *d, const char *key, size_t kle
     }
     int is_types = klen == 9 && memcmp(key, "__types__", 9) == 0;
     int is_own = klen == 16 && memcmp(key, "__static_types__", 16) == 0;
+    if (omg_types_later) {
+        /* What is made from bytes can have the same name twice: the first one goes, and its types with it. */
+        d->types &= ~(is_class ? OMG_TYPED : is_types ? OMG_GIVES_TYPES : is_own ? OMG_OWN_TYPED : 0);
+        d->tests = d->types & OMG_TYPED ? omg_dict_in(omg_dict_in(d, "__class__"), "__types__")
+                 : d->types & OMG_OWN_TYPED ? omg_dict_in(d, "__static_types__") : NULL;
+    }
     if ((is_types && d->types & OMG_GIVES_TYPES) || (is_own && d->types & OMG_OWN_TYPED)) omg_types_stay();
     if (v.tag != OMG_DICT) return;
     if (is_class && v.v.d->types & OMG_GIVES_TYPES) {
@@ -5356,28 +5314,6 @@ static wchar_t *omg_os_wide(const char *s) {
     return w;
 }
 
-/* The same for the path of a file or a folder. Windows ends at 260 characters,
- * and for folders at 248, unless a path says that it may be longer:
- * \\?\C:\..., from the root on and with nothing in it that has to be worked out. */
-static wchar_t *omg_os_wide_path(const char *s) {
-    wchar_t *w = omg_os_wide(s);
-    if (!w || ((w[0] == '\\' || w[0] == '/' || (w[0] && w[1] == ':')) && wcslen(w) < 245)) return w;
-    DWORD n = GetFullPathNameW(w, 0, NULL, NULL);
-    if (n < 248) return w;
-    wchar_t *to = (wchar_t *)malloc(((size_t)n + 8) * sizeof(wchar_t));
-    if (!to) { free(w); return NULL; }
-    GetFullPathNameW(w, n, to + 4, NULL);
-    if (to[4] == '\\') {
-        if (to[6] == '?' || to[6] == '.') { free(to); return w; }       /* \\?\ or \\.\ already */
-        /* Another computer: \\server\folder is \\?\UNC\server\folder. */
-        GetFullPathNameW(w, n, to + 6, NULL);
-        memcpy(to + 4, L"UNC", 3 * sizeof(wchar_t));
-    }
-    memcpy(to, L"\\\\?\\", 4 * sizeof(wchar_t));
-    free(w);
-    return to;
-}
-
 /* UTF-16 -> UTF-8. Caller owns the result. NULL on failure. */
 static char *omg_os_utf8(const wchar_t *w) {
     int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
@@ -5388,26 +5324,11 @@ static char *omg_os_utf8(const wchar_t *w) {
     return s;
 }
 
-/* Attributes, times and size of what is at a path. Of a file that the system
- * keeps for itself, such as C:/pagefile.sys, only the folder tells. 0 when
- * there is nothing, or it may not be known. */
-static int omg_attrs_data(const wchar_t *w, WIN32_FILE_ATTRIBUTE_DATA *d) {
-    if (GetFileAttributesExW(w, GetFileExInfoStandard, d)) return 1;
-    WIN32_FIND_DATAW f;
-    HANDLE h = GetLastError() == ERROR_SHARING_VIOLATION ? FindFirstFileW(w, &f) : INVALID_HANDLE_VALUE;
-    if (h == INVALID_HANDLE_VALUE) return 0;
-    FindClose(h);
-    memcpy(d, &f, sizeof *d);           /* it begins with the same */
-    return 1;
-}
-
 /* Attributes of `path`, or INVALID_FILE_ATTRIBUTES. */
 static DWORD omg_os_attrs(const char *path) {
-    wchar_t *w = omg_os_wide_path(path);
+    wchar_t *w = omg_os_wide(path);
     if (!w) return INVALID_FILE_ATTRIBUTES;
     DWORD a = GetFileAttributesW(w);
-    WIN32_FILE_ATTRIBUTE_DATA d;
-    if (a == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_SHARING_VIOLATION && omg_attrs_data(w, &d)) a = d.dwFileAttributes;
     free(w);
     return a;
 }
@@ -5458,7 +5379,7 @@ static int omg_os_link_there(int at, const char *path) {
     if (at == OMG_HERE) return 0;
     DWORD a = omg_os_attrs(path);
     if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_REPARSE_POINT)) return 0;
-    wchar_t *w = omg_os_wide_path(path);
+    wchar_t *w = omg_os_wide(path);
     WIN32_FIND_DATAW f;
     HANDLE h = w ? FindFirstFileW(w, &f) : INVALID_HANDLE_VALUE;
     free(w);
@@ -5468,49 +5389,29 @@ static int omg_os_link_there(int at, const char *path) {
 }
 #endif
 
-#ifdef _WIN32
-/* The errno of the same kind as an error of Windows. */
-static int omg_win_errno(DWORD e) {
-    static const struct { const char *part; int e; } same[] = {
-        { ".NotFound", ENOENT }, { ".Exists", EEXIST }, { ".Denied", EACCES }, { ".WrongKind", ENOTDIR }, { ".Full", ENOSPC },
-        { ".Busy", EBUSY }, { ".Limit", EMFILE }, { ".Damaged", EIO }, { ".Unsupported", ENOSYS },
-    };
-    for (int i = 0; i < (int)(sizeof same / sizeof same[0]); i++) {
-        if (strcmp(same[i].part, omg_win_part(e)) == 0) return same[i].e;
-    }
-    return EINVAL;
-}
-#endif
-
 /* fopen. `mode` is one of r, w, a, rb, wb, ab, rb+, wb+, and xb and xb+ for
  * a file that must not be there yet; `allowed` the permissions of a file
  * that this makes. */
 static FILE *omg_os_fopen(int at, const char *path, const char *mode, int allowed) {
 #ifdef _WIN32
-    if (omg_os_link_there(at, path)) { errno = mode[0] == 'x' ? EEXIST : ELOOP; return NULL; }
-    if (!path[0]) { errno = ENOENT; return NULL; }
-    int plus = strchr(mode, '+') != NULL;
-    DWORD access = mode[0] == 'a' ? FILE_APPEND_DATA : plus ? GENERIC_READ | GENERIC_WRITE : mode[0] == 'r' ? GENERIC_READ : GENERIC_WRITE;
-    DWORD how = mode[0] == 'r' ? OPEN_EXISTING : mode[0] == 'a' ? OPEN_ALWAYS : mode[0] == 'x' ? CREATE_NEW : CREATE_ALWAYS;
-    wchar_t *w = omg_os_wide_path(path);
+    if (omg_os_link_there(at, path)) { errno = mode[0] == 'x' ? EEXIST : EACCES; return NULL; }
+    /* Always binary: text mode would rewrite line endings. */
+    const wchar_t *wm = L"rb";
+    if (mode[0] == 'w') wm = strchr(mode, '+') ? L"wb+" : L"wb";
+    else if (mode[0] == 'a') wm = L"ab";
+    else if (strchr(mode, '+')) wm = L"rb+";
+    wchar_t *w = omg_os_wide(path);
     if (!w) { errno = EINVAL; return NULL; }
-    /* Not _wfopen, because others may remove or replace the file meanwhile, and
-     * a program that this one starts does not get it. */
-    HANDLE h = CreateFileW(w, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, how, FILE_ATTRIBUTE_NORMAL, NULL);
-    DWORD e = GetLastError(), a = h == INVALID_HANDLE_VALUE ? GetFileAttributesW(w) : 0;
-    if (h == INVALID_HANDLE_VALUE && e == ERROR_ACCESS_DENIED && how == CREATE_ALWAYS && a != INVALID_FILE_ATTRIBUTES &&
-        !(a & FILE_ATTRIBUTE_DIRECTORY) && (a & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM))) {
-        /* A hidden file cannot be made again, only be emptied. */
-        h = CreateFileW(w, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, TRUNCATE_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-        e = GetLastError();
+    FILE *fp = NULL;
+    if (mode[0] == 'x') {
+        /* Not every C library here knows fopen's own "x". */
+        int plus = strchr(mode, '+') != NULL;
+        int fd = _wopen(w, (plus ? _O_RDWR : _O_WRONLY) | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
+        if (fd >= 0) fp = _wfdopen(fd, plus ? L"wb+" : L"wb");
+    } else {
+        fp = _wfopen(w, wm);
     }
     free(w);
-    if (h == INVALID_HANDLE_VALUE) { errno = omg_win_errno(e); return NULL; }
-    /* Always binary: text mode would rewrite line endings. */
-    int fd = _open_osfhandle((intptr_t)h, _O_BINARY | _O_NOINHERIT | (mode[0] == 'a' ? _O_APPEND : 0) | (mode[0] == 'r' && !plus ? _O_RDONLY : 0));
-    if (fd < 0) { CloseHandle(h); errno = EMFILE; return NULL; }
-    FILE *fp = _wfdopen(fd, mode[0] == 'a' ? L"ab" : mode[0] == 'r' ? (plus ? L"rb+" : L"rb") : plus ? L"wb+" : L"wb");
-    if (!fp) _close(fd);
     (void)allowed;
     return fp;
 #else
@@ -5556,13 +5457,12 @@ static int64_t omg_os_file_ms(FILETIME f) {
 static int omg_os_stat(int at, const char *path, int64_t *size, int64_t *mtime_ms) {
 #ifdef _WIN32
     (void)at;
-    wchar_t *w = omg_os_wide_path(path);
+    wchar_t *w = omg_os_wide(path);
     if (!w) { errno = EINVAL; return -1; }
     WIN32_FILE_ATTRIBUTE_DATA d;
-    int ok = omg_attrs_data(w, &d);
-    if (!ok) errno = omg_win_errno(GetLastError());
+    BOOL ok = GetFileAttributesExW(w, GetFileExInfoStandard, &d);
     free(w);
-    if (!ok) return -1;
+    if (!ok) { errno = ENOENT; return -1; }
     *size = (int64_t)(((uint64_t)d.nFileSizeHigh << 32) | (uint64_t)d.nFileSizeLow);
     *mtime_ms = omg_os_file_ms(d.ftLastWriteTime);
     return 0;
@@ -5593,64 +5493,13 @@ static int64_t omg_os_ms(struct timespec t) {
 }
 #endif
 
-#ifdef _WIN32
-/* What every way to ask fills in. The one permission of this sort that
- * Windows keeps is the one to write; the others are always there. */
-static void omg_os_info_put(OmgFileInfo *out, DWORD attributes, int link, int64_t size) {
-    int dir = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-    out->kind = link ? "link" : dir ? "dir" : "file";
-    out->size = size;
-    out->mode = dir ? 0777 : 0666;
-    if (attributes & FILE_ATTRIBUTE_READONLY) out->mode &= 0555;
-    out->uid = out->gid = 0;    /* it has no numbers for these */
-    out->special = "";
-    out->rdev = 0;
-    out->block_size = 4096;        /* a page: what Windows writes at once */
-}
-
-/* All of it in one call, which Windows has since Windows 11 24H2 and Server
- * 2025: opening a file to look at it takes four times as long. 0 when the
- * longer way has to be taken: on older versions, for links and other things
- * that lead elsewhere, for devices, and when it fails. */
-static int omg_os_info_quick(const wchar_t *w, OmgFileInfo *out) {
-    typedef struct {            /* FILE_STAT_BASIC_INFORMATION, not in every compiler's headers */
-        LARGE_INTEGER id;
-        FILETIME made, read, written, changed;
-        LARGE_INTEGER room, size;
-        ULONG attributes, tag, links, device, traits, reserved;
-        LARGE_INTEGER volume;
-        unsigned char id128[16];
-    } Stat;
-    typedef BOOL(WINAPI *Ask)(const wchar_t *, int, void *, ULONG);
-    static Ask ask = NULL;
-    static int looked = 0;
-    if (!looked) {
-        ask = (Ask)(void *)GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "GetFileInformationByName");
-        looked = 1;
-    }
-    Stat s;
-    if (!ask || !ask(w, 3 /* FileStatBasicByNameInfo */, &s, sizeof s)) return 0;
-    if ((s.attributes & FILE_ATTRIBUTE_REPARSE_POINT) || (s.device != 7 && s.device != 36)) return 0;     /* a disk, or one of memory */
-    omg_os_info_put(out, s.attributes, 0, s.size.QuadPart);
-    out->mtime = omg_os_file_ms(s.written);
-    out->atime = omg_os_file_ms(s.read);
-    out->ctime = s.changed.dwLowDateTime || s.changed.dwHighDateTime ? omg_os_file_ms(s.changed) : out->mtime;
-    out->links = (int64_t)s.links;
-    out->dev = (int64_t)s.volume.LowPart;
-    out->inode = s.id.QuadPart;
-    out->blocks = s.room.QuadPart / 512;
-    return 1;
-}
-#endif
-
 static int omg_os_info(int from, const char *path, int follow, OmgFileInfo *out) {
 #ifdef _WIN32
     (void)from;
-    wchar_t *w = omg_os_wide_path(path);
+    wchar_t *w = omg_os_wide(path);
     if (!w) { errno = EINVAL; return -1; }
-    if (omg_os_info_quick(w, out)) { free(w); return 0; }
     WIN32_FILE_ATTRIBUTE_DATA d;
-    int ok = omg_attrs_data(w, &d), link = 0;
+    int ok = GetFileAttributesExW(w, GetFileExInfoStandard, &d), link = 0;
     if (ok && (d.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
         if (follow) {
             BY_HANDLE_FILE_INFORMATION at;
@@ -5684,11 +5533,22 @@ static int omg_os_info(int from, const char *path, int follow, OmgFileInfo *out)
     DWORD e = GetLastError();
     if (!ok) {
         free(w);
-        errno = omg_win_errno(e);
+        errno = e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND || e == ERROR_INVALID_NAME ||
+                e == ERROR_BAD_NETPATH || e == ERROR_BAD_NET_NAME ? ENOENT : EACCES;
         return -1;
     }
-    omg_os_info_put(out, d.dwFileAttributes, link, (int64_t)(((uint64_t)d.nFileSizeHigh << 32) | (uint64_t)d.nFileSizeLow));
+    int dir = (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    out->kind = link ? "link" : dir ? "dir" : "file";
+    out->size = (int64_t)(((uint64_t)d.nFileSizeHigh << 32) | (uint64_t)d.nFileSizeLow);
     out->mtime = omg_os_file_ms(d.ftLastWriteTime);
+    /* The one permission of this sort that Windows keeps is the one to
+     * write; the others are always there. */
+    out->mode = dir ? 0777 : 0666;
+    if (d.dwFileAttributes & FILE_ATTRIBUTE_READONLY) out->mode &= 0555;
+    out->uid = out->gid = 0;    /* it has no numbers for these */
+    out->special = "";
+    out->rdev = 0;
+    out->block_size = 4096;        /* a page: what Windows writes at once */
     out->atime = omg_os_file_ms(d.ftLastAccessTime);
     /* The rest only an open file tells, which here means: opened to look
      * at it, not to read. Where that is refused, this is what is left. */
@@ -5789,7 +5649,7 @@ static int omg_own_stream(const char *path) {
 /* Create one directory. 0 on success or if it is already there. */
 static int omg_os_mkdir(int at, const char *path) {
 #ifdef _WIN32
-    wchar_t *w = omg_os_wide_path(path);
+    wchar_t *w = omg_os_wide(path);
     if (!w) { errno = EINVAL; return -1; }
     int rc = _wmkdir(w);
     free(w);
@@ -5801,12 +5661,6 @@ static int omg_os_mkdir(int at, const char *path) {
      * path it need not be EEXIST. */
     int saved = errno;
     if (omg_os_is_dir(at, path)) return 0;
-#ifndef _WIN32
-    /* Who gave up its rights on macOS hears that the name is taken, and may
-     * not look by what. */
-    struct stat st;
-    if (saved == EEXIST && fstatat(at, path, &st, 0) != 0 && errno == EPERM) saved = EPERM;
-#endif
     errno = saved;
     return -1;
 }
@@ -5828,22 +5682,6 @@ static int64_t omg_os_tell(FILE *fp) {
 #else
     return (int64_t)lseek(fileno(fp), 0, SEEK_CUR);
 #endif
-}
-
-/* How many bytes there are from where the handle stands to the end, as far as
- * the system says it before they are read: 0 for a pipe and for files of /proc. */
-static int64_t omg_os_left(FILE *fp) {
-    int64_t size = 0;
-#ifdef _WIN32
-    LARGE_INTEGER whole;
-    if (GetFileSizeEx((HANDLE)_get_osfhandle(_fileno(fp)), &whole)) size = whole.QuadPart;
-#else
-    struct stat st;
-    if (fstat(fileno(fp), &st) == 0 && S_ISREG(st.st_mode)) size = (int64_t)st.st_size;
-#endif
-    if (size <= 0) return 0;
-    int64_t at = omg_os_tell(fp);
-    return at < 0 || at > size ? 0 : size - at;
 }
 
 /* At most n bytes, as the system has them: 0 at the end, -1 for an error. */
@@ -5913,52 +5751,11 @@ static int64_t omg_os_time_ms(void) {
     return omg_os_time_us() / 1000;
 }
 
-#ifdef _WIN32
-static HANDLE omg_nap_timer = NULL;     /* INVALID_HANDLE_VALUE where there is none of this kind */
-static int omg_ticks_asked = 0;         /* was Windows asked for short ticks? */
-
-/* Sleep for some milliseconds. Sleep() counts in ticks, which are 15.6 ms
- * long, so a short time takes a timer of high resolution, which Windows has
- * since version 1803 of Windows 10. */
-static void omg_nap(DWORD ms) {
-    if (ms > 0 && ms < 1000 && !omg_nap_timer) {
-        typedef HANDLE(WINAPI *Make)(void *, const wchar_t *, DWORD, DWORD);
-        Make make = (Make)(void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "CreateWaitableTimerExW");
-        /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS */
-        if (make) omg_nap_timer = make(NULL, NULL, 2, 0x1F0003);
-        if (!omg_nap_timer) omg_nap_timer = INVALID_HANDLE_VALUE;
-    }
-    if (ms == 0 || ms >= 1000 || omg_nap_timer == INVALID_HANDLE_VALUE) { Sleep(ms); return; }
-    LARGE_INTEGER rate, now, due;
-    QueryPerformanceFrequency(&rate);
-    QueryPerformanceCounter(&now);
-    /* It may be a moment too early. */
-    int64_t until = now.QuadPart + (int64_t)ms * rate.QuadPart / 1000;
-    while (now.QuadPart < until) {
-        due.QuadPart = -((until - now.QuadPart) * 10000000 / rate.QuadPart + 1);        /* from now on, in 100 ns */
-        SetWaitableTimer(omg_nap_timer, &due, 0, NULL, NULL, FALSE);
-        WaitForSingleObject(omg_nap_timer, INFINITE);
-        QueryPerformanceCounter(&now);
-    }
-}
-
-/* The calls that wait for sockets count in ticks as well, but these can be
- * made 1 ms long, until the program ends. */
-static void omg_short_ticks(int64_t wait) {
-    if (wait <= 0 || wait >= 50 || omg_ticks_asked) return;
-    omg_ticks_asked = 1;
-    HMODULE winmm = LoadLibraryW(L"winmm.dll");
-    typedef UINT(WINAPI *Begin)(UINT);
-    Begin begin = winmm ? (Begin)(void *)GetProcAddress(winmm, "timeBeginPeriod") : NULL;
-    if (begin) begin(1);
-}
-#endif
-
 static void omg_os_sleep_ms(int64_t n) {
 #ifdef _WIN32
     while (n > 0) {
         DWORD step = n > 0x7fffffff ? 0x7fffffff : (DWORD)n;
-        omg_nap(step);
+        Sleep(step);
         n -= step;
     }
 #else
@@ -6463,7 +6260,15 @@ static Value omg_builtin_time_set(Value ms_v) {
 /* clock_ms(): milliseconds on a clock that nobody sets, from a moment that
  * means nothing. */
 static Value omg_builtin_clock_ms(void) {
+#ifdef _WIN32
+    /* omg_ticks moves in steps of about 15 ms here. */
+    LARGE_INTEGER rate, now;
+    QueryPerformanceFrequency(&rate);
+    QueryPerformanceCounter(&now);
+    return omg_int((int64_t)(now.QuadPart / rate.QuadPart * 1000 + now.QuadPart % rate.QuadPart * 1000 / rate.QuadPart));
+#else
     return omg_int(omg_ticks());
+#endif
 }
 
 /* time_us() and clock_us(): the same two in microseconds. */
@@ -6952,21 +6757,14 @@ static int omg_signal_number(const OmgStr *s, const char *what) {
     return -1;
 }
 
-/* How often the program was asked to stop: Ctrl-C and SIGTERM, and on Windows
- * that the console is closed, the user logs off or it shuts down. */
+/* How often the program was asked to stop: Ctrl-C and SIGTERM. */
 #ifdef _WIN32
 static volatile LONG omg_interrupt_count = 0;       /* counted on a thread of its own */
 static int omg_interrupt_armed = 0;
 
-static volatile LONG omg_end_count = 0;             /* those of them that were no keys */
-
-/* After Ctrl-C and Ctrl-Break the program goes on. When the console is closed,
- * the user logs off or Windows shuts down, it is ended as soon as this is
- * back, so there it waits: the program has five seconds to end by itself. */
 static BOOL WINAPI omg_on_ctrl(DWORD kind) {
-    if (kind > CTRL_BREAK_EVENT) InterlockedIncrement(&omg_end_count);
+    (void)kind;
     InterlockedIncrement(&omg_interrupt_count);
-    if (kind > CTRL_BREAK_EVENT) Sleep(INFINITE);
     return TRUE;
 }
 #else
@@ -7024,30 +6822,12 @@ static int omg_sig_change(int sig, int how) {
         omg_sig[sig].start = omg_sig[sig].how = sa.sa_handler == SIG_IGN ? OMG_SIG_IGNORE : OMG_SIG_USUAL;
     }
     int former = omg_sig[sig].how;
-    if (how < 0) return former;
-    if (how == former) {
-        omg_sig[sig].touched = 1;           /* the program wants it so */
-        return former;
-    }
+    if (how < 0 || how == former) return former;
     if (how == OMG_SIG_COUNT && omg_sig_pipe[0] < 0) omg_sig_pipe_make();
     if (omg_sig_act(sig, (OmgSigHow)how) != 0) return -1;
     omg_sig[sig].how = (unsigned char)how;
     omg_sig[sig].touched = 1;
     return former;
-}
-
-/* Nobody reads the output any longer, as in `prog | head -1`, and the signal
- * that ends a program then did not: who started it has it ignored, as
- * systemd does for services. A program that would write for ever must end all the
- * same, unless it was the one that asked for that. */
-static void omg_out_unread(void) {
-    if (omg_sig[SIGPIPE].touched) return;
-    omg_sig_act(SIGPIPE, OMG_SIG_USUAL);
-    sigset_t only;
-    sigemptyset(&only);
-    sigaddset(&only, SIGPIPE);
-    sigprocmask(SIG_UNBLOCK, &only, NULL);
-    kill(getpid(), SIGPIPE);
 }
 
 /* In a child about to become another program: every signal is what it was
@@ -7140,11 +6920,10 @@ static Value omg_builtin_signal_action2(Value name, Value how) {
 static Value omg_builtin_signals_seen(void) {
     Value out = omg_list_new();
 #ifdef _WIN32
-    static LONG keys_told = 0, ends_told = 0;           /* Ctrl-C, and the end of the console */
-    LONG keys = omg_interrupt_count, ends = omg_end_count;
-    keys -= ends;                       /* for a moment there may seem to be one less */
-    if (keys > keys_told) { keys_told = keys; omg_list_push(out.v.l, omg_str("INT")); }
-    if (ends > ends_told) { ends_told = ends; omg_list_push(out.v.l, omg_str("TERM")); }
+    static LONG told = 0;               /* Ctrl-C is the only one that is counted */
+    LONG count = omg_interrupt_count;
+    if (count != told) omg_list_push(out.v.l, omg_str("INT"));
+    told = count;
 #else
     omg_sig_collect();
     for (int sig = 1; sig < OMG_SIGNALS; sig++) {
@@ -7582,7 +7361,7 @@ static Value omg_builtin_file_open3(Value path, Value mode, Value allowed) {
     else if (fm[0] == 'x') errno = EEXIST;
     else fp = omg_os_own_stream(own, fm[0] != 'r');
 #ifdef _WIN32
-    if (!fp && errno == EACCES && omg_os_is_dir(at, full)) errno = fm[0] == 'x' ? EEXIST : EISDIR;
+    if (!fp && errno == EACCES && omg_os_is_dir(at, full)) errno = EISDIR;
 #endif
 #ifndef _WIN32
     /* Unix opens a directory to read, and then cannot read from it. */
@@ -7618,7 +7397,7 @@ static Value omg_builtin_open_dir(Value path) {
     HANDLE folder = INVALID_HANDLE_VALUE;
     errno = omg_os_exists(at, full) ? ENOTDIR : ENOENT;
     if (omg_os_is_dir(at, full)) {
-        wchar_t *w = omg_os_wide_path(full);
+        wchar_t *w = omg_os_wide(full);
         if (w) folder = CreateFileW(w, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
                                     FILE_FLAG_BACKUP_SEMANTICS | (at == OMG_HERE ? 0 : FILE_FLAG_OPEN_REPARSE_POINT), NULL);
         free(w);
@@ -7657,12 +7436,7 @@ static Value omg_builtin_file_open(Value path, Value mode) {
  * or the reason why there is not all of it, and then no buffer. */
 static int omg_slurp_file(FILE *fp, char **out_buf, size_t *out_len) {
     size_t cap = 65536, len = 0;
-    /* What is left of the file and one more, so that the end shows without
-     * another block. */
-    int64_t left = omg_os_left(fp);
-    if (left >= 65536 && (uint64_t)left < SIZE_MAX) cap = (size_t)left + 1;
     char *buf = (char *)malloc(cap);
-    if (!buf && cap > 65536) { cap = 65536; buf = (char *)malloc(cap); }
     if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
     for (;;) {
         if (len == cap) {
@@ -7696,7 +7470,12 @@ static Value omg_builtin_file_read(Value h) {
     size_t len;
     int why = omg_slurp_file(e->fp, &buf, &len);
     if (why) omg_fail("FileError", why, "file_read");
-    return e->binary ? omg_bytes_take(buf, len, len + 1) : omg_str_take(buf, len);
+    if (e->binary) {
+        Value out = omg_bytes_from(buf, len);
+        free(buf);
+        return out;
+    }
+    return omg_str_take(buf, len);
 }
 
 /* file_read(h, max): at most max bytes from where the handle stands;
@@ -7713,9 +7492,7 @@ static Value omg_builtin_file_read2(Value h, Value maxbytes) {
         size_t step = want - len;
         if (step > 65536) step = 65536;
         if (len + step + 1 > cap) {
-            /* As much as is wanted, but not before it is there. */
-            cap = (len + step) * 2 < want ? (len + step) * 2 + 1 : want + 1;
-            if (len == 0) cap = step + 1;
+            cap = (len + step + 1) * 2;
             char *nb = (char *)realloc(buf, cap);
             if (!nb) { fprintf(stderr, "out of memory\n"); exit(1); }
             buf = nb;
@@ -7729,13 +7506,15 @@ static Value omg_builtin_file_read2(Value h, Value maxbytes) {
         if (got <= 0) break;        /* after an error the next call tells of it */
         len += (size_t)got;
     }
-    if (len + 1 < cap / 2 || !buf) {
-        cap = len + 1;
-        char *nb = (char *)realloc(buf, cap);
-        if (!nb) { fprintf(stderr, "out of memory\n"); exit(1); }
-        buf = nb;
+    if (e->binary) {
+        Value out = omg_bytes_from(buf, len);
+        free(buf);
+        return out;
     }
-    if (e->binary) return omg_bytes_take(buf, len, cap);
+    if (!buf) {
+        buf = (char *)malloc(1);
+        if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
+    }
     buf[len] = 0;
     return omg_str_take(buf, len);
 }
@@ -7813,7 +7592,7 @@ static Value omg_builtin_link_target(Value path) {
     int from;
     const char *full = omg_path_arg(path, &from, "link_target() expects a path string");
 #ifdef _WIN32
-    wchar_t *w = omg_os_wide_path(full);
+    wchar_t *w = omg_os_wide(full);
     HANDLE h = !w ? INVALID_HANDLE_VALUE
              : CreateFileW(w, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
                            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
@@ -7882,7 +7661,7 @@ static Value omg_builtin_make_link(Value target, Value path) {
     strcpy(whole + dir, to);
     DWORD flags = 2 | (omg_os_is_dir(OMG_HERE, whole) ? 1 : 0);   /* ..._ALLOW_UNPRIVILEGED_CREATE */
     free(whole);
-    wchar_t *wt = omg_os_wide(to), *w = omg_os_wide_path(full);
+    wchar_t *wt = omg_os_wide(to), *w = omg_os_wide(full);
     for (wchar_t *p = wt; p && *p; p++) if (*p == L'/') *p = L'\\';     /* a link knows only that */
     int ok = wt && w && CreateSymbolicLinkW(w, wt, flags);
     DWORD e = GetLastError();
@@ -7910,7 +7689,7 @@ static void omg_file_time(Value ms, const char *who, const char *expects) {
  * `follow` what a link leads to, but not in a folder. */
 static int omg_os_set_times(int at, const char *full, Value read, Value written, int follow) {
 #ifdef _WIN32
-    wchar_t *w = omg_os_wide_path(full);
+    wchar_t *w = omg_os_wide(full);
     HANDLE h = !w ? INVALID_HANDLE_VALUE
              : CreateFileW(w, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
                            OPEN_EXISTING,
@@ -7977,30 +7756,6 @@ static Value omg_builtin_file_set_times(Value path, Value read, Value written) {
     return omg_builtin_file_set_times4(path, read, written, omg_bool(1));
 }
 
-#ifdef _WIN32
-/* Is there a folder with this name? A link to one is none. */
-static int omg_real_dir(const char *path) {
-    DWORD a = omg_os_attrs(path);
-    return a != INVALID_FILE_ATTRIBUTES && (a & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == FILE_ATTRIBUTE_DIRECTORY;
-}
-
-/* Why nothing could be made at `path`. Some calls say no more than that
- * something is wrong when it is a place below a file: that is not there. */
-static DWORD omg_place_why(const char *path, DWORD why) {
-    size_t n = strlen(path);
-    if (why != ERROR_INVALID_PARAMETER) return why;
-    while (n > 0 && path[n - 1] != '/' && path[n - 1] != '\\') n--;
-    if (n < 2) return why;
-    char *folder = (char *)malloc(n);
-    if (!folder) return why;
-    memcpy(folder, path, n - 1);
-    folder[n - 1] = 0;
-    DWORD a = omg_os_attrs(folder);
-    free(folder);
-    return a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY) ? ERROR_PATH_NOT_FOUND : why;
-}
-#endif
-
 /* make_hard_link(old, new): one more name for a file, which is as much its
  * name as the first. For a link: for the link itself. */
 static Value omg_builtin_make_hard_link(Value old, Value path) {
@@ -8008,9 +7763,9 @@ static Value omg_builtin_make_hard_link(Value old, Value path) {
     const char *was = omg_path_arg(old, &from, "make_hard_link() expects (old: str, new: str)");
     const char *full = omg_path_arg(path, &at, "make_hard_link() expects (old: str, new: str)");
 #ifdef _WIN32
-    wchar_t *w = omg_os_wide_path(was), *wn = omg_os_wide_path(full);
+    wchar_t *w = omg_os_wide(was), *wn = omg_os_wide(full);
     int ok = w && wn && CreateHardLinkW(wn, w, NULL);
-    DWORD e = ok ? 0 : omg_place_why(full, GetLastError());
+    DWORD e = GetLastError();
     free(w);
     free(wn);
     if (!ok) { SetLastError(e); omg_path_panic("make_hard_link: cannot make", at, full); }
@@ -8048,7 +7803,7 @@ static Value omg_builtin_disk_space(Value path) {
     const char *full = omg_path_arg(path, &from, "disk_space() expects a path string");
     int64_t total, used, left, files = 0, files_left = 0, unit = 0;
 #ifdef _WIN32
-    wchar_t *w = omg_os_wide_path(full);
+    wchar_t *w = omg_os_wide(full);
     ULARGE_INTEGER mine, all, all_left;
     int ok = w != NULL;
     if (ok) {
@@ -8311,14 +8066,6 @@ static Value omg_builtin_file_truncate(Value h, Value size) {
     if (ok) {
         ok = SetEndOfFile(file);
         DWORD why = GetLastError();
-        if (!ok && why == ERROR_ACCESS_DENIED) {
-            /* A file that was opened to append has the right to do that and no
-             * other, so the same file is opened once more to write. */
-            HANDLE again = ReOpenFile(file, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
-            ok = again != INVALID_HANDLE_VALUE && SetFilePointerEx(again, end, NULL, FILE_BEGIN) && SetEndOfFile(again);
-            why = GetLastError();
-            if (again != INVALID_HANDLE_VALUE) CloseHandle(again);
-        }
         SetFilePointerEx(file, was, NULL, FILE_BEGIN);
         SetLastError(why);
     }
@@ -8394,7 +8141,7 @@ static Value omg_builtin_read_dir(Value path) {
     if (flen > 0 && full[flen - 1] != '/' && full[flen - 1] != '\\') pattern[flen++] = '\\';
     pattern[flen++] = '*';
     pattern[flen] = 0;
-    wchar_t *wpattern = omg_os_wide_path(pattern);
+    wchar_t *wpattern = omg_os_wide(pattern);
     free(pattern);
     WIN32_FIND_DATAW fd;
     HANDLE find = wpattern ? FindFirstFileW(wpattern, &fd) : INVALID_HANDLE_VALUE;
@@ -8465,24 +8212,15 @@ static Value omg_builtin_make_dir(Value path) {
 
 /* chmod(path, mode) — set a file's permission bits (0o755 is 493). The
  * native back end writes executables itself and has to mark them
- * runnable. Windows has one of these bits: may the file be written? A folder
- * that is read-only means something else there, so it stays as it is. */
+ * runnable. Windows has no such bits, so there it only checks that the
+ * file exists. */
 static Value omg_builtin_chmod(Value path, Value mode) {
     if (mode.tag != OMG_INT) omg_panic("TypeError", "chmod() expects (path, int)");
     int at;
     const char *full = omg_path_arg(path, &at, "chmod() expects (path, int)");
 #ifdef _WIN32
-    DWORD a = omg_os_attrs(full);
-    if (a == INVALID_FILE_ATTRIBUTES) {
+    if (!omg_os_exists(at, full)) {
         omg_panicf("FileError.NotFound", "cannot chmod '%s': no such file", full);
-    }
-    DWORD wanted = mode.v.i & 0200 ? a & ~(DWORD)FILE_ATTRIBUTE_READONLY : a | FILE_ATTRIBUTE_READONLY;
-    if (wanted != a && !(a & FILE_ATTRIBUTE_DIRECTORY)) {
-        wchar_t *w = omg_os_wide_path(full);
-        BOOL ok = w && SetFileAttributesW(w, wanted);
-        DWORD err = GetLastError();
-        free(w);
-        if (!ok) omg_fail_win("FileError", err, "cannot chmod '%s'", full);
     }
 #else
 #ifndef __linux__
@@ -8500,58 +8238,6 @@ static Value omg_builtin_chmod(Value path, Value mode) {
     return omg_bool(1);
 }
 
-#ifdef _WIN32
-/* Change a file through a handle that may delete it, whoever has it open and
- * also when it is read-only: Windows can do that from version 1809 of Windows 10
- * on, and on its own disks (NTFS). */
-static int omg_change_open(const wchar_t *w, int what, void *data, DWORD size) {
-    HANDLE h = CreateFileW(w, DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
-                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-    if (h == INVALID_HANDLE_VALUE) return 0;
-    BOOL ok = SetFileInformationByHandle(h, (FILE_INFO_BY_HANDLE_CLASS)what, data, size);
-    CloseHandle(h);
-    return ok != 0;
-}
-
-/* DeleteFileW, or RemoveDirectoryW for a folder and a link to one. A file that
- * is read-only goes too, as elsewhere. Returns 0 or the error. */
-static DWORD omg_delete(const wchar_t *w, int folder) {
-    if (folder ? RemoveDirectoryW(w) : DeleteFileW(w)) return 0;
-    DWORD err = GetLastError(), a = GetFileAttributesW(w);
-    if (err != ERROR_ACCESS_DENIED || a == INVALID_FILE_ATTRIBUTES ||
-        (a & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_DIRECTORY)) != FILE_ATTRIBUTE_READONLY) return err;
-    ULONG how = 19;                 /* delete it, also when open, also when read-only */
-    if (omg_change_open(w, 21 /* FileDispositionInfoEx */, &how, sizeof how)) return 0;
-    if (!SetFileAttributesW(w, a & ~(DWORD)FILE_ATTRIBUTE_READONLY)) return err;
-    if (DeleteFileW(w)) return 0;
-    SetFileAttributesW(w, a);
-    return err;
-}
-
-/* MoveFileExW, which replaces a file by a file. That is refused when somebody
- * has the old file open, or when it may not be written; elsewhere neither
- * matters. Returns 0 or the error. */
-static DWORD omg_move(const wchar_t *wold, const wchar_t *wnew) {
-    if (MoveFileExW(wold, wnew, MOVEFILE_REPLACE_EXISTING)) return 0;
-    DWORD err = GetLastError(), there = GetFileAttributesW(wnew);
-    if (err != ERROR_ACCESS_DENIED || there == INVALID_FILE_ATTRIBUTES || (there & FILE_ATTRIBUTE_DIRECTORY)) return err;
-    typedef struct { DWORD how; HANDLE folder; DWORD bytes; wchar_t name[1]; } Rename;     /* FILE_RENAME_INFO */
-    size_t n = wcslen(wnew) * sizeof(wchar_t), size = sizeof(Rename) + n;
-    Rename *r = (Rename *)calloc(1, size);
-    if (!r) return err;
-    r->how = 67;                    /* replace it, also when open, also when read-only */
-    r->bytes = (DWORD)n;
-    memcpy(r->name, wnew, n);
-    int done = omg_change_open(wold, 22 /* FileRenameInfoEx */, r, (DWORD)size);
-    free(r);
-    if (done) return 0;
-    if (!(there & FILE_ATTRIBUTE_READONLY) || !SetFileAttributesW(wnew, there & ~(DWORD)FILE_ATTRIBUTE_READONLY)) return err;
-    if (MoveFileExW(wold, wnew, MOVEFILE_REPLACE_EXISTING)) return 0;
-    SetFileAttributesW(wnew, there);
-    return err;
-}
-#endif
-
 /* file_remove(path) takes away a file or a link, whatever that leads
  * to, and remove_dir(path) a directory with nothing in it. */
 static Value omg_remove(Value path, int dir) {
@@ -8559,7 +8245,7 @@ static Value omg_remove(Value path, int dir) {
     const char *full = omg_path_arg(path, &at, dir ? "remove_dir() expects a path" : "file_remove() expects a path");
     if (!full[0]) omg_fail("FileError", ENOENT, "cannot remove");
 #ifdef _WIN32
-    wchar_t *w = omg_os_wide_path(full);
+    wchar_t *w = omg_os_wide(full);
     if (!w) {
         omg_panicf("FileError.NotFound", "cannot remove '%s': invalid path", full);
     }
@@ -8572,9 +8258,10 @@ static Value omg_remove(Value path, int dir) {
         free(w);
         omg_panicf("FileError.WrongKind", "cannot remove '%s': not a directory", full);
     }
-    DWORD err = omg_delete(w, dir || dir_link);
+    BOOL ok = dir || dir_link ? RemoveDirectoryW(w) : DeleteFileW(w);
+    DWORD err = ok ? 0 : GetLastError();
     free(w);
-    if (err) {
+    if (!ok) {
         /* For a folder it says no more than that access is denied. */
         if (err == ERROR_ACCESS_DENIED && !dir && omg_os_is_dir(at, full)) err = 336;
         omg_fail_win("FileError", err, "cannot remove '%s'", full);
@@ -8599,33 +8286,18 @@ static Value omg_builtin_file_rename(Value old_path, Value new_path) {
     const char *full_new = omg_path_arg(new_path, &new_at, "file_rename() expects (old_path, new_path)");
     if (!full_old[0] || !full_new[0]) omg_fail("FileError", ENOENT, "cannot rename");
 #ifdef _WIN32
-    wchar_t *wold = omg_os_wide_path(full_old);
-    wchar_t *wnew = omg_os_wide_path(full_new);
+    wchar_t *wold = omg_os_wide(full_old);
+    wchar_t *wnew = omg_os_wide(full_new);
     if (!wold || !wnew) {
         free(wold);
         free(wnew);
         omg_panicf("FileError.NotFound", "cannot rename '%s': invalid path", full_old);
     }
-    /* What has the new name already is replaced, as on other systems: a file by a
-     * file and an empty folder by a folder. Windows would also put a folder where
-     * a file is, and no folder where another is. */
-    int folder = omg_real_dir(full_old);
-    DWORD there = folder ? omg_os_attrs(full_new) : INVALID_FILE_ATTRIBUTES;
-    DWORD err = 0;
-    if (there != INVALID_FILE_ATTRIBUTES && !(there & FILE_ATTRIBUTE_DIRECTORY)) err = ERROR_DIRECTORY;
-    else if ((err = omg_move(wold, wnew)) != 0) err = omg_place_why(full_new, err);
-    if ((err == ERROR_ACCESS_DENIED || err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS) && omg_real_dir(full_new)) {
-        if (!folder) {
-            if (omg_os_attrs(full_old) != INVALID_FILE_ATTRIBUTES) err = 336;       /* ERROR_DIRECTORY_NOT_SUPPORTED */
-        } else if (!RemoveDirectoryW(wnew)) {
-            if (GetLastError() == ERROR_DIR_NOT_EMPTY) err = ERROR_DIR_NOT_EMPTY;
-        } else {
-            err = MoveFileExW(wold, wnew, MOVEFILE_REPLACE_EXISTING) ? 0 : GetLastError();
-        }
-    }
+    BOOL ok = MoveFileExW(wold, wnew, MOVEFILE_REPLACE_EXISTING);
+    DWORD err = ok ? 0 : GetLastError();
     free(wnew);
     free(wold);
-    if (err) {
+    if (!ok) {
         omg_fail_win("FileError", err, "cannot rename '%s'", full_old);
     }
 #else
@@ -9116,9 +8788,6 @@ static Value omg_unix_connect(const OmgUnixAddr *sa, const char *host) {
 #ifdef _WIN32
         /* It says "refused" when there is no such file. */
         if (!omg_win_there(sa->path)) why = ERROR_FILE_NOT_FOUND;
-#elif defined(__APPLE__)
-        /* That is a file that is no socket, which is refused elsewhere. */
-        if (why == ENOTSOCK) why = ECONNREFUSED;
 #endif
         omg_fail_sock("NetError", why, "tcp_connect: cannot connect to '%s'", host);
     }
@@ -10405,186 +10074,6 @@ static Value omg_builtin_random_bytes(Value n) {
     return out;
 }
 
-/* system_authorities(): the certificates that the system trusts for servers of
- * TLS, and those that it refuses, as {trusted, refused}. std/tls asks. The
- * libraries are loaded when somebody does, and their headers are not needed. */
-#ifdef _WIN32
-typedef struct { DWORD encoding; BYTE *data; DWORD size; void *info; void *store; } OmgWinCert;
-typedef struct { DWORD count; char **uses; } OmgWinUses;
-typedef const OmgWinCert *(WINAPI *OmgCertNext)(void *, const OmgWinCert *);
-typedef void *(WINAPI *OmgCertOpen)(const char *, DWORD, void *, DWORD, const void *);
-typedef BOOL (WINAPI *OmgCertClose)(void *, DWORD);
-typedef BOOL (WINAPI *OmgCertProperty)(const OmgWinCert *, DWORD, void *, DWORD *);
-typedef BOOL (WINAPI *OmgCertUsage)(const OmgWinCert *, DWORD, OmgWinUses *, DWORD *);
-
-/* Whether the certificate may be what servers of TLS are believed for, without
- * a condition. An error is a no. */
-static int omg_win_for_servers(HMODULE lib, const OmgWinCert *cert) {
-    OmgCertProperty property = (OmgCertProperty)(void *)GetProcAddress(lib, "CertGetCertificateContextProperty");
-    OmgCertUsage usage = (OmgCertUsage)(void *)GetProcAddress(lib, "CertGetEnhancedKeyUsage");
-    /* Microsoft believes in it only for certificates from before some day:
-     * CERT_DISALLOWED_FILETIME_PROP_ID and CERT_NOT_BEFORE_FILETIME_PROP_ID. */
-    DWORD size = 0;
-    if (property(cert, 104, NULL, &size)) return 0;
-    size = 0;
-    if (property(cert, 126, NULL, &size)) return 0;
-    /* What it may be used for, by itself and by what the administrator has set. */
-    size = 0;
-    if (!usage(cert, 0, NULL, &size)) return 0;
-    size += sizeof(OmgWinUses);
-    OmgWinUses *uses = (OmgWinUses *)calloc(1, size);
-    if (!uses) { fprintf(stderr, "out of memory\n"); exit(1); }
-    int yes = 0;
-    if (usage(cert, 0, uses, &size)) {
-        /* None is written down: for everything (CRYPT_E_NOT_FOUND) or for nothing (0). */
-        if (uses->count == 0) yes = GetLastError() == 0x80092004;
-        for (DWORD i = 0; i < uses->count; i++) {
-            if (strcmp(uses->uses[i], "1.3.6.1.5.5.7.3.1") == 0 || strcmp(uses->uses[i], "2.5.29.37.0") == 0) yes = 1;
-        }
-    }
-    free(uses);
-    return yes;
-}
-
-/* Put the certificates of one store into `list`. What the user sees in a store of
- * theirs has those of the computer, of its group policy and of the company in it. */
-static void omg_win_certificates(HMODULE lib, const wchar_t *name, OmgList *list, int for_servers) {
-    /* CERT_STORE_PROV_SYSTEM_W; the store of the user, to read. One of a user who has none yet
-     * shows those of the computer, so CERT_STORE_OPEN_EXISTING_FLAG would be wrong. */
-    OmgCertOpen open = (OmgCertOpen)(void *)GetProcAddress(lib, "CertOpenStore");
-    OmgCertNext next = (OmgCertNext)(void *)GetProcAddress(lib, "CertEnumCertificatesInStore");
-    OmgCertClose shut = (OmgCertClose)(void *)GetProcAddress(lib, "CertCloseStore");
-    void *store = open((const char *)10, 0, NULL, 0x10000 | 0x8000, name);
-    if (!store) omg_fail_win("SystemError", GetLastError(), "system_authorities");
-    const OmgWinCert *cert = NULL;
-    while ((cert = next(store, cert)) != NULL) {        /* which frees the one before */
-        if (!for_servers || omg_win_for_servers(lib, cert)) omg_list_push(list, omg_bytes_from(cert->data, cert->size));
-    }
-    shut(store, 0);
-}
-
-static void omg_authorities(OmgList *trusted, OmgList *refused) {
-    HMODULE lib = LoadLibraryExW(L"crypt32.dll", NULL, 0x800);        /* from the folder of the system */
-    if (!lib) omg_fail_win("SystemError", GetLastError(), "system_authorities");
-    omg_win_certificates(lib, L"ROOT", trusted, 1);
-    omg_win_certificates(lib, L"Disallowed", refused, 0);
-    FreeLibrary(lib);
-}
-#elif defined(__APPLE__)
-/* What the person and the administrator have set for certificates. A setting is a
- * dict of the system (CFDictionary). */
-typedef const void *OmgCF;
-#define OMG_CF(result, name, takes) ((result (*) takes)dlsym(RTLD_DEFAULT, #name))
-enum { OMG_CERT_SAYS_NOTHING, OMG_CERT_TRUSTED, OMG_CERT_REFUSED };
-
-static void omg_cf_release(OmgCF what) { if (what) OMG_CF(void, CFRelease, (OmgCF))(what); }
-static int omg_cf_equal(OmgCF a, OmgCF b) { return OMG_CF(unsigned char, CFEqual, (OmgCF, OmgCF))(a, b) != 0; }
-
-/* What a CFDictionary has for a key, or NULL. */
-static OmgCF omg_cf_field(OmgCF dict, const char *name) {
-    OmgCF key = OMG_CF(OmgCF, CFStringCreateWithCString, (OmgCF, const char *, uint32_t))(NULL, name, 0x08000100);     /* UTF-8 */
-    OmgCF value = OMG_CF(OmgCF, CFDictionaryGetValue, (OmgCF, OmgCF))(dict, key);
-    omg_cf_release(key);
-    return value;
-}
-
-static int omg_mac_setting_says(OmgCF setting, int own) {
-    /* For one program or one name of a server only: that is no answer for all. */
-    if (omg_cf_field(setting, "kSecTrustSettingsApplication")) return OMG_CERT_SAYS_NOTHING;
-    if (omg_cf_field(setting, "kSecTrustSettingsPolicyString")) return OMG_CERT_SAYS_NOTHING;
-    OmgCF policy = omg_cf_field(setting, "kSecTrustSettingsPolicy");
-    if (policy) {
-        OmgCF about = OMG_CF(OmgCF, SecPolicyCopyProperties, (OmgCF))(policy);
-        if (!about) return OMG_CERT_SAYS_NOTHING;
-        OmgCF oid = OMG_CF(OmgCF, CFDictionaryGetValue, (OmgCF, OmgCF))(about, *(OmgCF *)dlsym(RTLD_DEFAULT, "kSecPolicyOid"));
-        int same = oid && omg_cf_equal(oid, *(OmgCF *)dlsym(RTLD_DEFAULT, "kSecPolicyAppleSSL"));
-        omg_cf_release(about);
-        if (!same) return OMG_CERT_SAYS_NOTHING;
-    }
-    int32_t result = 1;                                 /* what it means when it is not there */
-    OmgCF number = omg_cf_field(setting, "kSecTrustSettingsResult");
-    if (number) {
-        result = 0;
-        OMG_CF(unsigned char, CFNumberGetValue, (OmgCF, long, void *))(number, 3, &result);      /* kCFNumberSInt32Type */
-    }
-    if (result == 3) return OMG_CERT_REFUSED;
-    if (result == 2 || (result == 1 && own)) return OMG_CERT_TRUSTED;      /* as a root; a root */
-    return OMG_CERT_SAYS_NOTHING;
-}
-
-/* Whether who signed the certificate has the same name as whom it is for. */
-static int omg_mac_signs_itself(OmgCF cert) {
-    OmgCF by = OMG_CF(OmgCF, SecCertificateCopyNormalizedIssuerSequence, (OmgCF))(cert);
-    OmgCF whom = OMG_CF(OmgCF, SecCertificateCopyNormalizedSubjectSequence, (OmgCF))(cert);
-    int same = by && whom && omg_cf_equal(by, whom);
-    omg_cf_release(by);
-    omg_cf_release(whom);
-    return same;
-}
-
-/* What the settings of a domain say about a certificate, for servers of TLS: the
- * first of them that says anything. */
-static int omg_mac_cert_says(OmgCF cert, int32_t domain) {
-    OmgCF settings = NULL;
-    int32_t r = OMG_CF(int32_t, SecTrustSettingsCopyTrustSettings, (OmgCF, int32_t, OmgCF *))(cert, domain, &settings);
-    if (r != 0 || !settings) return OMG_CERT_SAYS_NOTHING;
-    int own = omg_mac_signs_itself(cert);
-    long n = OMG_CF(long, CFArrayGetCount, (OmgCF))(settings);
-    /* No setting at all is "always trust this certificate". */
-    int says = n == 0 && own ? OMG_CERT_TRUSTED : OMG_CERT_SAYS_NOTHING;
-    for (long i = 0; i < n && says == OMG_CERT_SAYS_NOTHING; i++) {
-        says = omg_mac_setting_says(OMG_CF(OmgCF, CFArrayGetValueAtIndex, (OmgCF, long))(settings, i), own);
-    }
-    omg_cf_release(settings);
-    return says;
-}
-
-static void omg_authorities(OmgList *trusted, OmgList *refused) {
-    if (!dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_NOW | RTLD_GLOBAL)) {
-        omg_fail("SystemError", ENOENT, "system_authorities");
-    }
-    void *pool = OMG_CF(void *, objc_autoreleasePoolPush, (void))();
-    int32_t failed = 0;
-    for (int32_t domain = 0; domain < 2; domain++) {     /* of the person, then of the administrator */
-        OmgCF certs = NULL;
-        int32_t r = OMG_CF(int32_t, SecTrustSettingsCopyCertificates, (int32_t, OmgCF *))(domain, &certs);
-        if (r != 0 && r != -25263) failed = r;           /* errSecNoTrustSettings: nobody has set anything */
-        long n = r == 0 && certs ? OMG_CF(long, CFArrayGetCount, (OmgCF))(certs) : 0;
-        for (long i = 0; i < n; i++) {
-            OmgCF cert = OMG_CF(OmgCF, CFArrayGetValueAtIndex, (OmgCF, long))(certs, i);
-            int says = omg_mac_cert_says(cert, 0);
-            /* The person's word goes first, and has been counted. */
-            if (domain == 1) says = says != OMG_CERT_SAYS_NOTHING ? OMG_CERT_SAYS_NOTHING : omg_mac_cert_says(cert, 1);
-            if (says == OMG_CERT_SAYS_NOTHING) continue;
-            OmgCF data = OMG_CF(OmgCF, SecCertificateCopyData, (OmgCF))(cert);
-            if (!data) continue;
-            omg_list_push(says == OMG_CERT_TRUSTED ? trusted : refused,
-                          omg_bytes_from(OMG_CF(const void *, CFDataGetBytePtr, (OmgCF))(data), (size_t)OMG_CF(long, CFDataGetLength, (OmgCF))(data)));
-            omg_cf_release(data);
-        }
-        omg_cf_release(certs);
-    }
-    OMG_CF(void, objc_autoreleasePoolPop, (void *))(pool);
-    if (failed) omg_fail("SystemError", EIO, "system_authorities");
-}
-#else
-static void omg_authorities(OmgList *trusted, OmgList *refused) {
-    (void)trusted; (void)refused;
-    omg_panic("SystemError.Unsupported", "system_authorities: this system has its list in a file");
-}
-#endif
-
-static Value omg_builtin_system_authorities(void) {
-    Value trusted = omg_list_new(), refused = omg_list_new();
-    omg_authorities(trusted.v.l, refused.v.l);
-    Value d;
-    d.tag = OMG_DICT;
-    d.v.d = omg_dict_alloc();
-    omg_dict_set(d.v.d, "trusted", trusted);
-    omg_dict_set(d.v.d, "refused", refused);
-    return d;
-}
-
 /* audio_open / audio_write / audio_played / audio_pause / audio_close:
  * sound, like the window, comes from OMG's own runtime, which speaks
  * to the sound server itself. A program built through C has none. */
@@ -10650,24 +10139,23 @@ static Value omg_builtin_tcp_poll(Value reads, Value writes, Value timeout) {
     int64_t left = timeout.v.i;
     if (left > 2147483647) left = 2147483647;
 #ifdef _WIN32
-    WSAPOLLFD *fds = (WSAPOLLFD *)calloc((size_t)n + 1, sizeof(WSAPOLLFD));
-    if (!fds) { fprintf(stderr, "out of memory\n"); exit(1); }
+    /* select() with sets sized for this call: an fd_set is a count and
+     * an array, and Winsock reads as many entries as the count says. */
+    size_t set_bytes = sizeof(u_int) * 2 + sizeof(SOCKET) * (size_t)(n + 1);
+    fd_set *rs = (fd_set *)malloc(set_bytes), *ws = (fd_set *)malloc(set_bytes), *es = (fd_set *)malloc(set_bytes);
+    if (!rs || !ws || !es) { fprintf(stderr, "out of memory\n"); exit(1); }
     LONG seen = omg_interrupt_count;
     int others = 0, nap = 1;
-    for (int i = 0; i < n; i++) {
-        others += other[i];
-        fds[i].fd = other[i] ? INVALID_SOCKET : socks[i];   /* which it passes over */
-        fds[i].events = i < nr ? POLLRDNORM : POLLWRNORM;
-    }
+    for (int i = 0; i < n; i++) others += other[i];
     int64_t until = left > 0 ? omg_ticks() + left : 0;
     for (;;) {
-        /* Nothing wakes WSAPoll when the user presses Ctrl-C, so once
+        /* Nothing wakes select when the user presses Ctrl-C, so once
          * the program listens for that the wait goes in short steps. */
         int64_t step = left;
         if (omg_interrupt_armed && (step < 0 || step > 100)) step = 100;
         int got = 0, found = 0;
         if (others > 0) {
-            /* WSAPoll takes sockets only, and nothing tells when a pipe
+            /* select takes sockets only, and nothing tells when a pipe
              * has something to read, so the wait goes in short steps. */
             for (int i = 0; i < n; i++) {
                 if (!other[i]) continue;
@@ -10683,16 +10171,30 @@ static Value omg_builtin_tcp_poll(Value reads, Value writes, Value timeout) {
             if (nap < 10) nap++;
         }
         if (n == others) {
-            omg_nap((DWORD)(step < 0 ? 3600000 : step));
+            Sleep((DWORD)(step < 0 ? 3600000 : step));
         } else {
-            omg_short_ticks(step);
-            got = WSAPoll(fds, (ULONG)n, step < 0 ? -1 : (int)step);
+            rs->fd_count = 0; ws->fd_count = 0; es->fd_count = 0;
+            for (int i = 0; i < n; i++) {
+                if (other[i]) continue;
+                if (i < nr) rs->fd_array[rs->fd_count++] = socks[i];
+                else ws->fd_array[ws->fd_count++] = socks[i];
+                es->fd_array[es->fd_count++] = socks[i];
+            }
+            struct timeval tv;
+            tv.tv_sec = (long)(step / 1000);
+            tv.tv_usec = (long)((step % 1000) * 1000);
+            got = select(0, rs, ws, es, step < 0 ? NULL : &tv);
             if (got < 0) {
-                free(fds); free(socks); free(other); free(ready);
+                free(rs); free(ws); free(es); free(socks); free(other); free(ready);
                 omg_fail_sock("NetError", OMG_SOCK_ERROR(), "tcp_poll");
             }
             if (got > 0) {
-                for (int i = 0; i < n; i++) if (!other[i] && fds[i].revents) ready[i] = 1;
+                for (int i = 0; i < n; i++) {
+                    if (other[i]) continue;
+                    fd_set *set = i < nr ? rs : ws;
+                    for (u_int k = 0; k < set->fd_count; k++) if (set->fd_array[k] == socks[i]) ready[i] = 1;
+                    for (u_int k = 0; k < es->fd_count; k++) if (es->fd_array[k] == socks[i]) ready[i] = 1;
+                }
                 break;
             }
         }
@@ -10703,7 +10205,7 @@ static Value omg_builtin_tcp_poll(Value reads, Value writes, Value timeout) {
             if (left <= 0) break;
         }
     }
-    free(fds);
+    free(rs); free(ws); free(es);
 #else
     struct pollfd *fds = (struct pollfd *)calloc((size_t)n + 1, sizeof(struct pollfd));
     if (!fds) { fprintf(stderr, "out of memory\n"); exit(1); }
@@ -11153,7 +10655,6 @@ static Value omg_builtin_udp_recv(Value h, Value timeout) {
         one.fd = e->fd;
         one.events = POLLRDNORM;
         one.revents = 0;
-        omg_short_ticks(step);
         int got = WSAPoll(&one, 1, step < 0 ? -1 : (int)step);
         if (got != 0) {
             n = recvfrom(e->fd, (char *)buf, (int)most, 0, (struct sockaddr *)&from, &from_len);
@@ -12542,17 +12043,14 @@ static Value omg_builtin_ffi_open(Value path) {
     }
 #ifdef _WIN32
     wchar_t *w = omg_os_wide(path.v.s->data);
-    if (!w) omg_panic("SystemError", "ffi_open: invalid UTF-8 path");
+    if (!w) omg_panic("SystemError.NotFound", "ffi_open: invalid UTF-8 path");
     void *load[2] = {w, NULL};
     omg_on_first(omg_load, load);
     HMODULE h = (HMODULE)load[1];
     DWORD err = h ? 0 : GetLastError();
     free(w);
     if (!h) {
-        /* Not NotFound: a library that this one needs may be what is missing. */
-        char text[512];
-        omg_win_text(err, text, (int)sizeof(text));
-        omg_panicf("SystemError", "ffi_open: cannot load '%s': %s (os error %lu)", path.v.s->data, text, err);
+        omg_fail_win("SystemError", err, "ffi_open: cannot load '%s'", path.v.s->data);
     }
     return omg_int((int64_t)(uintptr_t)h);
 #else
@@ -13855,12 +13353,7 @@ static OmgCo *omg_co_task = NULL;       /* the task that runs */
  * upwards, and behind them the stack, which grows down. Free ones are kept; the first word
  * has the next. On Windows the stack is that of a fiber, which goes on with the next
  * coroutine when it has ended one. */
-#ifdef _WIN32
-/* Its procs take more of it, without -O twice as much. Only what is used is memory. */
-#define OMG_CO_STACK ((size_t)1 << 21)
-#else
 #define OMG_CO_STACK ((size_t)1 << 20)
-#endif
 #define OMG_CO_STACK_KEPT ((size_t)1 << 18)     /* at its end, for functions that do not look */
 #define OMG_CO_WARM ((size_t)1 << 15)
 static char *omg_stacks = NULL;
@@ -14450,7 +13943,6 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "signals_seen") == 0)      return omg_builtin_signals_seen();
         if (strcmp(n, "terminal_group") == 0)    return omg_builtin_terminal_group();
         if (strcmp(n, "user_ids") == 0)          return omg_builtin_user_ids();
-        if (strcmp(n, "system_authorities") == 0) return omg_builtin_system_authorities();
         if (strcmp(n, "stdin_readline") == 0)    return omg_builtin_stdin_readline();
         if (strcmp(n, "stdin_read") == 0)        return omg_builtin_stdin_read();
         if (strcmp(n, "stdin_read_bytes") == 0)  return omg_builtin_stdin_read_bytes();

@@ -3674,14 +3674,10 @@ static OmgDict *omg_dict_in(OmgDict *d, const char *key) {
     return i >= 0 && d->entries[i].val.tag == OMG_DICT ? d->entries[i].val.v.d : NULL;
 }
 
-/* Is `up` the class c, or one below it? */
+/* Is `up` the class c, or one below it? The class itself counts, not a copy of it. */
 static int omg_is_below(OmgDict *up, OmgDict *c) {
-    int id = omg_dict_find_n(c, "__id__", 6);
     for (int steps = 0; up && steps < 100000; up = omg_dict_in(up, "__parent__"), steps++) {
         if (up == c) return 1;
-        int its = omg_dict_find_n(up, "__id__", 6);
-        if (id >= 0 && its >= 0 && c->entries[id].val.tag == OMG_INT && up->entries[its].val.tag == OMG_INT
-            && c->entries[id].val.v.i == up->entries[its].val.v.i) return 1;
     }
     return 0;
 }
@@ -3795,6 +3791,12 @@ OMG_NOINLINE static void omg_types_store(OmgDict *d, const char *key, size_t kle
     }
     int is_types = klen == 9 && memcmp(key, "__types__", 9) == 0;
     int is_own = klen == 16 && memcmp(key, "__static_types__", 16) == 0;
+    if (omg_types_later) {
+        /* What is made from bytes can have the same name twice: the first one goes, and its types with it. */
+        d->types &= ~(is_class ? OMG_TYPED : is_types ? OMG_GIVES_TYPES : is_own ? OMG_OWN_TYPED : 0);
+        d->tests = d->types & OMG_TYPED ? omg_dict_in(omg_dict_in(d, "__class__"), "__types__")
+                 : d->types & OMG_OWN_TYPED ? omg_dict_in(d, "__static_types__") : NULL;
+    }
     if ((is_types && d->types & OMG_GIVES_TYPES) || (is_own && d->types & OMG_OWN_TYPED)) omg_types_stay();
     if (v.tag != OMG_DICT) return;
     if (is_class && v.v.d->types & OMG_GIVES_TYPES) {

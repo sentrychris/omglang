@@ -2,7 +2,7 @@
 
 Prints texts, pictures and documents, and shows the printers and what waits for them.
 
-"Print..." is in the menu File of the [text editor](edit.md), of [Pictures](pictures.md)
+"Print..." is in the menu File of the [text editor](edit.md), of the [word processor](writer.md), of [Pictures](pictures.md)
 and of [Documents](documents.md), and `Ctrl+P` opens it too. The window shows each page as it will come out of the printer.
 
 - "Printer": where to. "Save as PDF" writes a file instead, which any computer

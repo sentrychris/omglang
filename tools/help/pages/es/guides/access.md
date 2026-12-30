@@ -1,4 +1,4 @@
-<!-- Translated from English page 0f64cedc. -->
+<!-- Translated from English page ea59f828. -->
 
 # Ver, oír y manejar
 
@@ -45,6 +45,12 @@ pregunte su nombre.
 - `Ctrl+Shift+H`: una lista de los títulos; `Enter` va a uno
 - `F7`: un cursor en la página, que las flechas mueven por el texto
 - `H`, `Shift+H`, `1` a `6`: con el cursor, al título siguiente, al anterior, al siguiente de ese nivel
+
+### Cartas en papel
+
+Con un escáner, el ordenador le lee una carta. Abra [Escanear](../programs/scan.md), escanee la
+página y vaya a ella con `Tab`: el lector de pantalla dice lo que hay escrito. Hace lo mismo con
+los archivos PDF que solo son imágenes, en [Documentos](../programs/documents.md).
 
 ## Sin ratón
 

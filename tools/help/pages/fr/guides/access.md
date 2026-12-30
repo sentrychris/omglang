@@ -1,4 +1,4 @@
-<!-- Translated from English page 0f64cedc. -->
+<!-- Translated from English page ea59f828. -->
 
 # Voir, entendre et manipuler
 
@@ -48,6 +48,13 @@ OMG OS demande votre nom.
 - `F7`: un curseur dans la page, que les flèches déplacent dans le texte
 - `H`, `Shift+H`, `1` à `6` : avec le curseur, au titre suivant, au précédent, au suivant de ce
   niveau
+
+### Lettres sur papier
+
+Avec un scanner, l’ordinateur vous lit une lettre. Ouvrez [Numériser](../programs/scan.md),
+numérisez la page et allez-y avec `Tab` : le lecteur d’écran dit ce qui y est écrit. Il fait de
+même avec les fichiers PDF qui ne sont que des images, dans
+[Documents](../programs/documents.md).
 
 ## Sans souris
 

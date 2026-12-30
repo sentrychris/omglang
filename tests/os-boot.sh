@@ -334,13 +334,13 @@ assert_contains "and with files in memory on it" "11 files" "$osb_build"
 
 # With those that have to print the same several times: see osb_same.
 osb_add=()
-for osb_p in uthreads uepoll ufine ucpu ushares ulocks urest unames ufds ufifo uholes unotify ulimits userve uasync uclock ucopy uareas utrace useccomp uhunger uvdso uipc uatonce upinned uowntime udumps uused upids ufull useals usplice umore ulog utty ulend; do
+for osb_p in uthreads uepoll ufine ucpu ushares ulocks urest unames ufds ufifo uholes unotify ulimits userve uasync uclock ucopy uareas utrace useccomp uhunger uvdso uipc uatonce upinned uowntime udumps uused upids ufull useals usplice umore ulog utty ulend uattrs uatimes uhandles upath uopen2 urseq utmpfs ulandlock; do
     { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/fixtures/os/$osb_p.omg"; } > "$OSB_W/$osb_p.omg"
     "$OMG_NATIVE" --build --raw "$OSB_W/$osb_p.omg" "$OSB_W/$osb_p" >/dev/null 2>&1
     osb_add+=(--add "$OSB_W/$osb_p=bin/$osb_p")
 done
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/same" 2>&1)
-assert_contains "and with threads, and calls that programs seldom make" "46 files" "$osb_build"
+assert_contains "and with threads, and calls that programs seldom make" "54 files" "$osb_build"
 
 # With one that looks after hardware, for that of osb_part_acpi, and one that leaves
 # something behind for the firmware, for osb_part_uefi.
@@ -3093,6 +3093,14 @@ osb_last() {
         ulog) echo "log done" ;;
         utty) echo "tty done" ;;
         ulend*) echo "lending done" ;;
+        uattrs*) echo "attributes done" ;;
+        uatimes*) echo "times done" ;;
+        uhandles*) echo "handles done" ;;
+        upath*) echo "names done" ;;
+        uopen2*) echo "ways done" ;;
+        utmpfs*) echo "mounts done" ;;
+        urseq*) echo "pieces done" ;;
+        ulandlock*) echo "rules done" ;;
         *) echo "the end" ;;
     esac
 }
@@ -3209,8 +3217,28 @@ wait
 (osb_same lend_one ulend 1 -cpu max) &
 (osb_same lend_four ulend 2 -M q35 -smp 4) &
 (osb_same lend_storm "ulend storm 1 60" 4 -cpu max -smp 2) &
+(osb_same attrs_one uattrs 2) &
+(osb_same attrs_shm "uattrs /dev/shm" 2 -cpu max -smp 2) &
+(osb_same atimes_one uatimes 2 -cpu max) &
+(osb_same atimes_shm "uatimes /dev/shm" 2 -smp 2) &
 wait
-local osb_p
+# Each in a directory that it makes, on the disk and in memory.
+(osb_same handles_disk "uhandles /d" 2) &
+(osb_same handles_shm "uhandles /dev/shm" 2 -smp 2) &
+(osb_same path_disk "upath /d" 2 -cpu max -smp 2) &
+(osb_same path_shm "upath /dev/shm" 2) &
+wait
+(osb_same open2_disk "uopen2 /d" 2 -cpu max) &
+(osb_same open2_shm "uopen2 /dev/shm" 2 -smp 2) &
+(osb_same tmpfs_one "utmpfs /d" 2 -smp 2) &
+(osb_same tmpfs_others "utmpfs /d /bin/upath" 1) &
+wait
+(osb_same rseq_one urseq 1) &
+(osb_same rseq_four urseq 3 -M q35 -cpu max -smp 4) &
+(osb_same landlock_disk "ulandlock /d" 2 -cpu max -smp 4) &
+(osb_same landlock_shm "ulandlock /dev/shm" 2 -M q35) &
+wait
+local osb_p osb_n
 for osb_p in uepoll ufine ucpu ulocks urest unames ufds ufifo uholes unotify ulimits userve uasync ucopy uareas utrace useccomp uipc uowntime uused ufull useals usplice umore utty; do
     (cd "$OSB_W" && timeout 20 "./$osb_p" > "$osb_p.linux" 2>&1)
 done
@@ -3231,6 +3259,29 @@ osb_log="$OSB_W/lend_storm.log"
 assert_eq "programs that are killed while they have locks that lend, or wait for one, 4 times" \
     "4 mistakes = 0" "$(osb_shown "ulend storm 1 60" | grep -v "^lending done" | sort | uniq -c | sed 's/^ *//')"
 assert_eq "no fault was the kernel's: lend_storm" "" "$(grep '^\[PANIC\]\|^\[FAULT\]' "$osb_log")"
+cp tests/fixtures/os/uattrs.expected "$OSB_W/uattrs.linux"
+osb_as_linux uattrs attrs_one:2
+cp tests/fixtures/os/uatimes.expected "$OSB_W/uatimes.linux"
+osb_as_linux uatimes atimes_one:2
+for osb_p in attrs atimes; do
+    osb_log="$OSB_W/${osb_p}_shm.log"
+    assert_eq "$osb_p of files in memory, 2 times" "$(cat "tests/fixtures/os/u$osb_p.expected"{,})" "$(osb_shown "u$osb_p /dev/shm")"
+    assert_eq "no fault was the kernel's: ${osb_p}_shm" "" "$(grep '^\[PANIC\]\|^\[FAULT\]' "$osb_log")"
+done
+for osb_p in handles path open2 landlock; do
+    for osb_n in disk:/d shm:/dev/shm; do
+        osb_log="$OSB_W/${osb_p}_${osb_n%:*}.log"
+        assert_eq "the same as on Linux: u$osb_p ${osb_n#*:}, 2 times" "$(cat "tests/fixtures/os/u$osb_p.expected"{,})" "$(osb_shown "u$osb_p ${osb_n#*:}")"
+        assert_eq "no fault was the kernel's: u$osb_p ${osb_n#*:}" "" "$(grep '^\[PANIC\]\|^\[FAULT\]' "$osb_log")"
+    done
+done
+osb_log="$OSB_W/tmpfs_one.log"
+assert_eq "directories in memory as on Linux: utmpfs /d, 2 times" "$(cat tests/fixtures/os/utmpfs.expected{,})" "$(osb_shown "utmpfs /d")"
+assert_eq "no fault was the kernel's: utmpfs /d" "" "$(grep '^\[PANIC\]\|^\[FAULT\]' "$osb_log")"
+osb_log="$OSB_W/tmpfs_others.log"
+assert_eq "and in such a directory all of upath" "$(cat tests/fixtures/os/upath.expected; printf 'it = 0\nout = 0\nmounts done\n')" "$(osb_shown "utmpfs /d /bin/upath")"
+cp tests/fixtures/os/urseq.expected "$OSB_W/urseq.linux"
+osb_as_linux urseq rseq_one:1 rseq_four:3
 osb_as_linux uowntime owntime_one:2 owntime_two:2
 osb_as_linux ufull full_two:2 full_four:2
 # nor this one, which uses up all of the memory.
@@ -4808,7 +4859,7 @@ done
 "$OMG_NATIVE" --build tests/foreign/ext4_test.omg "$osb_d/ext" >/dev/null 2>&1
 osb_add=(--add "$osb_d/mount=bin/umount")
 for osb_p in ufuse ufwrite mount omg-mount uforeign calls; do osb_add+=(--add "$osb_d/$osb_p=bin/$osb_p"); done
-for osb_p in ext4 inline ext2 crash clusters ntfs asleep btrfs xfs-crash; do
+for osb_p in ext4 inline ext2 crash clusters ntfs asleep btrfs xfs-crash apfs hfs-crash; do
     gzip -dc "tests/foreign/disks/$osb_p.img.gz" > "$osb_d/$osb_p.img"
     # Users and groups have 16 bits here. Who does not fit in there is nobody.
     sed 's/:70000 /:65534 /' "tests/foreign/disks/$osb_p.txt" > "$osb_d/$osb_p.txt"
@@ -4836,7 +4887,7 @@ osb_add+=(--add "$osb_d/key.BEK=want/key" --add tests/foreign/disks/exfat.txt=wa
 gzip -dc tests/foreign/disks/btrfs-raid5.pack.gz > "$osb_d/raid.pack"
 "$osb_d/raid" unpack "$osb_d/raid.pack" "$osb_d"
 osb_build=$("$OSB_W/build_os" --size 40 "${osb_add[@]}" "$osb_d/os" 2>&1)
-assert_contains "an image with programs for that" "29 files" "$osb_build"
+assert_contains "an image with programs for that" "31 files" "$osb_build"
 cp "$osb_d/ntfs.img" "$osb_d/changed.img"
 cp "$osb_d/ext4.img" "$osb_d/changed4.img"
 
@@ -4867,7 +4918,9 @@ osb_start foreign "$osb_d/os.img" -M q35 -smp 2 -nic none -fw_cfg "name=opt/omgo
     -drive "if=none,id=d17,format=raw,snapshot=on,file=$osb_d/1.img" -device virtio-blk-pci,drive=d17 \
     -drive "if=none,id=d18,format=raw,snapshot=on,file=$osb_d/2.img" -device virtio-blk-pci,drive=d18 \
     -drive "if=none,id=d19,format=raw,snapshot=on,file=$osb_d/3.img" -device virtio-blk-pci,drive=d19 \
-    -drive "if=none,id=d20,format=raw,snapshot=on,file=$osb_d/4.img" -device usb-storage,id=st4,drive=d20,bus=usb.0
+    -drive "if=none,id=d20,format=raw,snapshot=on,file=$osb_d/4.img" -device usb-storage,id=st4,drive=d20,bus=usb.0 \
+    -drive "if=none,id=d21,format=raw,snapshot=on,file=$osb_d/apfs.img" -device virtio-blk-pci,drive=d21 \
+    -drive "if=none,id=d22,format=raw,snapshot=on,file=$osb_d/hfs-crash.img" -device virtio-blk-pci,drive=d22
 osb_wait '^\[OMG-OS\] Console ready'
 
 # osb_printed <command> <last line>: run it, and show what it has printed on the terminal
@@ -4903,6 +4956,9 @@ assert_eq "nor does a stick get disks of the computer" "omg-mount: not supported
     "$(osb_printed "omg-mount /dev/$osb_last /mnt" "omg-mount: ")"
 assert_eq "one with XFS, after a crash" "xfs: all $(wc -l < tests/foreign/disks/xfs-crash.txt) are the same
 mounts done, 0 left" "$(osb_printed "uforeign mounts /mnt vdg-xfs" "mounts done")"
+assert_eq "two of a Mac, the older one after a crash" "apfs: all $(wc -l < tests/foreign/disks/apfs.txt) are the same
+hfs: all $(wc -l < tests/foreign/disks/hfs-crash.txt) are the same
+mounts done, 0 left" "$(osb_printed "uforeign mounts /mnt vdl-apfs vdm-hfs" "mounts done")"
 
 assert_eq "without saying where, they are in /media, each of them once" "$(cat tests/fixtures/os/uforeign.media)" \
     "$(osb_printed "uforeign media vda vdb" "media done" | grep -v PLAIN)"

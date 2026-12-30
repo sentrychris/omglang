@@ -1,0 +1,607 @@
+;;;omg
+
+# tools/ocr/read.omg
+#
+# Reads what is written in a picture: a scan, a fax or a photo of a page.
+#
+#     import "tools/ocr/read.omg" as reading
+#
+#     alloc found := reading.page(im, reading.usual())     # a picture of tools/draw/image.omg
+#     alloc found := reading.file(b, reading.usual())      # or the bytes of a file
+#     emit reading.text(found)
+#
+# `found` is made of plain values, so that it can be sent to another process:
+#
+#     w, h          of the picture
+#     turn          by how many degrees it has to be turned to the right to stand upright: 0, 90, 180 or 270
+#     language      "de", or "" when it is none of those that are known, and `model`, what it was read with
+#     sure          0 to 1, how sure the network is of the letters
+#     blocks        paragraphs in the order in which they are read, each a list of lines:
+#         text      in the order in which it is spoken
+#         x, y      where the line begins in the picture, on the edge that letters stand on
+#         ux, uy    in which direction it goes on, one dot long
+#         up, down  how far its letters reach above and below that edge
+#         letters   [text, from, to] for each letter of `text`, `from` and `to` in dots along the line
+#         joined    true when it belongs to the line before it, only far away from it, as in a table
+#
+# The work is done by as many processors as there are (std/workers.omg). A picture is not to be
+# trusted, but nothing in here is run or opened because of it.
+
+import "std/list" as list
+import "std/workers" as workers
+import "../draw/image.omg" as image
+import "../draw/jpeg.omg" as jpeg
+import "../lib/shared.omg" as shared
+import "ink.omg" as ink
+import "layout.omg" as layout
+import "strip.omg" as strip
+import "model.omg" as model
+import "net.omg" as net
+import "decode.omg" as decode
+import "direction.omg" as direction
+import "languages.omg" as languages
+
+# Around a line, in heights of its letters.
+alloc ROOM := 0.2
+# How many lines are read to find out what kind of page it is.
+alloc FEW := 7
+# From here on a page is taken to be read the right way. Letters that a network has never seen,
+# or sees upside down, are far below it.
+alloc GOOD := -0.12
+# Latin letters that look like theirs. A word of nothing else says nothing about its script.
+alloc TWINS := {Cyrillic: "ABCEHKMOPTXYaceopxy", Greek: "ABEHIKMNOPTXYZov"}
+# The scripts whose networks have never seen Latin letters.
+alloc WITHOUT := ["Cyrillic", "Greek", "Arabic", "Hebrew", "Devanagari", "Hangul"]
+
+# language  "de", or "" to find it out
+# likely    those that the user reads, the first is the most likely. They only matter when a page
+#           has too few words to tell
+# turn      may the page lie on its side or upside down?
+# workers   how many processors, 0 for all
+# models    the folder with the networks, "" to look for it
+proc usual() { return {language: "", likely: [], turn: true, workers: 0, models: ""} }
+
+# --- the networks ------------------------------------------------------------------------------
+
+# Where they are, "" if they are nowhere.
+proc folder() {
+    for dir in shared.folders("ocr", "tools/ocr/models", "omg/ocr") {
+        if file_exists(dir + "/Latin.traineddata") { return dir }
+    }
+    return ""
+}
+
+# Can this language be read here?
+proc is_there(code) {
+    alloc l := languages.of(code)
+    return l != none and file_exists(folder() + "/" + l.model + ".traineddata")
+}
+
+alloc _models := {}
+
+proc _model(dir, name) {
+    alloc key := dir + "/" + name
+    if not has_key(_models, key) {
+        alloc f := file_open(key + ".traineddata", "rb")
+        alloc b := none
+        try { b := file_read(f) } finally { file_close(f) }
+        alloc m := model.read(b, name)
+        _models[key] := [m, decode.tree(m)]
+    }
+    return _models[key]
+}
+
+# --- a page and its lines ------------------------------------------------------------------------
+
+class _Page {
+    # `pieces`: none to look for them.
+    proc init(gray, turn, back, pieces) {
+        self.gray := gray
+        self.turn := turn
+        self.pieces := pieces ?? ink.pieces(gray)
+        self.plan := layout.find(gray, self.pieces, back)
+        self.parts := []               # [line, [from, to], is it the first of its line?, of its block?]
+        for b in self.plan.blocks {
+            for i, l in b.lines { for k, q in l.parts { append(self.parts, [l, q, k == 0, k == 0 and i == 0]) } }
+        }
+    }
+
+    # Parts that say much for little work: about `letters` letters long, and out of the paragraphs that look
+    # most like some: many lines of one size. In a photo there are "lines" too, but of all sizes.
+    proc sample(many, letters) {
+        alloc worth := []              # of each part, that of its block
+        for b in self.plan.blocks {
+            alloc sizes := list.sort([l.size for l in b.lines])
+            alloc usual := sizes[length(sizes) // 2]
+            alloc fit := 0
+            for l in b.lines { if abs(l.size - usual) * 6 <= usual and l.right - l.left > usual * 8 { fit += 1 } }
+            alloc v := fit < 3 ? fit * 20 : fit * fit * 100 // length(b.lines)
+            for l in b.lines { for q in l.parts { append(worth, v) } }
+        }
+        alloc best := layout.order([-v for v in worth])
+        alloc those := []
+        for i in best {
+            if length(those) >= many * 4 or length(those) >= many and worth[i] * 5 < worth[best[0]] { break }
+            append(those, self.parts[i])
+        }
+        # Long ones take time, but short ones, such as "1.", say nothing.
+        alloc order := layout.order([wide < letters ? (letters - wide) * 3 : wide - letters for wide in [int((p[1][1] - p[1][0]) / (p[0].size + 1)) for p in those]])
+        return [those[i] for i in order[0:many]]
+    }
+}
+
+# What is called before each line, also in the copies of this program that share the work. It may end them.
+alloc _first_of_all := [none]
+proc before_each_line(call) {
+    _first_of_all[0] := call
+    return none
+}
+
+# Reads one part: [letters from left to right as [text, step, sure], the strip, how sure].
+proc _read(page, part, known) {
+    if _first_of_all[0] != none { _first_of_all[0]() }
+    alloc [m, root] := known
+    # The one for Japanese takes い for "!" and "\\" when a line fills its strip.
+    alloc room := (m.name == "jpn" ? ROOM + 0.07 : ROOM) * part[0].size
+    alloc cut := strip.cut(page.gray, page.plan, part[0], part[1], m.height, room)
+    return [decode.read(m, root, net.run(m, cut.dots, cut.width)), cut]
+}
+
+# What a network makes of some parts: [how sure it is as a logarithm, the text]. Only the better half
+# of the parts counts for that, as the others may be stains, signatures or pictures.
+proc _try(page, parts, dir, name) {
+    alloc known := _model(dir, name)
+    alloc sure := []
+    alloc text := ""
+    for part in parts {
+        alloc sum := 0.0
+        alloc many := 0
+        for l in _read(page, part, known)[0] {
+            text += l[0]
+            if l[0] == " " { continue }
+            sum += log(l[2])
+            many += 1
+        }
+        text += "\n"
+        append(sure, [many < 3 ? -9.0 : sum / many, many < 3 ? 3 : many])
+    }
+    # The better half, long lines before short ones: photos are full of things that are no lines, and none
+    # of those is read without trouble for sixty letters.
+    alloc half := (length(sure) + 1) // 2
+    alloc all := 0.0
+    alloc letters := 0
+    for i in layout.order([int(-s[0] * 10000) for s in sure])[:half] {
+        all += sure[i][0] * sure[i][1]
+        letters += sure[i][1]
+    }
+    return [letters == 0 ? -9.0 : all / letters, text]
+}
+
+proc _crew(how) { return how.workers > 0 ? {workers: how.workers} : {} }
+
+# The script of a page that stands like this: [name, how sure, the text of the sample], or none.
+# Gives [script, how sure, what was read], or none. `only`: the script that the page is known to be in, or "".
+proc _script(page, dir, how, only) {
+    alloc parts := page.sample(FEW, 20)
+    if length(parts) == 0 { return none }
+    alloc names := [name for name, first in languages.FIRST if (only == "" or name == only) and file_exists(dir + "/" + first + ".traineddata")]
+    # First what is likely. When one of these is sure of what it reads, it is that: no network is sure of
+    # letters that it has never seen.
+    alloc likely := ["Latin"] + [languages.of(code).script for code in how.likely if languages.of(code) != none]
+    alloc best := none
+    for some in [[name for name in names if name in likely], [name for name in names if not (name in likely)]] {
+        if best != none and best[1] > GOOD / 2 { break }
+        alloc said := workers.map_with(proc (name) { return _try(page, parts, dir, languages.FIRST[name]) }, some, _crew(how))
+        for i, name in some {
+            # The networks for China and Japan also know the letters of others. What they read has to
+            # be in their own.
+            if languages.share(said[i][1], name) < 0.3 { continue }
+            alloc v := said[i][0]
+            if name == "Japanese" and not languages.has_kana(said[i][1]) { v -= 0.1 }
+            if best == none or v > best[1] { best := [name, v, said[i][1]] }
+        }
+    }
+    return best
+}
+
+# Which of the two kinds of Chinese it is. Either network reads the letters of the other as its own.
+proc _chinese(page, dir, how) {
+    alloc parts := page.sample(FEW, 30)
+    alloc two := [l for l in languages.ALL if l.script == "Han" and file_exists(dir + "/" + l.model + ".traineddata")]
+    alloc said := workers.map_with(proc (l) { return _try(page, parts, dir, l.model)[0] }, two, _crew(how))
+    return two[length(two) > 1 and said[1] > said[0] ? 1 : 0]
+}
+
+# With what a page is read at first when only its script is known.
+proc _first(script, dir, how) {
+    for code in how.likely {
+        alloc l := languages.of(code)
+        if l != none and l.script == script and file_exists(dir + "/" + l.model + ".traineddata") { return l }
+    }
+    for l in languages.ALL { if l.script == script { return l } }
+    return none
+}
+
+# The language of a page that was read with the network for `first`.
+proc _language(page, first, blocks, dir, how) {
+    alloc text := ""
+    for block in blocks { for line in block { text += line.text + "\n" } }
+    alloc said := languages.guesses(text, first.script)
+    # Too little to tell.
+    if languages.is_short(text) or length(said) > 0 and said[0][0] == first and said[0][1] >= 0.05 { return first }
+    alloc could := [languages.of(first.script), first]
+    if length(said) == 0 or said[0][1] < 0.08 {
+        # Hardly a word that is frequent anywhere: the first network does not know the letters. That is how
+        # Vietnamese looks when it was read as English. All of them have to try.
+        could += [l for l in languages.ALL if l.script == first.script and l != first]
+    }
+    for g in said {
+        if length(could) < 5 and g[1] >= 0.03 and g[1] * 2.0 > said[0][1] and g[0] != first { append(could, g[0]) }
+    }
+    could := [l for l in could if file_exists(dir + "/" + l.model + ".traineddata")]
+    # Which network has the least trouble with the page. The one for all of the script is for
+    # languages that are not in the list.
+    alloc parts := page.sample(FEW * 2, 30)
+    alloc sure := workers.map_with(proc (l) { return _try(page, parts, dir, l.model)[0] }, could, _crew(how))
+    alloc best := first
+    alloc most := -100.0
+    for i, l in could {
+        alloc v := sure[i]
+        if l.code == "" { v -= 0.015 }
+        for g in said { if g[0] == l { v += 0.05 * g[1] } }
+        if v > most {
+            most := v
+            best := l
+        }
+    }
+    return best
+}
+
+# --- all of it --------------------------------------------------------------------------------
+
+proc page(im, how) { return gray_page(ink.gray(im), how) }
+
+# A picture as it is in a file, not turned by what the camera says. From about 800 dots to an inch on
+# a page of JPEG is too large to be unpacked, but an eighth of that is still enough.
+proc file(b, how) {
+    alloc im := image.decode(b)
+    if im != false { return page(im, how) }
+    if length(b) > 3 and b[0] == 0xFF and b[1] == 0xD8 { im := jpeg.eighth(b, 1 << 32) }
+    if im == false { raise("ValueError", "this is no picture that can be read") }
+    alloc found := page(im, how)
+    for block in found.blocks {
+        for l in block {
+            for key in ["x", "y", "up", "down"] { l[key] := l[key] * 8 }
+            l.letters := [[text, from * 8, to * 8] for [text, from, to] in l.letters]
+        }
+    }
+    found.w := found.w * 8
+    found.h := found.h * 8
+    return found
+}
+
+proc gray_page(gray, how) {
+    alloc dir := how.models != "" ? how.models : folder()
+    if dir == "" or not file_exists(dir + "/Latin.traineddata") { raise("ValueError", "the files for reading pages are missing") }
+    alloc w := gray.w
+    alloc h := gray.h
+    gray := ink.even(gray)
+    alloc language := how.language == "" ? none : languages.of(how.language)
+    if how.language != "" and language == none { raise("ValueError", f"pages in \"{how.language}\" cannot be read") }
+    alloc page := none
+    alloc open := false                # was the language only guessed?
+    if language == none {
+        alloc best := none
+        [page, best] := _standing(gray, false, how, proc (page, before) {
+            # When it could be read already, and is only looked at once more, it has not changed its script.
+            alloc found := _script(page, dir, how, before != none and before[0] > GOOD ? before[1] : "")
+            return found == none ? none : [found[1], found[0]]
+        })
+        alloc script := best == none ? "Latin" : best[1]
+        language := script == "Han" ? _chinese(page, dir, how) : _first(script, dir, how)
+        open := script == "Latin" or script == "Cyrillic"
+        # Which column comes first is another matter then.
+        if languages.is_right(language) { page := _Page(page.gray, page.turn, true, page.pieces) }
+    } else {
+        page := _standing(gray, languages.is_right(language), how, proc (page, before) { return _try(page, page.sample(FEW, 20), dir, language.model) })[0]
+    }
+    alloc [blocks, sure] := _all(page, language, dir, how)
+    if how.language == "" and language.script in WITHOUT {
+        # When most of it turned out to be foreign words, it was the wrong script.
+        if languages.share(text({blocks: blocks}), "Latin") > 0.5 {
+            language := _first("Latin", dir, how)
+            [blocks, sure] := _all(page, language, dir, how)
+            open := true
+        }
+    }
+    if open {
+        alloc other := _language(page, language, blocks, dir, how)
+        if other != language {
+            language := other
+            [blocks, sure] := _all(page, language, dir, how)
+        }
+    }
+    return {w: w, h: h, turn: page.turn, language: language.code, model: language.model, sure: sure, blocks: blocks}
+}
+
+# The page as it can be read best: turned if it lies on its side, and with the pieces of broken letters
+# joined. `read` reads some of a page and returns [how sure, ...] or none. Returns the page and that.
+proc _standing(gray, back, how, read) {
+    alloc page := _Page(gray, 0, back, none)
+    alloc best := read(page, none)
+    if length(page.parts) == 0 { return [page, best] }
+    proc whole() {
+        if best != none and best[0] > GOOD / 2 { return none }
+        alloc pieces := layout.mended(page.pieces)
+        if pieces == none { return none }
+        alloc other := _Page(page.gray, page.turn, back, pieces)
+        alloc found := read(other, best)
+        # Lines that are torn into many parts are worse than letters that are hard to read.
+        alloc is_torn := length(page.parts) > length(other.parts) * 2
+        if found != none and (best == none or found[0] > best[0] + (is_torn ? -0.2 : 0.02)) {
+            best := found
+            page := other
+        }
+        return none
+    }
+    whole()
+    if not how.turn or best != none and best[0] > GOOD { return [page, best] }
+    for turn in page.plan.lies ? [90, 270, 180] : [180, 90, 270] {
+        if best != none and best[0] > GOOD / 2 { break }
+        alloc other := _Page(ink.turned(gray, turn), turn, back, none)
+        alloc found := read(other, none)
+        if found != none and (best == none or found[0] > best[0] + 0.05) {
+            best := found
+            page := other
+        }
+    }
+    if page.turn != 0 { whole() }
+    return [page, best]
+}
+
+# Reads all of a page with the network of a language: [blocks, how sure].
+proc _all(page, language, dir, how) {
+    alloc known := _model(dir, language.model)
+    # Names and foreign words, for networks that know no Latin letters.
+    alloc foreign := language.script in WITHOUT and file_exists(dir + "/eng.traineddata") ? _model(dir, "eng") : none
+    alloc said := workers.map_with(proc (i) {
+        alloc [letters, cut] := _read(page, page.parts[i], known)
+        alloc at := [cut.place(l[1]) for l in letters]
+        if foreign != none and _is_doubtful(letters) {
+            alloc other := _read(page, page.parts[i], foreign)
+            [letters, at] := _mixed(letters, at, other[0], [other[1].place(l[1]) for l in other[0]], language.script)
+        }
+        return _line(page, page.parts[i], letters, at)
+    }, [i for i in 0..length(page.parts)], _crew(how))
+    alloc blocks := []
+    alloc block := []
+    alloc sum := 0.0
+    alloc many := 0
+    for i, part in page.parts {
+        if part[3] and length(block) > 0 {
+            append(blocks, block)
+            block := []
+        }
+        if said[i] == none { continue }
+        alloc [line, sure] := said[i]
+        # The rest of a line whose beginning was nothing.
+        line.joined := not part[2] and i > 0 and said[i - 1] != none and length(block) > 0
+        append(block, line)
+        sum += sure
+        many += length(line.letters)
+    }
+    if length(block) > 0 { append(blocks, block) }
+    return [blocks, many == 0 ? 0.0 : sum / many]
+}
+
+# --- words in other letters ---------------------------------------------------------------------
+
+# A word that is not sure: [from, to), how sure on average as a logarithm.
+class _Word {
+    proc init(from, to, sure) {
+        self.from := from
+        self.to := to
+        self.sure := sure
+    }
+}
+
+proc _words(letters) {
+    alloc out := []
+    alloc n := length(letters)
+    alloc i := 0
+    loop i < n {
+        if letters[i][0] == " " {
+            i += 1
+            continue
+        }
+        alloc from := i
+        alloc sum := 0.0
+        loop i < n and letters[i][0] != " " {
+            sum += log(letters[i][2])
+            i += 1
+        }
+        append(out, _Word(from, i, sum / (i - from)))
+    }
+    return out
+}
+
+alloc DOUBT := -0.05
+
+proc _is_doubtful(letters) {
+    for w in _words(letters) { if w.sure < DOUBT { return true } }
+    return false
+}
+
+# Two readings of one line: `letters` with the network of the language, `other` with one for Latin
+# letters. Its words are taken where it is much surer of them.
+proc _mixed(letters, at, other, other_at, script) {
+    alloc own := _words(letters)
+    alloc out := []
+    alloc out_at := []
+    alloc next := 0                    # of `letters`
+    for w in _words(other) {
+        alloc latin := 0
+        for i in w.from..w.to { if languages.share(other[i][0], "Latin") > 0.0 { latin += 1 } }
+        if latin < 2 or latin * 2 < w.to - w.from { continue }
+        alloc from := other_at[w.from]
+        alloc to := other_at[w.to - 1]
+        # What the first one made of the same place.
+        alloc first := none
+        alloc last := none
+        alloc sum := 0.0
+        alloc many := 0
+        for o in own {
+            alloc middle := (at[o.from] + at[o.to - 1]) / 2.0
+            if middle < from or middle > to or o.from < next { continue }
+            if first == none { first := o }
+            last := o
+            sum += o.sure * (o.to - o.from)
+            many += o.to - o.from
+        }
+        if first == none { continue }
+        # What is only made of digits and signs is easier given up than letters of the language.
+        alloc before := ""
+        for i in first.from..last.to { before += letters[i][0] }
+        if has_key(TWINS, script) and languages.share(before, script) > 0.5 {
+            alloc twins := 0
+            for i in w.from..w.to { if other[i][0] in TWINS[script] { twins += 1 } }
+            if twins >= latin { continue }
+        }
+        alloc more := w.sure - sum / many
+        if not (w.sure > -0.05 and more > 0.05 or w.sure > -0.16 and more > 0.07 and languages.share(before, script) == 0.0) { continue }
+        for i in next..first.from {
+            append(out, letters[i])
+            append(out_at, at[i])
+        }
+        for i in w.from..w.to {
+            append(out, other[i])
+            append(out_at, other_at[i])
+        }
+        next := last.to
+    }
+    for i in next..length(letters) {
+        append(out, letters[i])
+        append(out_at, at[i])
+    }
+    return [out, out_at]
+}
+
+# What one part says and where its letters are: [line, the sum of how sure each letter is], or none if
+# it was no text.
+proc _line(page, part, letters, at) {
+    # Spaces at the ends say nothing.
+    loop length(letters) > 0 and letters[0][0] == " " {
+        letters := letters[1:]
+        at := at[1:]
+    }
+    loop length(letters) > 0 and letters[length(letters) - 1][0] == " " { letters := letters[:length(letters) - 1] }
+    alloc n := length(letters)
+    if n == 0 { return none }
+    alloc sum := 0.0
+    alloc signs := true
+    for l in letters {
+        sum += l[2]
+        if not (l[0] in ["|", "_", "-", "—", "–", ".", "'", "‘", "’", ",", "~", " ", "\\", "/", "`", "="]) { signs := false }
+    }
+    # Pictures, stains and rules look like letters to a network, but it is not sure of them.
+    if sum < n * (n < 3 ? 0.9 : 0.7) or signs { return none }
+    alloc line := part[0]
+    alloc ends := _ends(page.plan.letters, line, letters, at)
+    # From the straight page to the picture as it stands, and back to the picture as it came.
+    alloc [x0, x1] := part[1]
+    alloc a := page.plan.real(x0, line.middle(x0) + line.base)
+    alloc b := page.plan.real(x1, line.middle(x1) + line.base)
+    alloc far := sqrt((b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1]))
+    if far < 1.0 { far := 1.0 }
+    alloc ux := (b[0] - a[0]) / far
+    alloc uy := (b[1] - a[1]) / far
+    alloc w := page.gray.w
+    alloc h := page.gray.h
+    alloc [x, y] := a
+    if page.turn == 180 {
+        x := w - x
+        y := h - y
+        ux := -ux
+        uy := -uy
+    } elif page.turn == 90 {
+        [x, y] := [y, w - x]
+        [ux, uy] := [uy, -ux]
+    } elif page.turn == 270 {
+        [x, y] := [h - y, x]
+        [ux, uy] := [-uy, ux]
+    }
+    alloc scale := far / (x1 - x0 < 1 ? 1.0 : float(x1 - x0))
+    alloc out := []
+    alloc text := ""
+    for l in direction.spoken([[l[0], i, 0] for i, l in letters]) {
+        alloc e := ends[l[1]]
+        append(out, [l[0], (e[0] - x0) * scale, (e[1] - x0) * scale])
+        text += l[0]
+    }
+    return [{text: text, x: x, y: y, ux: ux, uy: uy, up: line.up + line.base, down: line.down - line.base > 0 ? line.down - line.base : 0.0, letters: out, joined: false}, sum]
+}
+
+# From where to where each letter goes, on the straight page. The network only says about where it
+# saw one; the ink says where words begin and end.
+proc _ends(all, line, letters, at) {
+    alloc n := length(letters)
+    alloc out := list_repeat(none, n)
+    alloc from := 0
+    loop from < n {
+        if letters[from][0] == " " {
+            from += 1
+            continue
+        }
+        alloc to := from
+        loop to < n and letters[to][0] != " " { to += 1 }
+        # The word is what has its middle between the spaces around it.
+        alloc low := from < 2 ? -1000000.0 : (at[from - 2] + at[from]) / 2.0
+        alloc high := to >= n - 1 ? 1000000000.0 : (at[to - 1] + at[to + 1]) / 2.0
+        alloc left := 1 << 30
+        alloc right := -1
+        for i in line.pieces {
+            alloc middle := (all.left[i] + all.right[i]) / 2.0
+            if middle <= low or middle >= high { continue }
+            if all.left[i] < left { left := all.left[i] }
+            if all.right[i] > right { right := all.right[i] }
+        }
+        if right <= left {
+            left := at[from] - line.size / 3.0
+            right := at[to - 1] + line.size / 3.0
+        }
+        alloc start := float(left)
+        for k in from..to {
+            alloc end := k + 1 == to ? float(right) : (at[k] + at[k + 1]) / 2.0
+            if end < start { end := start }
+            if end > right { end := float(right) }
+            out[k] := [start, end]
+            start := end
+        }
+        from := to
+    }
+    for i in 0..n {
+        if out[i] == none { out[i] := [i == 0 ? at[0] : out[i - 1][1], 0.0] }
+        if out[i][1] == 0.0 {
+            alloc k := i
+            loop k < n and letters[k][0] == " " { k += 1 }
+            out[i][1] := k < n ? out[k][0] : out[i][0]
+        }
+    }
+    return out
+}
+
+# --- as text ----------------------------------------------------------------------------------
+
+# All of it: an empty line between paragraphs, and wide gaps as a tabulator.
+proc text(found) {
+    alloc out := []
+    for block in found.blocks {
+        if length(out) > 0 { append(out, "\n") }
+        for i, line in block {
+            if i > 0 and line.joined { out[length(out) - 1] := "\t" }
+            append(out, line.text)
+            append(out, "\n")
+        }
+    }
+    return list_join(out, "")
+}
