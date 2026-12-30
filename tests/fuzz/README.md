@@ -85,6 +85,11 @@ the first times.
 and are called from loops, whose code machine code puts where the call was
 (`src/backends/small.omg`). They change what they were given and what is global, end in
 several ways, and other values wait meanwhile.
+`params.omg` writes a ninth sort, as text (`--params 1`): procs, classes, interfaces and
+names for types with type parameters. It makes each value from the type that it needs, so
+nothing in them is wrong, and `omg --check` may say nothing. In every second one it puts something
+that does not fit in one place, and then `omg --check` has to find that.
+
 Then:
 
 - the text parses to the same tree again;
@@ -188,6 +193,7 @@ test the area again.
 | `coroutines.omg` | writes procs that stand still and go on later, and who runs them |
 | `imports.omg` | writes files that import each other from everywhere |
 | `small.omg` | writes small procs that call each other, whose code machine code puts in place of the calls |
+| `params.omg` | writes procs, classes and types with type parameters, right or with one mistake |
 | `damage.omg` | breaks real programs |
 | `mistakes.omg`, `mistakes.txt` | puts mistakes into the toolchain to see whether the fuzzer finds them |
 | `prelude.omg` | a few procs at the top of every random program, which print values in a way that shows their types |
