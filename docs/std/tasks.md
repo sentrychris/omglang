@@ -50,6 +50,8 @@ one that takes it by name should end soon, or raise it again.
 | [`shielded`](#shielded) | The same for what still has to be done after the task was cancelled, such as telling the other side: `work()` can wait once more, for so many milliseconds. |
 | [`pause`](#pause) | Lets the others go on that can. |
 | [`current`](#current) | The task that runs, or `none` outside of tasks. |
+| [`with_value`](#with_value) | Does `work()` and returns what that returns. |
+| [`value_of`](#value_of) | What the nearest `with_value` around here has said for this key, or `otherwise`. |
 | [`until_interrupted`](#until_interrupted) | Waits until somebody wants the program to end: with Ctrl-C, or the system. |
 | [`map`](#map) | Does `work(item)` for all of them, at most so many at a time, and returns the results in the order of the items. |
 | [`first`](#first) | Does all of these at once and returns what the first to end returns; the others are cancelled. |
@@ -195,6 +197,35 @@ end it with `cancel()`, or wait for it with `result()`.
 ```omg
 tasks.current()                            # none
 ```
+
+## with_value
+
+```omg
+tasks.with_value(key: String, value, work: Proc | Dict)
+```
+
+Does `work()` and returns what that returns. Meanwhile `value_of(key)` gives this value: in this
+task, and in the tasks of all groups that `work` opens, because those end before it does. No other
+task sees it. So a server can give each request a number that stands in everything that is logged for
+it, and a database knows which tasks belong to a transaction. A library begins its keys with its
+own name.
+
+```omg
+proc hello() { return "Hello " + tasks.value_of("name", "you") }
+hello()                                                      # "Hello you"
+tasks.with_value("name", "Ada", hello)                       # "Hello Ada"
+tasks.with_value("name", "Ada", proc() {
+    return tasks.map([1, 2], proc(_) { return hello() })
+})                                                           # ["Hello Ada", "Hello Ada"]
+```
+
+## value_of
+
+```omg
+tasks.value_of(key: String, otherwise := none)
+```
+
+What the nearest `with_value` around here has said for this key, or `otherwise`.
 
 ## until_interrupted
 
